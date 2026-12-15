@@ -168,12 +168,17 @@ def fuse_macro_patterns(graph: IRGraph, *, enable_hire_ce: bool = True) -> IRGra
                     p_add_idx = next((idx for idx, x in enumerate(new_nodes) if x.id == p_add.id), -1)
                     w_ok = (w_prod is None) or any(x.id == w_prod.id for x in new_nodes[:p_add_idx])
                     if p_add_idx >= 0 and w_ok:
+                        rn_attrs = {"eps": nd.attrs.get("eps", 1e-6)}
+                        if "out_quant" in nd.attrs:
+                            rn_attrs["out_quant"] = nd.attrs["out_quant"]
+                        if "w_offset" in nd.attrs:
+                            rn_attrs["w_offset"] = nd.attrs["w_offset"]
                         fused = Node(
                             id=p_add.id,
                             op=OpKind.RES_RMSNORM,
                             inputs=(p_add.inputs[0], p_add.inputs[1], w_rn),
                             outputs=(nd.outputs[0], p_add.outputs[0]),
-                            attrs={"eps": nd.attrs.get("eps", 1e-6)},
+                            attrs=rn_attrs,
                             stream=p_add.stream,
                             recompute_group=p_add.recompute_group,
                             stage=p_add.stage,
@@ -186,10 +191,12 @@ def fuse_macro_patterns(graph: IRGraph, *, enable_hire_ce: bool = True) -> IRGra
                         i += 1
                         continue
 
-            # 6. CE(x, w_lm, targets) -> HIRE_CE when vocab is large (or explicitly enabled)
+            # 6. CE(x, w_lm, targets) -> HIRE_CE when vocab is large (unless exact low-bit precision requested)
             if nd.op == OpKind.CE and enable_hire_ce and len(nd.inputs) >= 3:
                 w_lm = nd.inputs[1]
-                use_hire = bool(nd.attrs.get("hire", w_lm.shape[0] >= 16384))
+                ce_prec = str(nd.attrs.get("precision", "") or "").lower().strip()
+                default_hire = (w_lm.shape[0] >= 16384) and (ce_prec not in ("nvfp4", "mxfp8", "hybrid"))
+                use_hire = bool(nd.attrs.get("hire", default_hire))
                 if use_hire:
                     fused = Node(
                         id=nd.id,

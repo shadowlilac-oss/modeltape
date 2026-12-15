@@ -21,6 +21,8 @@ class SubOp:
 def _can_fuse_node(nd: Node, anchor_shape: tuple[int, ...]) -> bool:
     if nd.op not in ELEMWISE_FUSIBLE_OPS:
         return False
+    if nd.op == OpKind.RMSNORM and str(nd.attrs.get("out_quant", "bf16") or "bf16").lower() != "bf16":
+        return False
     if not nd.outputs or nd.outputs[0].shape != anchor_shape:
         return False
     # Allow same-shape tensor inputs, scalar [1] constants, or 1D [D] RMSNorm weights

@@ -26,7 +26,16 @@ def prepare_norms(ctx: ExecContext, node: Node) -> None:
     op = node.op
     if op in (OpKind.RMSNORM, OpKind.RES_RMSNORM):
         rows = numel(node.inputs[0].shape[:-1])
-        ctx.alloc_aux(node.outputs[0].id, "inv_rms", (rows,), "f32")
+        D = node.inputs[0].shape[-1]
+        out_id = node.outputs[0].id
+        ctx.alloc_aux(out_id, "inv_rms", (rows,), "f32")
+        out_q = str(node.attrs.get("out_quant", "bf16") or "bf16").lower()
+        if out_q in ("nvfp4", "mxfp8", "mxfp6", "mxfp4") and (D % 16 == 0):
+            from modeltape.ops.elementwise.quant_fused import blk16_data_bytes
+
+            n_elems = rows * D
+            ctx.alloc_aux(out_id, "q_data", (blk16_data_bytes(n_elems, out_q),), "u8")
+            ctx.alloc_aux(out_id, "q_sf", (n_elems // 16,), "u8")
     elif op in (OpKind.BWD_RMSNORM, OpKind.BWD_RES_RMSNORM):
         n_dy = int(node.attrs["n_out_grads"])
         w_idx = 1 if op == OpKind.BWD_RMSNORM else 2
@@ -42,7 +51,16 @@ def launch_rmsnorm_fwd(
     D = x.shape[-1]
     eps = float(node.attrs.get("eps", 1e-6))
     w_off = float(node.attrs.get("w_offset", 0.0))
-    ir_t = ctx.aux.get((node.outputs[0].id, "inv_rms"))
+    out_id = node.outputs[0].id
+    ir_t = ctx.aux.get((out_id, "inv_rms"))
+    out_q = str(node.attrs.get("out_quant", "bf16") or "bf16").lower()
+    if out_q in ("nvfp4", "mxfp8", "mxfp6", "mxfp4") and (D % 16 == 0) and (out_id, "q_data") in ctx.aux:
+        from modeltape.ops.elementwise.quant_fused import launch_dequant_blk16_to_bf16, launch_res_rmsnorm_quant_fwd
+
+        qd, qs = ctx.get_aux(out_id, "q_data"), ctx.get_aux(out_id, "q_sf")
+        launch_res_rmsnorm_quant_fwd(ctx, x, None, w, None, qd, qs, ir_t, out_q, eps, w_off, stream)
+        launch_dequant_blk16_to_bf16(ctx, qd, qs, y, (rows * D) // 16, out_q, stream)
+        return
     ir_ptr = ir_t.ptr if ir_t is not None else 0
     tpb = _rmsnorm_tpb(D)
     fn = ctx.get_csrc_fn(_RMSNORM_SRC, "mt_rmsnorm_fwd")
@@ -97,7 +115,16 @@ def launch_res_rmsnorm_fwd(
     D = a.shape[-1]
     eps = float(node.attrs.get("eps", 1e-6))
     w_off = float(node.attrs.get("w_offset", 0.0))
-    ir_t = ctx.aux.get((node.outputs[0].id, "inv_rms"))
+    out_id = node.outputs[0].id
+    ir_t = ctx.aux.get((out_id, "inv_rms"))
+    out_q = str(node.attrs.get("out_quant", "bf16") or "bf16").lower()
+    if out_q in ("nvfp4", "mxfp8", "mxfp6", "mxfp4") and (D % 16 == 0) and (out_id, "q_data") in ctx.aux:
+        from modeltape.ops.elementwise.quant_fused import launch_dequant_blk16_to_bf16, launch_res_rmsnorm_quant_fwd
+
+        qd, qs = ctx.get_aux(out_id, "q_data"), ctx.get_aux(out_id, "q_sf")
+        launch_res_rmsnorm_quant_fwd(ctx, a, b, w, sum_out, qd, qs, ir_t, out_q, eps, w_off, stream)
+        launch_dequant_blk16_to_bf16(ctx, qd, qs, normed_out, (rows * D) // 16, out_q, stream)
+        return
     ir_ptr = ir_t.ptr if ir_t is not None else 0
     tpb = _rmsnorm_tpb(D)
     fn = ctx.get_csrc_fn(_RMSNORM_SRC, "mt_res_rmsnorm_fwd")

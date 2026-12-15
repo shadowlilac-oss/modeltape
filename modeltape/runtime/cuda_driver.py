@@ -259,6 +259,10 @@ def c_i32(v: int) -> ctypes.c_int32:
     return ctypes.c_int32(int(v))
 
 
+def c_u32(v: int) -> ctypes.c_uint32:
+    return ctypes.c_uint32(int(v) & 0xFFFFFFFF)
+
+
 def c_i64(v: int) -> ctypes.c_int64:
     return ctypes.c_int64(int(v))
 

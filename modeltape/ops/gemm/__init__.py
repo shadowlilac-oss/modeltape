@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+from modeltape.ops.gemm.advanced import (
+    EPI_MODE_MAP,
+    dequant_gemm_epi_to_bf16,
+    launch_gemm_fused_epilogue,
+    launch_gemm_nvfp4_adaptive,
+    launch_gemm_nvfp4_lowrank,
+    launch_gemm_nvfp4_pca,
+)
 from modeltape.ops.gemm.launch import (
     SM121_NUM_SMS,
     launch_gemm,
@@ -32,10 +40,16 @@ __all__ = [
     "CU_TENSOR_MAP_SWIZZLE_128B",
     "CU_TENSOR_MAP_SWIZZLE_NONE",
     "CUtensorMap",
+    "EPI_MODE_MAP",
     "SM121_NUM_SMS",
+    "dequant_gemm_epi_to_bf16",
     "encode_tma_2d_u8",
     "launch_gemm",
     "launch_gemm_bf16_hmma",
+    "launch_gemm_fused_epilogue",
+    "launch_gemm_nvfp4_adaptive",
+    "launch_gemm_nvfp4_lowrank",
+    "launch_gemm_nvfp4_pca",
     "launch_gemm_raw_blockscaled",
     "prepare_gemm",
 ]

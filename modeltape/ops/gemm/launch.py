@@ -7,6 +7,14 @@ import ctypes
 from modeltape.ir.graph import Node, numel
 from modeltape.ir.ops import OpKind
 from modeltape.ops._ctx import ExecContext, cdiv, extract_bwd_parts
+from modeltape.ops.gemm.advanced import (
+    EPI_MODE_MAP,
+    dequant_gemm_epi_to_bf16,
+    launch_gemm_fused_epilogue,
+    launch_gemm_nvfp4_adaptive,
+    launch_gemm_nvfp4_lowrank,
+    launch_gemm_nvfp4_pca,
+)
 from modeltape.ops.gemm.quant import (
     CU_TENSOR_MAP_SWIZZLE_64B,
     CU_TENSOR_MAP_SWIZZLE_128B,
@@ -261,6 +269,18 @@ def _launch_online_blockscaled(
     )
 
 
+_BASE_MODE_MAP: dict[str, int] = {"nvfp4": 0, "nvfp4_sparse": 1, "mxfp8": 2, "mxfp8_sparse": 3}
+_ADVANCED_PRECS = frozenset({
+    "nvfp4_adaptive",
+    "nvfp4_adaptive_rr",
+    "nvfp4_mixed",
+    "nvfp4_adaptive_mixed",
+    "nvfp4_pair_glu",
+    "nvfp4_pca",
+    "nvfp4_lowrank",
+})
+
+
 def _resolve_precision(node: Node, M: int, N: int, K: int) -> str:
     prec = str(node.attrs.get("precision", "auto")).lower()
     sparse = bool(node.attrs.get("sparse", False))
@@ -276,7 +296,7 @@ def _resolve_precision(node: Node, M: int, N: int, K: int) -> str:
 
 
 def prepare_gemm(ctx: ExecContext, node: Node) -> None:
-    """Optional eager workspace pre-allocation for GEMM nodes (auto-warmed before CUDA Graph capture)."""
+    """Eager workspace pre-allocation for GEMM nodes (auto-warmed before CUDA Graph capture)."""
     if node.op == OpKind.GEMM:
         x, w = node.inputs[0], node.inputs[1]
         M, K, N = numel(x.shape[:-1]), x.shape[-1], w.shape[0]
@@ -288,20 +308,21 @@ def prepare_gemm(ctx: ExecContext, node: Node) -> None:
         dims = [(M, K, N), (N, K, M)]
     else:
         return
+    epi = str(node.attrs.get("epilogue", "") or "").lower().strip()
+    st = ctx.streams.get(node.stream)
     for mm, nn, kk in dims:
         prec = _resolve_precision(node, mm, nn, kk)
         if prec == "bf16":
             continue
-        mode = {"nvfp4": 0, "nvfp4_sparse": 1, "mxfp8": 2, "mxfp8_sparse": 3}[prec]
-        is_sparse = mode in (1, 3)
-        is_mxfp8 = mode in (2, 3)
+        is_adv = prec in _ADVANCED_PRECS
+        is_sparse = is_adv or (prec in ("nvfp4_sparse", "mxfp8_sparse"))
+        is_mxfp8 = prec in ("mxfp8", "mxfp8_sparse")
         tm = _choose_tile_m(mm, nn)
-        tk = (128 if is_mxfp8 else 256) if is_sparse else (64 if is_mxfp8 else 128)
+        tk = 256 if (is_sparse and not is_mxfp8) else (128 if is_sparse else (64 if is_mxfp8 else 128))
         mp, np_, kp = cdiv(mm, tm) * tm, cdiv(nn, 128) * 128, cdiv(kk, tk) * tk
         kpa = kp // (2 if is_mxfp8 else 4) if is_sparse else (kp if is_mxfp8 else kp // 2)
         kpb = kp if is_mxfp8 else (kp // 2)
         sfb = 4 if is_mxfp8 else 8
-        st = ctx.streams.get(node.stream)
         _get_workspace(ctx, st, "aq", mp * kpa)
         _get_workspace(ctx, st, "bq", np_ * kpb)
         _get_workspace(ctx, st, "sfa", (mp // tm) * (kp // tk) * tm * sfb)
@@ -310,6 +331,30 @@ def prepare_gemm(ctx: ExecContext, node: Node) -> None:
             _get_workspace(ctx, st, "e", (mp // tm) * (kp // tk) * tm * 16)
         if not is_mxfp8:
             _get_workspace(ctx, st, "scales", 32)
+        if prec in ("nvfp4_adaptive", "nvfp4_adaptive_rr", "nvfp4_adaptive_mixed", "nvfp4_pca"):
+            num_mk = (mp // tm) * (kp // 256)
+            _get_workspace(ctx, st, "aq2", mp * (kp // 4))
+            _get_workspace(ctx, st, "sfa2", num_mk * tm * 8)
+            _get_workspace(ctx, st, "p2_ebot", num_mk * 4)
+            _get_workspace(ctx, st, "p2_etot", num_mk * 4)
+            _get_workspace(ctx, st, "p2_scale", num_mk * 4)
+        if prec == "nvfp4_pca" and kk >= 8:
+            _get_workspace(ctx, st, "pca_q", (kk // 8) * 64 * 4)
+            _get_workspace(ctx, st, "pca_xr", mm * kk * 2)
+            _get_workspace(ctx, st, "pca_wr", nn * kk * 2)
+        if prec == "nvfp4_lowrank" and node.op == OpKind.GEMM:
+            r = max(1, min(32, int(node.attrs.get("rank", 8))))
+            _get_workspace(ctx, st, "lr_res", nn * kk * 2)
+            _get_workspace(ctx, st, "lr_u", nn * r * 4)
+            _get_workspace(ctx, st, "lr_v", r * kk * 4)
+            _get_workspace(ctx, st, "lr_xv", mm * r * 4)
+            _get_workspace(ctx, st, "lr_yt", nn * mm * 2)
+        if epi in EPI_MODE_MAP and node.op == OpKind.GEMM:
+            out_id = node.outputs[0].id
+            d_bytes = (mm * (nn // 2)) if epi == "nvfp4" else (mm * nn)
+            sf_bytes = (mm * max(1, nn // 16)) if epi == "nvfp4" else (mm * max(1, nn // 32))
+            ctx.alloc_aux(out_id, "q_data", (max(64, d_bytes),), "u8")
+            ctx.alloc_aux(out_id, "q_sf", (max(64, sf_bytes),), "u8")
 
 
 def _dispatch_one_gemm(
@@ -330,12 +375,75 @@ def _dispatch_one_gemm(
     if prec == "bf16":
         launch_gemm_bf16_hmma(ctx, a_ptr, b_ptr, c_ptr_addr, M, N, K, op_mode, stream)
         return
-    mode_map = {"nvfp4": 0, "nvfp4_sparse": 1, "mxfp8": 2, "mxfp8_sparse": 3}
-    if prec not in mode_map:
-        raise ValueError(f"Unsupported GEMM precision={prec!r} (expected bf16|mxfp8|mxfp8_sparse|nvfp4|nvfp4_sparse|auto)")
+
     seed = (int(node.id) * 2654435761 + op_mode * 9973) & 0x7FFFFFFF
+    epi = str(node.attrs.get("epilogue", "") or "").lower().strip()
+    if (not is_bwd) and op_mode == 0 and epi in EPI_MODE_MAP and (N % 32 == 0) and min(M, N, K) >= 64:
+        base_m = _BASE_MODE_MAP.get(prec, 0)
+        if base_m == 3:
+            base_m = 2
+        out_id = node.outputs[0].id
+        q_data = ctx.aux.get((out_id, "q_data")) or _get_workspace(ctx, stream, "epi_q", M * N)
+        q_sf = ctx.aux.get((out_id, "q_sf")) or _get_workspace(ctx, stream, "epi_sf", M * max(1, N // 16))
+        use_rht = bool(node.attrs.get("rht", False))
+        rht_mask = int(node.attrs.get("rht_mask", 0xA55A3CC3)) & 0xFFFFFFFF
+        launch_gemm_fused_epilogue(
+            ctx, base_m, epi, a_ptr, b_ptr, q_data.ptr, q_sf.ptr, M, N, K, op_mode, stream,
+            use_rht=use_rht, rht_mask=rht_mask, use_sr_a=False, sr_seed=seed,
+        )
+        dequant_gemm_epi_to_bf16(
+            ctx, q_data.ptr, q_sf.ptr, c_ptr_addr, M, N, epi, stream,
+            inv_rht=use_rht, rht_mask=rht_mask,
+        )
+        return
+
+    if prec in _ADVANCED_PRECS:
+        # 3-phase training precision dispatch for advanced modes
+        if op_mode == 0:
+            if prec in ("nvfp4_adaptive", "nvfp4_adaptive_mixed"):
+                frac = float(node.attrs.get("pass2_frac", 0.25))
+                launch_gemm_nvfp4_adaptive(
+                    ctx, a_ptr, b_ptr, c_ptr_addr, M, N, K, 0, stream,
+                    pass2_frac=frac, is_rr=False, use_sr_a=False, sr_seed=seed,
+                )
+            elif prec == "nvfp4_adaptive_rr":
+                frac = float(node.attrs.get("pass2_frac", 0.25))
+                launch_gemm_nvfp4_adaptive(
+                    ctx, a_ptr, b_ptr, c_ptr_addr, M, N, K, 0, stream,
+                    pass2_frac=frac, is_rr=True, use_sr_a=False, sr_seed=seed,
+                )
+            elif prec == "nvfp4_mixed":
+                _launch_online_blockscaled(ctx, 0, a_ptr, b_ptr, c_ptr_addr, M, N, K, 0, stream, use_sr_a=False, sr_seed=seed)
+            elif prec == "nvfp4_pair_glu":
+                _launch_online_blockscaled(ctx, 1, a_ptr, b_ptr, c_ptr_addr, M, N, K, 0, stream, use_sr_a=False, sr_seed=seed)
+            elif prec == "nvfp4_pca":
+                frac = float(node.attrs.get("pass2_frac", 0.15))
+                launch_gemm_nvfp4_pca(ctx, a_ptr, b_ptr, c_ptr_addr, M, N, K, stream, pass2_frac=frac, sr_seed=seed)
+            elif prec == "nvfp4_lowrank":
+                rank = int(node.attrs.get("rank", 8))
+                iters = int(node.attrs.get("power_iters", 2))
+                launch_gemm_nvfp4_lowrank(ctx, a_ptr, b_ptr, c_ptr_addr, M, N, K, stream, rank=rank, power_iters=iters, seed=seed)
+            return
+        if op_mode == 1:
+            # Backward dX: 4:8 sparse NVFP4 with unbiased SR (or adaptive SR when requested)
+            if prec == "nvfp4_adaptive" and bool(node.attrs.get("adaptive_bwd", False)):
+                frac = float(node.attrs.get("pass2_frac", 0.25))
+                launch_gemm_nvfp4_adaptive(
+                    ctx, a_ptr, b_ptr, c_ptr_addr, M, N, K, 1, stream,
+                    pass2_frac=frac, is_rr=False, use_sr_a=True, sr_seed=seed,
+                )
+            else:
+                _launch_online_blockscaled(ctx, 1, a_ptr, b_ptr, c_ptr_addr, M, N, K, 1, stream, use_sr_a=True, sr_seed=seed)
+            return
+        # Backward dW (op_mode == 2): 2:4 sparse MXFP8 QMMA.SF.SP.16864 with unbiased SR!
+        _launch_online_blockscaled(ctx, 3, a_ptr, b_ptr, c_ptr_addr, M, N, K, 2, stream, use_sr_a=True, sr_seed=seed)
+        return
+
+    if prec not in _BASE_MODE_MAP:
+        allowed = "|".join(sorted(set(_BASE_MODE_MAP) | _ADVANCED_PRECS | {"bf16", "auto"}))
+        raise ValueError(f"Unsupported GEMM precision={prec!r} (expected {allowed})")
     _launch_online_blockscaled(
-        ctx, mode_map[prec], a_ptr, b_ptr, c_ptr_addr, M, N, K, op_mode, stream,
+        ctx, _BASE_MODE_MAP[prec], a_ptr, b_ptr, c_ptr_addr, M, N, K, op_mode, stream,
         use_sr_a=is_bwd, sr_seed=seed,
     )
 

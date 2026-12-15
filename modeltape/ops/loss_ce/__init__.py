@@ -24,6 +24,13 @@ from modeltape.ops.loss_ce.hire import (
     prepare_hire_bwd,
     prepare_hire_fwd,
 )
+from modeltape.ops.loss_ce.lowbit import (
+    ce_lowbit_precision,
+    launch_lowbit_bwd,
+    launch_lowbit_fwd,
+    prepare_lowbit_bwd,
+    prepare_lowbit_fwd,
+)
 from modeltape.runtime.tensor import GpuTensor
 
 
@@ -44,10 +51,12 @@ def prepare_ce(ctx: ExecContext, node: Node) -> None:
             ctx.get_csrc_fn(CE_EXACT_SRC, "mt_ce_shift_targets")
             ctx.alloc_aux(out_id, "shifted_targets", (T,), "i32")
 
-        if plan is None:
-            prepare_dense_fwd(ctx, node, T, D, V, out_id, ls)
-        else:
+        if plan is not None:
             prepare_hire_fwd(ctx, plan, T, D, V, out_id)
+        elif ce_lowbit_precision(node) is not None:
+            prepare_lowbit_fwd(ctx, node, T, D, V, out_id, ls)
+        else:
+            prepare_dense_fwd(ctx, node, T, D, V, out_id, ls)
 
     elif op in (OpKind.BWD_CE, OpKind.BWD_HIRE_CE):
         n_dy = int(node.attrs["n_out_grads"])
@@ -57,10 +66,12 @@ def prepare_ce(ctx: ExecContext, node: Node) -> None:
         V = w.shape[0]
         plan = hire_plan(T, D, V, op, node.attrs)
         ctx.get_csrc_fn(CE_GEMM_SRC, "mt_ce_gemm_nn_bf16")
-        if plan is None:
-            prepare_dense_bwd(ctx, node, T, D, V)
-        else:
+        if plan is not None:
             prepare_hire_bwd(ctx, plan, D)
+        elif ce_lowbit_precision(node) is not None:
+            prepare_lowbit_bwd(ctx, node, T, D, V)
+        else:
+            prepare_dense_bwd(ctx, node, T, D, V)
 
 
 def launch_ce(
@@ -78,10 +89,12 @@ def launch_ce(
             ctx, node, targets, cu_seqlens, pos, node.outputs[0].id, T, ignore_index, stream
         )
         plan = hire_plan(T, D, V, op, node.attrs)
-        if plan is None:
-            launch_dense_fwd(ctx, node, x, w, eff_targets, loss_out, stream)
-        else:
+        if plan is not None:
             launch_hire_fwd(ctx, node, plan, x, w, eff_targets, loss_out, stream)
+        elif ce_lowbit_precision(node) is not None:
+            launch_lowbit_fwd(ctx, node, x, w, eff_targets, loss_out, stream)
+        else:
+            launch_dense_fwd(ctx, node, x, w, eff_targets, loss_out, stream)
         return
 
     if op in (OpKind.BWD_CE, OpKind.BWD_HIRE_CE):
@@ -94,10 +107,12 @@ def launch_ce(
         shift = max(0, int(node.attrs.get("shift", 0) or 0))
         eff_targets = ctx.get_aux(fwd_out_ids[0], "shifted_targets") if shift > 0 else targets
         plan = hire_plan(T, D, V, op, node.attrs)
-        if plan is None:
-            launch_dense_bwd(ctx, node, dys[0], x, w, eff_targets, dx, dw, fwd_out_ids[0], stream)
-        else:
+        if plan is not None:
             launch_hire_bwd(ctx, node, plan, dys[0], x, w, dx, dw, fwd_out_ids[0], stream)
+        elif ce_lowbit_precision(node) is not None:
+            launch_lowbit_bwd(ctx, node, dys[0], x, w, eff_targets, dx, dw, fwd_out_ids[0], stream)
+        else:
+            launch_dense_bwd(ctx, node, dys[0], x, w, eff_targets, dx, dw, fwd_out_ids[0], stream)
         return
 
     raise NotImplementedError(f"launch_ce cannot handle {op}")

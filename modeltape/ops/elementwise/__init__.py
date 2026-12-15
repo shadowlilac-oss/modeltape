@@ -21,6 +21,17 @@ from modeltape.ops.elementwise.norms import (
     launch_rmsnorm_fwd,
     prepare_norms,
 )
+from modeltape.ops.elementwise.quant_fused import (
+    QFMT_MAP,
+    blk16_data_bytes,
+    launch_dequant_blk16_to_bf16,
+    launch_gated_act_quant_bwd_raw,
+    launch_gated_act_quant_fwd_raw,
+    launch_pair_glu_bwd,
+    launch_pair_glu_fwd,
+    launch_res_rmsnorm_quant_fwd,
+    prepare_quant_gated_act,
+)
 from modeltape.ops.elementwise.rope import (
     launch_qk_norm_rope_bwd,
     launch_qk_norm_rope_fwd,
@@ -33,6 +44,7 @@ from modeltape.runtime.tensor import GpuTensor
 _FUSED_PREP = frozenset({OpKind.FUSED_ELEMWISE, OpKind.FUSED_ELEMWISE_BWD})
 _NORM_PREP = frozenset({OpKind.RMSNORM, OpKind.RES_RMSNORM, OpKind.BWD_RMSNORM, OpKind.BWD_RES_RMSNORM})
 _ROPE_PREP = frozenset({OpKind.ROPE, OpKind.BWD_ROPE, OpKind.QK_NORM_ROPE, OpKind.BWD_QK_NORM_ROPE})
+_QGLU_PREP = frozenset({OpKind.FUSED_GATED_ACT, OpKind.PAIR_GLU})
 
 _LAUNCH_DISPATCH = {
     OpKind.FUSED_ELEMWISE: launch_fused_elemwise_fwd,
@@ -47,6 +59,8 @@ _LAUNCH_DISPATCH = {
     OpKind.BWD_QK_NORM_ROPE: launch_qk_norm_rope_bwd,
     OpKind.FUSED_GATED_ACT: launch_gated_act_fwd,
     OpKind.BWD_FUSED_GATED_ACT: launch_gated_act_bwd,
+    OpKind.PAIR_GLU: launch_pair_glu_fwd,
+    OpKind.BWD_PAIR_GLU: launch_pair_glu_bwd,
 }
 
 
@@ -58,6 +72,8 @@ def prepare_elementwise(ctx: ExecContext, node: Node) -> None:
         prepare_norms(ctx, node)
     elif op in _ROPE_PREP:
         prepare_rope(ctx, node)
+    elif op in _QGLU_PREP:
+        prepare_quant_gated_act(ctx, node)
 
 
 def launch_elementwise(
@@ -69,4 +85,13 @@ def launch_elementwise(
     handler(ctx, node, ins, outs, stream)
 
 
-__all__ = ["prepare_elementwise", "launch_elementwise"]
+__all__ = [
+    "QFMT_MAP",
+    "blk16_data_bytes",
+    "launch_dequant_blk16_to_bf16",
+    "launch_elementwise",
+    "launch_gated_act_quant_bwd_raw",
+    "launch_gated_act_quant_fwd_raw",
+    "launch_res_rmsnorm_quant_fwd",
+    "prepare_elementwise",
+]

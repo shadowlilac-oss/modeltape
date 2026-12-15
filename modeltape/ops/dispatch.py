@@ -11,7 +11,7 @@ from modeltape.ops._ctx import ExecContext
 from modeltape.ops.attention import launch_attention, prepare_attention
 from modeltape.ops.core import launch_core, prepare_core
 from modeltape.ops.elementwise import launch_elementwise, prepare_elementwise
-from modeltape.ops.gemm import launch_gemm
+from modeltape.ops.gemm import launch_gemm, prepare_gemm
 from modeltape.ops.linear_attn import launch_linear_attn, prepare_linear_attn
 from modeltape.ops.loss_ce import launch_ce, prepare_ce
 from modeltape.ops.memory import launch_memory, prepare_memory
@@ -57,6 +57,7 @@ _ELEM_OPS = {
     OpKind.ROPE, OpKind.BWD_ROPE,
     OpKind.QK_NORM_ROPE, OpKind.BWD_QK_NORM_ROPE,
     OpKind.FUSED_GATED_ACT, OpKind.BWD_FUSED_GATED_ACT,
+    OpKind.PAIR_GLU, OpKind.BWD_PAIR_GLU,
 }
 _GEMM_OPS = {OpKind.GEMM, OpKind.BWD_GEMM}
 _ATTN_OPS = {
@@ -87,6 +88,8 @@ def prepare_node(ctx: ExecContext, node: Node) -> None:
         prepare_core(ctx, node)
     elif op in _ELEM_OPS:
         prepare_elementwise(ctx, node)
+    elif op in _GEMM_OPS:
+        prepare_gemm(ctx, node)
     elif op in _ATTN_OPS:
         prepare_attention(ctx, node)
     elif op in _LA_OPS:

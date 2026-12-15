@@ -28,7 +28,8 @@ class OpKind(Enum):
     QK_NORM_ROPE = auto()       # rmsnorm(q/k) + .2pi rope -> (q_out, k_out)
     CAUSAL_CONV1D_SILU = auto() # silu(conv1d(x, w, b))
     RMSNORM_GATED = auto()      # rmsnorm(o, w) * silu(z)
-    FUSED_GATED_ACT = auto()    # silu(g)*u or gelu(g)*u
+    FUSED_GATED_ACT = auto()    # silu(g)*u or gelu(g)*u (+ optional MXFP6 ckpt / direct quant out)
+    PAIR_GLU = auto()           # pair-routed 4:8 gated FFN (0% pruning error for sparse NVFP4 w_down)
     HIRE_CE = auto()            # HiRE 4:8-SP chunked cross-entropy + optional MTP
 
     # --- Elementwise & Row-Reduce Primitives ---
@@ -100,6 +101,7 @@ class OpKind(Enum):
     BWD_CAUSAL_CONV1D_SILU = auto()
     BWD_RMSNORM_GATED = auto()
     BWD_FUSED_GATED_ACT = auto()
+    BWD_PAIR_GLU = auto()
     BWD_HIRE_CE = auto()
     BWD_RMSNORM = auto()
     BWD_LAYERNORM = auto()
@@ -176,6 +178,8 @@ BUILTIN_CALL_MAP: dict[str, OpKind] = {
     "softmax": OpKind.SOFTMAX,
     "silu": OpKind.SILU,
     "gelu": OpKind.GELU,
+    "gated_act": OpKind.FUSED_GATED_ACT,
+    "pair_glu": OpKind.PAIR_GLU,
     "relu": OpKind.RELU,
     "sigmoid": OpKind.SIGMOID,
     "tanh": OpKind.TANH,

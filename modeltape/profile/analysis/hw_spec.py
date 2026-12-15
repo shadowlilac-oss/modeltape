@@ -25,6 +25,14 @@ GB10_PEAK_TFLOPS: dict[str, float] = {
     "nvfp4": 1000.0,         # OMMA.SF.16864
     "fp4": 1000.0,           # OMMA.SF.16864
     "nvfp4_sparse": 2000.0,  # SP.OMMA.SF.168128 (2:4 / 4:8 sparse)
+    "nvfp4_adaptive": 1600.0,        # Adaptive 1.25-pass SP.OMMA.SF.168128
+    "nvfp4_adaptive_rr": 1600.0,     # Unbiased Russian-Roulette 1.25-pass
+    "nvfp4_mixed": 1333.0,           # Dense fwd + sparse NVFP4 dX + sparse MXFP8 dW
+    "nvfp4_adaptive_mixed": 1450.0,  # Adaptive fwd + sparse NVFP4 dX + sparse MXFP8 dW
+    "nvfp4_pair_glu": 1800.0,        # Pair-routed 4:8 gated FFN w_down
+    "nvfp4_pca": 1700.0,             # 8x8 Block-PCA + 1.15-pass adaptive
+    "nvfp4_lowrank": 1650.0,         # Sparse 4:8 base + dense rank-r residual
+    "hybrid": 750.0,                 # MXFP8 fwd + NVFP4 bwd exact CE
     "sparse_2_4": 2000.0,    # Alias for 2:4 Sparse NVFP4
     "f32": 62.5,
 }
