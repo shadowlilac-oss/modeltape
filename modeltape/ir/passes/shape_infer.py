@@ -28,6 +28,35 @@ def _broadcast_shape(a: tuple[int, ...], b: tuple[int, ...], nd: Node) -> tuple[
     return tuple(reversed(out))
 
 
+def _infer_dca_mix_shape(nd: Node, ins: tuple[Value, ...], outs: tuple[Value, ...]) -> None:
+    """Validate and infer output shapes for single- or multi-head DCA_MIX."""
+    K = int(nd.attrs.get("dca_k", max(1, len(ins) - 2)))
+    counts = [int(c) for c in nd.attrs.get("dca_head_counts", [len(outs)])]
+    G = len(counts)
+    M = sum(counts)
+    if len(ins) != K + 2 * G:
+        raise ShapeError(f"{nd}: dca_mix expects {K + 2 * G} inputs (K={K}, G={G}), got {len(ins)}")
+    if len(ins[0].shape) != 2:
+        raise ShapeError(f"{nd}: dca_mix history tensors must be 2D [T, D], got {ins[0].shape}")
+    T, D = ins[0].shape
+    for h_idx in range(1, K):
+        if ins[h_idx].shape != (T, D):
+            raise ShapeError(f"{nd}: dca_mix history[{h_idx}] shape {ins[h_idx].shape} != {(T, D)}")
+    for g_idx, cnt in enumerate(counts):
+        wg, bg = ins[K + g_idx], ins[K + G + g_idx]
+        exp_w = (D,) if (cnt == 1 and len(wg.shape) == 1) else (cnt, D)
+        exp_b = (K,) if (cnt == 1 and len(bg.shape) == 1) else (cnt, K)
+        if wg.shape != exp_w:
+            raise ShapeError(f"{nd}: dca_mix w[{g_idx}] shape {wg.shape} != expected {exp_w}")
+        if bg.shape != exp_b:
+            raise ShapeError(f"{nd}: dca_mix b[{g_idx}] shape {bg.shape} != expected {exp_b}")
+    if len(outs) != M:
+        raise ShapeError(f"{nd}: dca_mix output count {len(outs)} != total heads {M}")
+    for o in outs:
+        o.shape = (T, D)
+        o.dtype = ins[0].dtype
+
+
 def infer_shapes(graph: IRGraph) -> IRGraph:
     """Propagate and strictly verify tensor shapes & dtypes across all IR nodes."""
     for nd in graph.nodes:
@@ -180,6 +209,9 @@ def infer_shapes(graph: IRGraph) -> IRGraph:
             x = ins[0]
             outs[0].shape = x.shape
             outs[0].dtype = x.dtype
+
+        elif op == OpKind.DCA_MIX:
+            _infer_dca_mix_shape(nd, ins, outs)
 
         elif op in (OpKind.CE, OpKind.HIRE_CE):
             outs[0].shape = ()

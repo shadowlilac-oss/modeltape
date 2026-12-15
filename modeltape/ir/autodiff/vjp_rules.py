@@ -30,6 +30,7 @@ _MACRO_BWD_MAP: dict[OpKind, OpKind] = {
     OpKind.ENGRAM: OpKind.BWD_ENGRAM,
     OpKind.MHC: OpKind.BWD_MHC,
     OpKind.ATTN_RES: OpKind.BWD_ATTN_RES,
+    OpKind.DCA_MIX: OpKind.BWD_DCA_MIX,
     OpKind.PLE: OpKind.BWD_PLE,
     OpKind.CE: OpKind.BWD_CE,
     OpKind.HIRE_CE: OpKind.BWD_HIRE_CE,
@@ -288,6 +289,9 @@ def vjp_macro_op(
     elif nd.op in (OpKind.GEMM, OpKind.EMBED):
         bwd_inputs = dys + ins
         ckpt_attrs = {"n_fwd_ins": len(ins)}
+    elif nd.op == OpKind.DCA_MIX:
+        bwd_inputs = dys + ins
+        ckpt_attrs = {"n_fwd_ins": len(ins), "dca_fwd_out_id": outs[0].id}
     else:
         bwd_inputs = dys + ins + outs
         ckpt_attrs = {"n_fwd_ins": len(ins)}

@@ -277,13 +277,20 @@ class _Lowerer:
 
         for i, pa in enumerate(mdef.args):
             if i < len(eval_args):
-                local_env[pa.name] = eval_args[i]
+                val = eval_args[i]
+                local_env[pa.name] = val
             elif pa.name in eval_kw:
-                local_env[pa.name] = eval_kw[pa.name]
+                val = eval_kw[pa.name]
+                local_env[pa.name] = val
             elif pa.default is not None:
-                local_env[pa.name] = self._eval(pa.default, local_env)
+                val = self._eval(pa.default, local_env)
+                local_env[pa.name] = val
             else:
                 raise LowerError(f"Missing argument {pa.name!r} to {mdef.name}")
+            if isinstance(val, Value) and isinstance(pa.type_spec, TensorType) and len(val.shape) == len(pa.type_spec.dims):
+                for dim_expr, dim_size in zip(pa.type_spec.dims, val.shape):
+                    if isinstance(dim_expr, Var) and dim_expr.name not in local_env:
+                        local_env[dim_expr.name] = int(dim_size)
 
         has_recomp = any(d.name == "recompute" for d in mdef.decorators) or (
             inst is not None and any(d.name == "recompute" for d in inst.block_def.decorators)

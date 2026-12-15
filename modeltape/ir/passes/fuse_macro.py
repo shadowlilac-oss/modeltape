@@ -14,6 +14,68 @@ def _replace_value_uses(nodes: list[Node], old: Value, new: Value, skip_ids: set
             nd.inputs = tuple(new if v.id == old.id else v for v in nd.inputs)
 
 
+def _try_merge_sibling_dca(
+    nd: Node,
+    new_nodes: list[Node],
+    by_prod: dict[int, Node],
+    dead_ids: set[int],
+) -> bool:
+    """Merge sibling DCA_MIX nodes sharing the exact same history stack into 1 single-read multi-head op."""
+    K = int(nd.attrs.get("dca_k", max(1, len(nd.inputs) - 2)))
+    counts = [int(c) for c in nd.attrs.get("dca_head_counts", [len(nd.outputs)])]
+    G = len(counts)
+    M = sum(counts)
+    h_key = tuple(v.id for v in nd.inputs[:K])
+    wb_vals = nd.inputs[K:]
+    for prev_idx, prev in enumerate(new_nodes):
+        if (
+            prev.op == OpKind.DCA_MIX
+            and int(prev.attrs.get("dca_k", -1)) == K
+            and tuple(v.id for v in prev.inputs[:K]) == h_key
+            and prev.recompute_group == nd.recompute_group
+            and prev.stage == nd.stage
+            and prev.stream == nd.stream
+            and (int(prev.attrs.get("dca_heads", len(prev.outputs))) + M) <= 8
+        ):
+            wb_ready = all(
+                (by_prod.get(v.id) is None) or any(x.id == by_prod[v.id].id for x in new_nodes[:prev_idx])
+                for v in wb_vals
+            )
+            if not wb_ready:
+                continue
+            p_counts = [int(c) for c in prev.attrs.get("dca_head_counts", [len(prev.outputs)])]
+            pG = len(p_counts)
+            merged_ins = (
+                prev.inputs[:K]
+                + prev.inputs[K : K + pG]
+                + nd.inputs[K : K + G]
+                + prev.inputs[K + pG :]
+                + nd.inputs[K + G :]
+            )
+            merged_counts = p_counts + counts
+            merged_attrs = dict(prev.attrs)
+            merged_attrs["dca_k"] = K
+            merged_attrs["dca_heads"] = sum(merged_counts)
+            merged_attrs["dca_head_counts"] = merged_counts
+            fused = Node(
+                id=prev.id,
+                op=OpKind.DCA_MIX,
+                inputs=merged_ins,
+                outputs=prev.outputs + nd.outputs,
+                attrs=merged_attrs,
+                stream=prev.stream,
+                recompute_group=prev.recompute_group,
+                stage=prev.stage,
+            )
+            for o in fused.outputs:
+                o.producer = fused.id
+                by_prod[o.id] = fused
+            new_nodes[prev_idx] = fused
+            dead_ids.add(nd.id)
+            return True
+    return False
+
+
 def fuse_macro_patterns(graph: IRGraph, *, enable_hire_ce: bool = True) -> IRGraph:
     """Match known SM121A fused-kernel patterns without rigid model templates."""
     # Run iteratively until fixed point (max 4 tiny passes over flat node list)
@@ -216,6 +278,12 @@ def fuse_macro_patterns(graph: IRGraph, *, enable_hire_ce: bool = True) -> IRGra
                     changed = True
                     i += 1
                     continue
+
+            # 7. Merge sibling DCA_MIX nodes sharing the exact same history stack into 1 single-read multi-head op
+            if nd.op == OpKind.DCA_MIX and _try_merge_sibling_dca(nd, new_nodes, by_prod, dead_ids):
+                changed = True
+                i += 1
+                continue
 
             new_nodes.append(nd)
             i += 1

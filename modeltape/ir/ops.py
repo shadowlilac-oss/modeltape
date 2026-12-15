@@ -20,6 +20,7 @@ class OpKind(Enum):
     ENGRAM = auto()
     MHC = auto()
     ATTN_RES = auto()
+    DCA_MIX = auto()
     PLE = auto()
     CE = auto()
 
@@ -94,6 +95,7 @@ class OpKind(Enum):
     BWD_ENGRAM = auto()
     BWD_MHC = auto()
     BWD_ATTN_RES = auto()
+    BWD_DCA_MIX = auto()
     BWD_PLE = auto()
     BWD_CE = auto()
     BWD_RES_RMSNORM = auto()
@@ -170,6 +172,8 @@ BUILTIN_CALL_MAP: dict[str, OpKind] = {
     "engram": OpKind.ENGRAM,
     "mhc": OpKind.MHC,
     "attn_res": OpKind.ATTN_RES,
+    "dca_mix": OpKind.DCA_MIX,
+    "dca_mix3": OpKind.DCA_MIX,
     "ple": OpKind.PLE,
     "ce": OpKind.CE,
     "rmsnorm": OpKind.RMSNORM,

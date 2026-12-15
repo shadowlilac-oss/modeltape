@@ -18,19 +18,19 @@ class SubOp:
     attrs: dict[str, Any]
 
 
-def _can_fuse_node(nd: Node, anchor_shape: tuple[int, ...]) -> bool:
+def _can_fuse_node(nd: Node, anchor_shape: tuple[int, ...], const_ids: set[int]) -> bool:
     if nd.op not in ELEMWISE_FUSIBLE_OPS:
         return False
     if nd.op == OpKind.RMSNORM and str(nd.attrs.get("out_quant", "bf16") or "bf16").lower() != "bf16":
         return False
     if not nd.outputs or nd.outputs[0].shape != anchor_shape:
         return False
-    # Allow same-shape tensor inputs, scalar [1] constants, or 1D [D] RMSNorm weights
+    # Allow same-shape tensor inputs, non-grad scalar [1] constants, or 1D [D] RMSNorm weights
     d_last = anchor_shape[-1] if anchor_shape else 1
     for iv in nd.inputs:
         if iv.shape == anchor_shape:
             continue
-        if iv.shape == (1,) or iv.shape == ():
+        if (iv.shape == (1,) or iv.shape == ()) and iv.id in const_ids:
             continue
         if nd.op == OpKind.RMSNORM and iv.shape == (d_last,):
             continue
@@ -47,6 +47,7 @@ def fuse_elementwise_chains(graph: IRGraph) -> IRGraph:
     nodes = graph.nodes
     cons = graph.value_consumers()
     out_ids = {v.id for v in graph.outputs}
+    const_ids = {nd.outputs[0].id for nd in nodes if nd.op == OpKind.CONSTANT and nd.outputs}
     result: list[Node] = []
 
     i = 0
@@ -58,7 +59,7 @@ def fuse_elementwise_chains(graph: IRGraph) -> IRGraph:
             continue
 
         anchor_shape = nd.outputs[0].shape
-        if not _can_fuse_node(nd, anchor_shape):
+        if not _can_fuse_node(nd, anchor_shape, const_ids):
             result.append(nd)
             i += 1
             continue
@@ -73,7 +74,7 @@ def fuse_elementwise_chains(graph: IRGraph) -> IRGraph:
                 cand.recompute_group != nd.recompute_group
                 or cand.stage != nd.stage
                 or cand.stream != nd.stream
-                or not _can_fuse_node(cand, anchor_shape)
+                or not _can_fuse_node(cand, anchor_shape, const_ids)
             ):
                 break
             rmsnorm_count = sum(1 for x in cluster if x.op == OpKind.RMSNORM)
@@ -91,7 +92,7 @@ def fuse_elementwise_chains(graph: IRGraph) -> IRGraph:
                     and j + 1 < len(nodes)
                     and c_cons[0].id == nodes[j + 1].id
                     and any(iv.id in cluster_val_ids for iv in nodes[j + 1].inputs)
-                    and _can_fuse_node(nodes[j + 1], anchor_shape)
+                    and _can_fuse_node(nodes[j + 1], anchor_shape, const_ids)
                 ):
                     cluster.append(cand)
                     cluster_val_ids.add(cand.outputs[0].id)

@@ -111,11 +111,14 @@ class CudaDriver:
             return
         buf = (ctypes.c_char * len(src_bytes)).from_buffer_copy(src_bytes)
         self._check(self.lib.cuMemcpyHtoD_v2(dst_ptr, ctypes.byref(buf), len(src_bytes)), "cuMemcpyHtoD")
+        # Flush Stream 0 DMA so CU_STREAM_NON_BLOCKING compute streams never race with small staged H2D copies.
+        self._check(self.lib.cuStreamSynchronize(ctypes.c_void_p(0)), "cuStreamSynchronize(0)")
 
     def memcpy_h2d_ptr(self, dst_ptr: int, src_host_ptr: int, nbytes: int) -> None:
         if nbytes <= 0:
             return
         self._check(self.lib.cuMemcpyHtoD_v2(dst_ptr, ctypes.c_void_p(src_host_ptr), nbytes), "cuMemcpyHtoD")
+        self._check(self.lib.cuStreamSynchronize(ctypes.c_void_p(0)), "cuStreamSynchronize(0)")
 
     def memcpy_d2h(self, src_ptr: int, nbytes: int) -> bytes:
         if nbytes <= 0:
