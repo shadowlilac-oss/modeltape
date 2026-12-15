@@ -19,8 +19,9 @@ __device__ __forceinline__ void mt_gemm_blockscaled_impl(
     const float* __restrict__ sB_pair,
     float outer_scale_const,
     int M, int N, int num_k_tiles,
+    int k_start, int k_end,
     int num_m_tiles, int num_n_tiles, int total_tiles,
-    int swz_grp, int sweep_m
+    int swz_grp, int sweep_m, int pol_flags, int accum_c
 ) {
     (void)total_tiles;
     ptx_pragma_mma_throughput();
@@ -81,7 +82,10 @@ __device__ __forceinline__ void mt_gemm_blockscaled_impl(
     if (wid >= 8) {
         ptx_setmaxnreg_dec<40>();
         if (wid == 8) {
-            uint64_t pol_last = ptx_createpolicy_l2_evict_last();
+            uint64_t pol_last  = ptx_createpolicy_l2_evict_last();
+            uint64_t pol_first = ptx_createpolicy_l2_evict_first();
+            uint64_t pol_a = (pol_flags & 1) ? pol_last : pol_first;
+            uint64_t pol_b = (pol_flags & 2) ? pol_last : pol_first;
             constexpr uint32_t TOTAL_TX = static_cast<uint32_t>(A_STG_B + B_STG_B + SFA_STG_B + SFB_STG_B + E_STG_B);
             uint64_t sfa_gbase = reinterpret_cast<uint64_t>(gSFA);
             uint64_t sfb_gbase = reinterpret_cast<uint64_t>(gSFB);
@@ -102,7 +106,7 @@ __device__ __forceinline__ void mt_gemm_blockscaled_impl(
                 int m_tile, n_tile;
                 ptx_serpentine_tile_2d(tile_id, num_m_tiles, num_n_tiles, swz_grp, sweep_m, m_tile, n_tile);
 
-                for (int k_tile = 0; k_tile < num_k_tiles; ++k_tile) {
+                for (int k_tile = k_start; k_tile < k_end; ++k_tile) {
                     if (p_cnt >= AB_STAGES) {
                         if (lane == 0) {
                             ptx_mbar_wait_parity_acquire_cta(
@@ -114,14 +118,14 @@ __device__ __forceinline__ void mt_gemm_blockscaled_impl(
                     if (lane == 0) {
                         uint32_t bar = sbase + OFF_FULL_MB + static_cast<uint32_t>(p_idx) * 8u;
                         ptx_mbar_arrive_expect_tx_release_cta(bar, TOTAL_TX);
-                        ptx_tma_load_2d_hint(sbase + OFF_A + p_idx * A_STG_B, tmap_a, k_tile * A_K_BYTES, m_tile * TILE_M, bar, pol_last);
-                        ptx_tma_load_2d_hint(sbase + OFF_B + p_idx * B_STG_B, tmap_b, k_tile * B_K_BYTES, n_tile * TILE_N, bar, pol_last);
+                        ptx_tma_load_2d_hint(sbase + OFF_A + p_idx * A_STG_B, tmap_a, k_tile * A_K_BYTES, m_tile * TILE_M, bar, pol_a);
+                        ptx_tma_load_2d_hint(sbase + OFF_B + p_idx * B_STG_B, tmap_b, k_tile * B_K_BYTES, n_tile * TILE_N, bar, pol_b);
                         uint64_t tm = static_cast<uint64_t>(m_tile) * num_k_tiles + k_tile;
                         uint64_t tn = static_cast<uint64_t>(n_tile) * num_k_tiles + k_tile;
-                        ptx_cp_async_bulk_g2s_oob_hint(sbase + OFF_SFA + p_idx * SFA_STG_B, sfa_gbase + tm * SFA_STG_B, SFA_STG_B, bar, pol_last);
-                        ptx_cp_async_bulk_g2s_oob_hint(sbase + OFF_SFB + p_idx * SFB_STG_B, sfb_gbase + tn * SFB_STG_B, SFB_STG_B, bar, pol_last);
+                        ptx_cp_async_bulk_g2s_oob_hint(sbase + OFF_SFA + p_idx * SFA_STG_B, sfa_gbase + tm * SFA_STG_B, SFA_STG_B, bar, pol_a);
+                        ptx_cp_async_bulk_g2s_oob_hint(sbase + OFF_SFB + p_idx * SFB_STG_B, sfb_gbase + tn * SFB_STG_B, SFB_STG_B, bar, pol_b);
                         if constexpr (IS_SPARSE) {
-                            ptx_cp_async_bulk_g2s_oob_hint(sbase + OFF_E + p_idx * E_STG_B, e_gbase + tm * E_STG_B, E_STG_B, bar, pol_last);
+                            ptx_cp_async_bulk_g2s_oob_hint(sbase + OFF_E + p_idx * E_STG_B, e_gbase + tm * E_STG_B, E_STG_B, bar, pol_a);
                         }
                     }
                     ++p_cnt;
@@ -185,7 +189,7 @@ __device__ __forceinline__ void mt_gemm_blockscaled_impl(
                 acc[wm][wn][0] = acc[wm][wn][1] = acc[wm][wn][2] = acc[wm][wn][3] = 0.0f;
 
         #pragma unroll 1
-        for (int k_tile = 0; k_tile < num_k_tiles; ++k_tile) {
+        for (int k_tile = k_start; k_tile < k_end; ++k_tile) {
             ptx_mbar_wait_parity_acquire_cta(sbase + OFF_FULL_MB + static_cast<uint32_t>(c_idx) * 8u, c_par);
             uint32_t stg = ptx_smem_epoch_u32(static_cast<uint32_t>(c_idx));
 
@@ -317,7 +321,7 @@ __device__ __forceinline__ void mt_gemm_blockscaled_impl(
             gemm_epilogue_stg_bf16<NUM_WM, true>(
                 acc, outer_scale, sbase + OFF_SC + static_cast<uint32_t>(wid * 1024),
                 gC, M, N, m_t * TILE_M + rm0, n_t * TILE_N + cn0,
-                g_lane, t_lane, lane, pol_first
+                g_lane, t_lane, lane, pol_first, accum_c
             );
         }
 
@@ -342,12 +346,14 @@ extern "C" __global__ __launch_bounds__(384, 1) void NAME( \
     const float* __restrict__ sB_pair, \
     float outer_scale_const, \
     int M, int N, int num_k_tiles, \
+    int k_start, int k_end, \
     int num_m_tiles, int num_n_tiles, int total_tiles, \
-    int swz_grp, int sweep_m \
+    int swz_grp, int sweep_m, int pol_flags, int accum_c \
 ) { \
     mt_gemm_blockscaled_impl<MODE, TM, TMA_EPI>( \
         &tmap_a, &tmap_b, &tmap_c, gSFA, gSFB, gE, gC, sA_pair, sB_pair, outer_scale_const, \
-        M, N, num_k_tiles, num_m_tiles, num_n_tiles, total_tiles, swz_grp, sweep_m); \
+        M, N, num_k_tiles, k_start, k_end, num_m_tiles, num_n_tiles, total_tiles, \
+        swz_grp, sweep_m, pol_flags, accum_c); \
 }
 
 DEFINE_BS_GEMM(mt_gemm_nvfp4_d_256_stg,  0, 256, false)

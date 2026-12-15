@@ -223,14 +223,19 @@ extern "C" __global__ void mt_soap_bmm_lq_hmma(
     }
 }
 
-// 4. On-GPU Batched Modified Gram-Schmidt QR + Rayleigh Norm Sort + Sign Match (float4 128-bit, B <= 512, 0 SPILLS).
-//    Grid = (nb, 1, 1), block = (256, 1, 1) (8 warps parallelize trailing columns)
-extern "C" __global__ void mt_soap_batched_qr_rayleigh(
+// 4. On-GPU Blocked-Panel (P=16) SMEM MGS QR + Parallel Bitonic Rayleigh Sort + Coalesced Sign-Match Transpose (B <= 512, 0 SPILLS).
+//    __launch_bounds__(256, 1) keeps active Z_col working set inside L2 cache even for large pooled grids!
+//    Grid = (nb, 1, 1), block = (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256, 1) void mt_soap_batched_qr_rayleigh(
     float* __restrict__ Z_col,               // [nb, B, B] column-major FP32 (in-place orthonormalized)
     const __nv_bfloat16* __restrict__ Q_old, // [nb, B, B] row-major BF16
     __nv_bfloat16* __restrict__ Q_new,       // [nb, B, B] row-major BF16
     int B
 ) {
+    constexpr int PANEL_P = 16;
+    constexpr int MAX_B   = 512;
+    constexpr int S_PAD   = 516; // 16-byte aligned (float4 safe) & avoids 16-way bank conflicts in row transpose
+
     int b = blockIdx.x;
     int tid = threadIdx.x;
     int bdim = blockDim.x;
@@ -241,13 +246,18 @@ extern "C" __global__ void mt_soap_batched_qr_rayleigh(
     const __nv_bfloat16* Qob = Q_old + static_cast<int64_t>(b) * B * B;
     __nv_bfloat16* Qnb       = Q_new + static_cast<int64_t>(b) * B * B;
 
-    __shared__ __align__(16) float s_qj[512];
-    __shared__ float s_norms[512];
-    __shared__ int32_t s_ord[512];
+    __shared__ __align__(16) float sPanel[PANEL_P * S_PAD];
+    __shared__ float s_key[MAX_B];
+    __shared__ int32_t s_ord[MAX_B];
+    __shared__ float s_dot[16 * 17];
+    __shared__ float s_sgn[16];
     __shared__ float s_nrm_inv;
 
     bool vec4_ok = ((B & 3) == 0);
     int B4 = B >> 2;
+    int s_stride = ((B + 3) & ~3) + 4; // 16-byte aligned & (s_stride % 8 == 4)
+    if (s_stride > S_PAD) s_stride = S_PAD;
+    int s_stride4 = s_stride >> 2;
 
     // 1. Compute column norms ||L_s q_j||^2 across 8 warps (128-bit float4).
     for (int j = wid; j < B; j += 8) {
@@ -267,133 +277,266 @@ extern "C" __global__ void mt_soap_batched_qr_rayleigh(
         }
         sq = warp_reduce_sum(sq);
         if (lane == 0) {
-            s_norms[j] = sq;
+            s_key[j] = sq;
             s_ord[j] = j;
         }
     }
-    __syncthreads();
-
-    // 2. Sort column order descending by Rayleigh norm (single thread, fast for B <= 512).
-    if (tid == 0) {
-        for (int i = 1; i < B; ++i) {
-            int key_id = s_ord[i];
-            float key_v = s_norms[key_id];
-            int k = i - 1;
-            while (k >= 0 && s_norms[s_ord[k]] < key_v) {
-                s_ord[k + 1] = s_ord[k];
-                k--;
-            }
-            s_ord[k + 1] = key_id;
-        }
+    int n_pow2 = 1;
+    while (n_pow2 < B) n_pow2 <<= 1;
+    for (int i = B + tid; i < n_pow2; i += bdim) {
+        s_key[i] = -1.0f;
+        s_ord[i] = i;
     }
     __syncthreads();
 
-    // 3. Parallel 128-bit Modified Gram-Schmidt QR (8 warps process trailing columns concurrently).
-    for (int step = 0; step < B; ++step) {
-        int j = s_ord[step];
-        float* cj = Zb + static_cast<int64_t>(j) * B;
-        float sq = 0.0f;
-        for (int r = tid; r < B; r += bdim) {
-            float v = cj[r];
-            s_qj[r] = v;
-            sq = __fmaf_rn(v, v, sq);
-        }
-        sq = block_reduce_sum_256(sq);
-        if (sq < 1e-20f) {
-            for (int r = tid; r < B; r += bdim) s_qj[r] = (r == step) ? 1.0f : 0.0f;
-            __syncthreads();
-            for (int p = 0; p < step; ++p) {
-                const float* cp = Zb + static_cast<int64_t>(s_ord[p]) * B;
-                float dp = 0.0f;
-                for (int r = tid; r < B; r += bdim) dp = __fmaf_rn(s_qj[r], cp[r], dp);
-                dp = block_reduce_sum_256(dp);
-                for (int r = tid; r < B; r += bdim) s_qj[r] = __fmaf_rn(-dp, cp[r], s_qj[r]);
-                __syncthreads();
+    // 2. Parallel 256-thread bitonic sort descending by Rayleigh norm (handles any B <= 512).
+    for (int size = 2; size <= n_pow2; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int idx = tid; idx < (n_pow2 >> 1); idx += bdim) {
+                int blk = idx / stride;
+                int off = idx - blk * stride;
+                int i0 = blk * (stride << 1) + off;
+                int i1 = i0 + stride;
+                bool desc = ((i0 & size) == 0);
+                float k0 = s_key[i0], k1 = s_key[i1];
+                int32_t o0 = s_ord[i0], o1 = s_ord[i1];
+                bool swap = desc ? (k0 < k1 || (k0 == k1 && o0 > o1))
+                                 : (k0 > k1 || (k0 == k1 && o0 < o1));
+                if (swap) {
+                    s_key[i0] = k1; s_key[i1] = k0;
+                    s_ord[i0] = o1; s_ord[i1] = o0;
+                }
             }
-            sq = 0.0f;
-            for (int r = tid; r < B; r += bdim) sq = __fmaf_rn(s_qj[r], s_qj[r], sq);
-            sq = block_reduce_sum_256(sq);
+            __syncthreads();
         }
-        if (tid == 0) s_nrm_inv = fast_rsqrt_f32(fmaxf(sq, 1e-24f));
-        __syncthreads();
-        float inv_n = s_nrm_inv;
-        for (int r = tid; r < B; r += bdim) {
-            float qv = s_qj[r] * inv_n;
-            s_qj[r] = qv;
-            cj[r] = qv;
+    }
+
+    // 3. Blocked-Panel (P=16) SMEM-resident Modified Gram-Schmidt QR (16x less L2/DRAM traffic!).
+    for (int p0 = 0; p0 < B; p0 += PANEL_P) {
+        int p_cnt = (p0 + PANEL_P <= B) ? PANEL_P : (B - p0);
+
+        // 3a. Load panel columns into sPanel[0..p_cnt-1][0..B-1]
+        for (int k = wid; k < p_cnt; k += 8) {
+            const float* src = Zb + static_cast<int64_t>(s_ord[p0 + k]) * B;
+            float* dst = sPanel + k * s_stride;
+            if (vec4_ok) {
+                const float4* src4 = reinterpret_cast<const float4*>(src);
+                float4* dst4 = reinterpret_cast<float4*>(dst);
+                for (int r4 = lane; r4 < B4; r4 += 32) dst4[r4] = src4[r4];
+            } else {
+                for (int r = lane; r < B; r += 32) dst[r] = src[r];
+            }
         }
         __syncthreads();
 
-        if (vec4_ok) {
-            const float4* qj4 = reinterpret_cast<const float4*>(s_qj);
-            for (int s2 = step + 1 + wid; s2 < B; s2 += 8) {
-                float4* ck4 = reinterpret_cast<float4*>(Zb + static_cast<int64_t>(s_ord[s2]) * B);
+        // 3b. Orthonormalize panel columns in SMEM (with DGKS re-orthogonalization on severe cancellation!)
+        for (int k = 0; k < p_cnt; ++k) {
+            int step = p0 + k;
+            float* pk = sPanel + k * s_stride;
+            float sq = 0.0f;
+            for (int r = tid; r < B; r += bdim) {
+                float v = pk[r];
+                sq = __fmaf_rn(v, v, sq);
+            }
+            sq = block_reduce_sum_256(sq);
+            float orig_sq = s_key[step];
+            if (sq < 1e-20f) {
+                for (int r = tid; r < B; r += bdim) pk[r] = (r == step) ? 1.0f : 0.0f;
+                __syncthreads();
+                for (int p = 0; p < step; ++p) {
+                    const float* cp = Zb + static_cast<int64_t>(s_ord[p]) * B;
+                    float dp = 0.0f;
+                    for (int r = tid; r < B; r += bdim) dp = __fmaf_rn(pk[r], cp[r], dp);
+                    dp = block_reduce_sum_256(dp);
+                    for (int r = tid; r < B; r += bdim) pk[r] = __fmaf_rn(-dp, cp[r], pk[r]);
+                    __syncthreads();
+                }
+                sq = 0.0f;
+                for (int r = tid; r < B; r += bdim) sq = __fmaf_rn(pk[r], pk[r], sq);
+                sq = block_reduce_sum_256(sq);
+            } else if (step > 0 && sq < 0.05f * orig_sq) {
+                // DGKS re-orthogonalization when severe cancellation occurred (>95% energy projected out)
+                for (int p = 0; p < step; ++p) {
+                    const float* cp = Zb + static_cast<int64_t>(s_ord[p]) * B;
+                    float dp = 0.0f;
+                    for (int r = tid; r < B; r += bdim) dp = __fmaf_rn(pk[r], cp[r], dp);
+                    dp = block_reduce_sum_256(dp);
+                    for (int r = tid; r < B; r += bdim) pk[r] = __fmaf_rn(-dp, cp[r], pk[r]);
+                    __syncthreads();
+                }
+                sq = 0.0f;
+                for (int r = tid; r < B; r += bdim) sq = __fmaf_rn(pk[r], pk[r], sq);
+                sq = block_reduce_sum_256(sq);
+            }
+            if (tid == 0) s_nrm_inv = fast_rsqrt_f32(fmaxf(sq, 1e-24f));
+            __syncthreads();
+            float inv_n = s_nrm_inv;
+            float* cj = Zb + static_cast<int64_t>(s_ord[step]) * B;
+            for (int r = tid; r < B; r += bdim) {
+                float qv = pk[r] * inv_n;
+                pk[r] = qv;
+                cj[r] = qv;
+            }
+            __syncthreads();
+
+            // Project remaining columns inside the panel (SMEM-only)
+            for (int k2 = k + 1 + wid; k2 < p_cnt; k2 += 8) {
+                float* p2 = sPanel + k2 * s_stride;
                 float dot = 0.0f;
-                if (B4 <= 32) {
-                    float4 c0 = (lane < B4) ? ck4[lane] : make_float4(0, 0, 0, 0);
-                    float4 q0 = (lane < B4) ? qj4[lane] : make_float4(0, 0, 0, 0);
-                    dot = __fmaf_rn(q0.x, c0.x, __fmaf_rn(q0.y, c0.y, __fmaf_rn(q0.z, c0.z, q0.w * c0.w)));
-                    dot = warp_reduce_sum(dot);
-                    if (lane < B4) {
-                        c0.x = __fmaf_rn(-dot, q0.x, c0.x);
-                        c0.y = __fmaf_rn(-dot, q0.y, c0.y);
-                        c0.z = __fmaf_rn(-dot, q0.z, c0.z);
-                        c0.w = __fmaf_rn(-dot, q0.w, c0.w);
-                        ck4[lane] = c0;
-                    }
-                } else if (B4 <= 64) {
-                    float4 c0 = ck4[lane];
-                    float4 q0 = qj4[lane];
-                    float4 c1 = (lane + 32 < B4) ? ck4[lane + 32] : make_float4(0, 0, 0, 0);
-                    float4 q1 = (lane + 32 < B4) ? qj4[lane + 32] : make_float4(0, 0, 0, 0);
-                    dot = __fmaf_rn(q0.x, c0.x, __fmaf_rn(q0.y, c0.y, __fmaf_rn(q0.z, c0.z, q0.w * c0.w)));
-                    dot = __fmaf_rn(q1.x, c1.x, __fmaf_rn(q1.y, c1.y, __fmaf_rn(q1.z, c1.z, __fmaf_rn(q1.w, c1.w, dot))));
-                    dot = warp_reduce_sum(dot);
-                    c0.x = __fmaf_rn(-dot, q0.x, c0.x); c0.y = __fmaf_rn(-dot, q0.y, c0.y);
-                    c0.z = __fmaf_rn(-dot, q0.z, c0.z); c0.w = __fmaf_rn(-dot, q0.w, c0.w);
-                    ck4[lane] = c0;
-                    if (lane + 32 < B4) {
-                        c1.x = __fmaf_rn(-dot, q1.x, c1.x); c1.y = __fmaf_rn(-dot, q1.y, c1.y);
-                        c1.z = __fmaf_rn(-dot, q1.z, c1.z); c1.w = __fmaf_rn(-dot, q1.w, c1.w);
-                        ck4[lane + 32] = c1;
-                    }
-                } else {
+                if (vec4_ok) {
+                    const float4* q4 = reinterpret_cast<const float4*>(pk);
+                    float4* c4 = reinterpret_cast<float4*>(p2);
                     for (int r4 = lane; r4 < B4; r4 += 32) {
-                        float4 q = qj4[r4], c = ck4[r4];
+                        float4 q = q4[r4], c = c4[r4];
                         dot = __fmaf_rn(q.x, c.x, __fmaf_rn(q.y, c.y, __fmaf_rn(q.z, c.z, __fmaf_rn(q.w, c.w, dot))));
                     }
                     dot = warp_reduce_sum(dot);
                     for (int r4 = lane; r4 < B4; r4 += 32) {
-                        float4 q = qj4[r4], c = ck4[r4];
+                        float4 q = q4[r4], c = c4[r4];
                         c.x = __fmaf_rn(-dot, q.x, c.x); c.y = __fmaf_rn(-dot, q.y, c.y);
                         c.z = __fmaf_rn(-dot, q.z, c.z); c.w = __fmaf_rn(-dot, q.w, c.w);
-                        ck4[r4] = c;
+                        c4[r4] = c;
+                    }
+                } else {
+                    for (int r = lane; r < B; r += 32) dot = __fmaf_rn(pk[r], p2[r], dot);
+                    dot = warp_reduce_sum(dot);
+                    for (int r = lane; r < B; r += 32) p2[r] = __fmaf_rn(-dot, pk[r], p2[r]);
+                }
+            }
+            __syncthreads();
+        }
+
+        // 3c. Bulk register-resident trailing projection against ALL p_cnt orthonormal panel columns (1 read + 1 write!)
+        int trail0 = p0 + p_cnt;
+        if (trail0 < B) {
+            if (vec4_ok && B4 <= 32) {
+                for (int s2 = trail0 + wid; s2 < B; s2 += 8) {
+                    float4* ck4 = reinterpret_cast<float4*>(Zb + static_cast<int64_t>(s_ord[s2]) * B);
+                    float4 c0 = (lane < B4) ? ck4[lane] : make_float4(0, 0, 0, 0);
+                    for (int k = 0; k < p_cnt; ++k) {
+                        const float4* q4 = reinterpret_cast<const float4*>(sPanel + k * s_stride);
+                        float4 q0 = (lane < B4) ? q4[lane] : make_float4(0, 0, 0, 0);
+                        float dot = __fmaf_rn(q0.x, c0.x, __fmaf_rn(q0.y, c0.y, __fmaf_rn(q0.z, c0.z, q0.w * c0.w)));
+                        dot = warp_reduce_sum(dot);
+                        c0.x = __fmaf_rn(-dot, q0.x, c0.x); c0.y = __fmaf_rn(-dot, q0.y, c0.y);
+                        c0.z = __fmaf_rn(-dot, q0.z, c0.z); c0.w = __fmaf_rn(-dot, q0.w, c0.w);
+                    }
+                    if (lane < B4) ck4[lane] = c0;
+                }
+            } else if (vec4_ok && B4 <= 64) {
+                for (int s2 = trail0 + wid; s2 < B; s2 += 8) {
+                    float4* ck4 = reinterpret_cast<float4*>(Zb + static_cast<int64_t>(s_ord[s2]) * B);
+                    float4 c0 = ck4[lane];
+                    float4 c1 = (lane + 32 < B4) ? ck4[lane + 32] : make_float4(0, 0, 0, 0);
+                    for (int k = 0; k < p_cnt; ++k) {
+                        const float4* q4 = reinterpret_cast<const float4*>(sPanel + k * s_stride);
+                        float4 q0 = q4[lane];
+                        float4 q1 = (lane + 32 < B4) ? q4[lane + 32] : make_float4(0, 0, 0, 0);
+                        float dot = __fmaf_rn(q0.x, c0.x, __fmaf_rn(q0.y, c0.y, __fmaf_rn(q0.z, c0.z, q0.w * c0.w)));
+                        dot = __fmaf_rn(q1.x, c1.x, __fmaf_rn(q1.y, c1.y, __fmaf_rn(q1.z, c1.z, __fmaf_rn(q1.w, c1.w, dot))));
+                        dot = warp_reduce_sum(dot);
+                        c0.x = __fmaf_rn(-dot, q0.x, c0.x); c0.y = __fmaf_rn(-dot, q0.y, c0.y);
+                        c0.z = __fmaf_rn(-dot, q0.z, c0.z); c0.w = __fmaf_rn(-dot, q0.w, c0.w);
+                        c1.x = __fmaf_rn(-dot, q1.x, c1.x); c1.y = __fmaf_rn(-dot, q1.y, c1.y);
+                        c1.z = __fmaf_rn(-dot, q1.z, c1.z); c1.w = __fmaf_rn(-dot, q1.w, c1.w);
+                    }
+                    ck4[lane] = c0;
+                    if (lane + 32 < B4) ck4[lane + 32] = c1;
+                }
+            } else if (vec4_ok && B4 <= 128) {
+                for (int s2 = trail0 + wid; s2 < B; s2 += 8) {
+                    float4* ck4 = reinterpret_cast<float4*>(Zb + static_cast<int64_t>(s_ord[s2]) * B);
+                    float4 c0 = ck4[lane];
+                    float4 c1 = ck4[lane + 32];
+                    float4 c2 = (lane + 64 < B4) ? ck4[lane + 64] : make_float4(0, 0, 0, 0);
+                    float4 c3 = (lane + 96 < B4) ? ck4[lane + 96] : make_float4(0, 0, 0, 0);
+                    for (int k = 0; k < p_cnt; ++k) {
+                        const float4* q4 = reinterpret_cast<const float4*>(sPanel + k * s_stride);
+                        float4 q0 = q4[lane];
+                        float4 q1 = q4[lane + 32];
+                        float4 q2 = (lane + 64 < B4) ? q4[lane + 64] : make_float4(0, 0, 0, 0);
+                        float4 q3 = (lane + 96 < B4) ? q4[lane + 96] : make_float4(0, 0, 0, 0);
+                        float dot = __fmaf_rn(q0.x, c0.x, __fmaf_rn(q0.y, c0.y, __fmaf_rn(q0.z, c0.z, q0.w * c0.w)));
+                        dot = __fmaf_rn(q1.x, c1.x, __fmaf_rn(q1.y, c1.y, __fmaf_rn(q1.z, c1.z, __fmaf_rn(q1.w, c1.w, dot))));
+                        dot = __fmaf_rn(q2.x, c2.x, __fmaf_rn(q2.y, c2.y, __fmaf_rn(q2.z, c2.z, __fmaf_rn(q2.w, c2.w, dot))));
+                        dot = __fmaf_rn(q3.x, c3.x, __fmaf_rn(q3.y, c3.y, __fmaf_rn(q3.z, c3.z, __fmaf_rn(q3.w, c3.w, dot))));
+                        dot = warp_reduce_sum(dot);
+                        c0.x = __fmaf_rn(-dot, q0.x, c0.x); c0.y = __fmaf_rn(-dot, q0.y, c0.y);
+                        c0.z = __fmaf_rn(-dot, q0.z, c0.z); c0.w = __fmaf_rn(-dot, q0.w, c0.w);
+                        c1.x = __fmaf_rn(-dot, q1.x, c1.x); c1.y = __fmaf_rn(-dot, q1.y, c1.y);
+                        c1.z = __fmaf_rn(-dot, q1.z, c1.z); c1.w = __fmaf_rn(-dot, q1.w, c1.w);
+                        c2.x = __fmaf_rn(-dot, q2.x, c2.x); c2.y = __fmaf_rn(-dot, q2.y, c2.y);
+                        c2.z = __fmaf_rn(-dot, q2.z, c2.z); c2.w = __fmaf_rn(-dot, q2.w, c2.w);
+                        c3.x = __fmaf_rn(-dot, q3.x, c3.x); c3.y = __fmaf_rn(-dot, q3.y, c3.y);
+                        c3.z = __fmaf_rn(-dot, q3.z, c3.z); c3.w = __fmaf_rn(-dot, q3.w, c3.w);
+                    }
+                    ck4[lane] = c0;
+                    ck4[lane + 32] = c1;
+                    if (lane + 64 < B4) ck4[lane + 64] = c2;
+                    if (lane + 96 < B4) ck4[lane + 96] = c3;
+                }
+            } else {
+                for (int s2 = trail0 + wid; s2 < B; s2 += 8) {
+                    float* ck = Zb + static_cast<int64_t>(s_ord[s2]) * B;
+                    for (int k = 0; k < p_cnt; ++k) {
+                        const float* pk = sPanel + k * s_stride;
+                        float dot = 0.0f;
+                        for (int r = lane; r < B; r += 32) dot = __fmaf_rn(pk[r], ck[r], dot);
+                        dot = warp_reduce_sum(dot);
+                        for (int r = lane; r < B; r += 32) ck[r] = __fmaf_rn(-dot, pk[r], ck[r]);
                     }
                 }
             }
-        } else {
-            for (int s2 = step + 1 + wid; s2 < B; s2 += 8) {
-                float* ck = Zb + static_cast<int64_t>(s_ord[s2]) * B;
-                float dot = 0.0f;
-                for (int r = lane; r < B; r += 32) dot = __fmaf_rn(s_qj[r], ck[r], dot);
-                dot = warp_reduce_sum(dot);
-                for (int r = lane; r < B; r += 32) ck[r] = __fmaf_rn(-dot, s_qj[r], ck[r]);
+            __syncthreads();
+        }
+    }
+
+    // 4. Coalesced row-major sign-match against Q_old & coalesced row-major BF16 store to Q_new (16-col strips via sPanel).
+    (void)s_stride4;
+    int c_loc = tid & 15;
+    int r_off = tid >> 4;
+    for (int col0 = 0; col0 < B; col0 += PANEL_P) {
+        int p_cnt = (col0 + PANEL_P <= B) ? PANEL_P : (B - col0);
+        for (int k = wid; k < p_cnt; k += 8) {
+            const float* src = Zb + static_cast<int64_t>(s_ord[col0 + k]) * B;
+            float* dst = sPanel + k * s_stride;
+            if (vec4_ok) {
+                const float4* src4 = reinterpret_cast<const float4*>(src);
+                float4* dst4 = reinterpret_cast<float4*>(dst);
+                for (int r4 = lane; r4 < B4; r4 += 32) dst4[r4] = src4[r4];
+            } else {
+                for (int r = lane; r < B; r += 32) dst[r] = src[r];
             }
         }
         __syncthreads();
-    }
 
-    // 4. Sign-match against Q_old & store row-major BF16 Q_new.
-    for (int step = wid; step < B; step += 8) {
-        const float* cj = Zb + static_cast<int64_t>(s_ord[step]) * B;
-        float dot_o = 0.0f;
-        for (int r = lane; r < B; r += 32) {
-            dot_o = __fmaf_rn(cj[r], __bfloat162float(Qob[static_cast<int64_t>(r) * B + step]), dot_o);
+        float acc = 0.0f;
+        if (c_loc < p_cnt) {
+            const float* scol = sPanel + c_loc * s_stride;
+            int gc = col0 + c_loc;
+            for (int r = r_off; r < B; r += 16) {
+                acc = __fmaf_rn(scol[r], __bfloat162float(Qob[static_cast<int64_t>(r) * B + gc]), acc);
+            }
         }
-        dot_o = warp_reduce_sum(dot_o);
-        float sgn = (dot_o >= 0.0f) ? 1.0f : -1.0f;
-        for (int r = lane; r < B; r += 32) {
-            Qnb[static_cast<int64_t>(r) * B + step] = __float2bfloat16(sgn * cj[r]);
+        s_dot[r_off * 17 + c_loc] = acc;
+        __syncthreads();
+
+        if (tid < p_cnt) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int rr = 0; rr < 16; ++rr) sum += s_dot[rr * 17 + tid];
+            s_sgn[tid] = (sum >= 0.0f) ? 1.0f : -1.0f;
         }
+        __syncthreads();
+
+        if (c_loc < p_cnt) {
+            const float* scol = sPanel + c_loc * s_stride;
+            float sgn = s_sgn[c_loc];
+            int gc = col0 + c_loc;
+            for (int r = r_off; r < B; r += 16) {
+                Qnb[static_cast<int64_t>(r) * B + gc] = __float2bfloat16(sgn * scol[r]);
+            }
+        }
+        __syncthreads();
     }
 }

@@ -23,8 +23,22 @@ def _elem_scale2(dtype: str) -> int:
 
 def prepare_embed(ctx: ExecContext, node: Node) -> None:
     n_dy = int(node.attrs["n_out_grads"])
-    w_shape = node.inputs[n_dy + 1].shape
-    ctx.alloc_scratch(node.id, "dw_f32", w_shape, "f32")
+    tok_v = node.inputs[n_dy]
+    w_v = node.inputs[n_dy + 1]
+    T = numel(tok_v.shape)
+    V, D = w_v.shape
+    dw_dtype = node.outputs[0].dtype if node.outputs else "bf16"
+    if dw_dtype != "bf16":
+        return
+    if T < V:
+        # Compact unique-token FP32 scratch: min(T, V) rows instead of full V rows!
+        ctx.alloc_scratch(node.id, "v2u", (V,), "i32")
+        ctx.alloc_scratch(node.id, "u2v", (max(1, T),), "i32")
+        ctx.alloc_scratch(node.id, "slot_of_t", (max(1, T),), "i32")
+        ctx.alloc_scratch(node.id, "n_uniq", (1,), "i32")
+        ctx.alloc_scratch(node.id, "dw_uniq_f32", (max(1, T), D), "f32")
+    else:
+        ctx.alloc_scratch(node.id, "dw_f32", (V, D), "f32")
 
 
 def launch_embed(
@@ -47,22 +61,69 @@ def launch_embed(
     dys, fwd_ins, _, grad_map, _ = extract_bwd_parts(node, ins, outs)
     tok, w = fwd_ins[0], fwd_ins[1]
     dw_out = grad_map[1]
-    dw_f32 = ctx.get_scratch(node.id, "dw_f32")
-    drv.memset_async(dw_f32.ptr, 0, dw_f32.nbytes, stream)
     T = tok.numel
     V, D = w.shape
-    fn = ctx.get_csrc_fn(_EMBED_SLICE_SRC, "mt_embed_bwd")
+    fn_bwd = ctx.get_csrc_fn(_EMBED_SLICE_SRC, "mt_embed_bwd")
+
+    if dw_out.dtype != "bf16":
+        drv.memset_async(dw_out.ptr, 0, dw_out.nbytes, stream)
+        drv.launch(
+            fn_bwd, (T, 1, 1), (256, 1, 1),
+            [c_ptr(tok.ptr), c_ptr(dys[0].ptr), c_ptr(dw_out.ptr), c_i64(T), c_i32(D), c_i32(V)],
+            stream,
+        )
+        return
+
+    if T < V and (node.id, "dw_uniq_f32") in ctx.scratch:
+        v2u = ctx.get_scratch(node.id, "v2u")
+        u2v = ctx.get_scratch(node.id, "u2v")
+        slot_of_t = ctx.get_scratch(node.id, "slot_of_t")
+        n_uniq = ctx.get_scratch(node.id, "n_uniq")
+        dw_uniq = ctx.get_scratch(node.id, "dw_uniq_f32")
+
+        drv.memset_async(dw_out.ptr, 0, dw_out.nbytes, stream)
+        drv.memset_async(v2u.ptr, 0xFF, v2u.nbytes, stream)
+        drv.memset_async(n_uniq.ptr, 0, n_uniq.nbytes, stream)
+        if T == 0:
+            return
+
+        fn_claim = ctx.get_csrc_fn(_EMBED_SLICE_SRC, "mt_embed_bwd_claim_tokens")
+        fn_res = ctx.get_csrc_fn(_EMBED_SLICE_SRC, "mt_embed_bwd_resolve_and_zero")
+        fn_commit = ctx.get_csrc_fn(_EMBED_SLICE_SRC, "mt_embed_bwd_commit_bf16")
+
+        drv.launch(
+            fn_claim, (cdiv(T, 256), 1, 1), (256, 1, 1),
+            [c_ptr(tok.ptr), c_ptr(v2u.ptr), c_ptr(u2v.ptr), c_ptr(n_uniq.ptr), c_i64(T), c_i32(V)],
+            stream,
+        )
+        drv.launch(
+            fn_res, (T, 1, 1), (256, 1, 1),
+            [c_ptr(tok.ptr), c_ptr(v2u.ptr), c_ptr(n_uniq.ptr), c_ptr(slot_of_t.ptr), c_ptr(dw_uniq.ptr), c_i64(T), c_i32(D), c_i32(V)],
+            stream,
+        )
+        # Reuse mt_embed_bwd directly on compact [T, D] FP32 buffer via slot_of_t!
+        drv.launch(
+            fn_bwd, (T, 1, 1), (256, 1, 1),
+            [c_ptr(slot_of_t.ptr), c_ptr(dys[0].ptr), c_ptr(dw_uniq.ptr), c_i64(T), c_i32(D), c_i32(T)],
+            stream,
+        )
+        drv.launch(
+            fn_commit, (T, 1, 1), (256, 1, 1),
+            [c_ptr(u2v.ptr), c_ptr(n_uniq.ptr), c_ptr(dw_uniq.ptr), c_ptr(dw_out.ptr), c_i64(T), c_i32(D)],
+            stream,
+        )
+        return
+
+    dw_f32 = ctx.get_scratch(node.id, "dw_f32")
+    drv.memset_async(dw_f32.ptr, 0, dw_f32.nbytes, stream)
     drv.launch(
-        fn, (T, 1, 1), (256, 1, 1),
+        fn_bwd, (T, 1, 1), (256, 1, 1),
         [c_ptr(tok.ptr), c_ptr(dys[0].ptr), c_ptr(dw_f32.ptr), c_i64(T), c_i32(D), c_i32(V)],
         stream,
     )
-    if dw_out.dtype == "bf16":
-        n = dw_out.numel
-        fn_c = ctx.get_csrc_fn(_BASIC_SRC, "mt_cast_f32_to_bf16")
-        drv.launch(fn_c, (cdiv(n, 2048), 1, 1), (256, 1, 1), [c_ptr(dw_f32.ptr), c_ptr(dw_out.ptr), c_i64(n)], stream)
-    else:
-        drv.memcpy_d2d_async(dw_out.ptr, dw_f32.ptr, dw_out.nbytes, stream)
+    n = dw_out.numel
+    fn_c = ctx.get_csrc_fn(_BASIC_SRC, "mt_cast_f32_to_bf16")
+    drv.launch(fn_c, (cdiv(n, 2048), 1, 1), (256, 1, 1), [c_ptr(dw_f32.ptr), c_ptr(dw_out.ptr), c_i64(n)], stream)
 
 
 def launch_split_concat(
