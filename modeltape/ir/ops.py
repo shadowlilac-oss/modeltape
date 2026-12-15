@@ -1,0 +1,193 @@
+"""Flat primitive and fused op catalog for modeltape's SSA IR."""
+
+from __future__ import annotations
+
+from enum import Enum, auto
+
+
+class OpKind(Enum):
+    # --- Macro SM121A Forward Ops ---
+    EMBED = auto()
+    GEMM = auto()
+    ATTN = auto()
+    SPARSE_INDEX = auto()
+    GDN = auto()
+    KDA = auto()
+    SSD = auto()
+    MOE = auto()
+    CONV1D = auto()
+    ENGRAM = auto()
+    MHC = auto()
+    ATTN_RES = auto()
+    PLE = auto()
+    CE = auto()
+
+    # --- Pre-Built Hand-Tuned SM121A Fused Ops (matched by fuse_macro.py) ---
+    RES_RMSNORM = auto()        # add(x, res) + rmsnorm -> (normed, sum)
+    QK_NORM_ROPE = auto()       # rmsnorm(q/k) + .2pi rope -> (q_out, k_out)
+    CAUSAL_CONV1D_SILU = auto() # silu(conv1d(x, w, b))
+    RMSNORM_GATED = auto()      # rmsnorm(o, w) * silu(z)
+    FUSED_GATED_ACT = auto()    # silu(g)*u or gelu(g)*u
+    HIRE_CE = auto()            # HiRE 4:8-SP chunked cross-entropy + optional MTP
+
+    # --- Elementwise & Row-Reduce Primitives ---
+    ADD = auto()
+    SUB = auto()
+    MUL = auto()
+    DIV = auto()
+    NEG = auto()
+    SCALE = auto()
+    POW = auto()
+    EXP = auto()
+    LOG = auto()
+    SQRT = auto()
+    RSQRT = auto()
+    SILU = auto()
+    GELU = auto()
+    RELU = auto()
+    SIGMOID = auto()
+    TANH = auto()
+    CLAMP = auto()
+    CAST = auto()
+    RMSNORM = auto()
+    LAYERNORM = auto()
+    ROPE = auto()
+    SOFTMAX = auto()
+    REDUCE_SUM = auto()
+    REDUCE_MEAN = auto()
+
+    # --- Auto-Generated Fused Elementwise / Row-Reduce SM121A Subgraphs ---
+    FUSED_ELEMWISE = auto()
+    FUSED_ELEMWISE_BWD = auto()
+
+    # --- Zero-Copy Views & Tensor Wiring ---
+    VIEW = auto()
+    SPLIT = auto()
+    SLICE = auto()
+    CONCAT = auto()
+    TRANSPOSE = auto()
+    CONSTANT = auto()
+
+    # --- First-Class Distributed Collectives (day-1 seam) ---
+    ALL_REDUCE = auto()
+    REDUCE_SCATTER = auto()
+    ALL_GATHER = auto()
+    ALL_TO_ALL = auto()
+    SEND = auto()
+    RECV = auto()
+
+    # --- Backward Ops ---
+    GRAD_ACCUM = auto()
+    BWD_EMBED = auto()
+    BWD_GEMM = auto()
+    BWD_ATTN = auto()
+    BWD_SPARSE_INDEX = auto()
+    BWD_GDN = auto()
+    BWD_KDA = auto()
+    BWD_SSD = auto()
+    BWD_MOE = auto()
+    BWD_CONV1D = auto()
+    BWD_ENGRAM = auto()
+    BWD_MHC = auto()
+    BWD_ATTN_RES = auto()
+    BWD_PLE = auto()
+    BWD_CE = auto()
+    BWD_RES_RMSNORM = auto()
+    BWD_QK_NORM_ROPE = auto()
+    BWD_CAUSAL_CONV1D_SILU = auto()
+    BWD_RMSNORM_GATED = auto()
+    BWD_FUSED_GATED_ACT = auto()
+    BWD_HIRE_CE = auto()
+    BWD_RMSNORM = auto()
+    BWD_LAYERNORM = auto()
+    BWD_ROPE = auto()
+    BWD_SOFTMAX = auto()
+    BWD_ELEMENTWISE = auto()
+    BWD_SPLIT = auto()
+    BWD_SLICE = auto()
+    BWD_CONCAT = auto()
+
+
+ELEMWISE_POINTWISE_OPS: frozenset[OpKind] = frozenset({
+    OpKind.ADD,
+    OpKind.SUB,
+    OpKind.MUL,
+    OpKind.DIV,
+    OpKind.NEG,
+    OpKind.SCALE,
+    OpKind.POW,
+    OpKind.EXP,
+    OpKind.LOG,
+    OpKind.SQRT,
+    OpKind.RSQRT,
+    OpKind.SILU,
+    OpKind.GELU,
+    OpKind.RELU,
+    OpKind.SIGMOID,
+    OpKind.TANH,
+    OpKind.CLAMP,
+    OpKind.CAST,
+})
+
+ELEMWISE_FUSIBLE_OPS: frozenset[OpKind] = ELEMWISE_POINTWISE_OPS | frozenset({
+    OpKind.RMSNORM,
+})
+
+VIEW_OPS: frozenset[OpKind] = frozenset({
+    OpKind.VIEW,
+})
+
+COLLECTIVE_OPS: frozenset[OpKind] = frozenset({
+    OpKind.ALL_REDUCE,
+    OpKind.REDUCE_SCATTER,
+    OpKind.ALL_GATHER,
+    OpKind.ALL_TO_ALL,
+    OpKind.SEND,
+    OpKind.RECV,
+})
+
+# Builtin .tape call name -> OpKind
+BUILTIN_CALL_MAP: dict[str, OpKind] = {
+    "embed": OpKind.EMBED,
+    "gemm": OpKind.GEMM,
+    "linear": OpKind.GEMM,
+    "attn": OpKind.ATTN,
+    "sparse_index": OpKind.SPARSE_INDEX,
+    "gdn": OpKind.GDN,
+    "kda": OpKind.KDA,
+    "ssd": OpKind.SSD,
+    "moe": OpKind.MOE,
+    "conv1d": OpKind.CONV1D,
+    "engram": OpKind.ENGRAM,
+    "mhc": OpKind.MHC,
+    "attn_res": OpKind.ATTN_RES,
+    "ple": OpKind.PLE,
+    "ce": OpKind.CE,
+    "rmsnorm": OpKind.RMSNORM,
+    "layernorm": OpKind.LAYERNORM,
+    "rope": OpKind.ROPE,
+    "softmax": OpKind.SOFTMAX,
+    "silu": OpKind.SILU,
+    "gelu": OpKind.GELU,
+    "relu": OpKind.RELU,
+    "sigmoid": OpKind.SIGMOID,
+    "tanh": OpKind.TANH,
+    "exp": OpKind.EXP,
+    "log": OpKind.LOG,
+    "sqrt": OpKind.SQRT,
+    "rsqrt": OpKind.RSQRT,
+    "clamp": OpKind.CLAMP,
+    "cast": OpKind.CAST,
+    "sum": OpKind.REDUCE_SUM,
+    "mean": OpKind.REDUCE_MEAN,
+    "split": OpKind.SPLIT,
+    "concat": OpKind.CONCAT,
+    "cat": OpKind.CONCAT,
+    "transpose": OpKind.TRANSPOSE,
+    "view": OpKind.VIEW,
+    "reshape": OpKind.VIEW,
+    "all_reduce": OpKind.ALL_REDUCE,
+    "reduce_scatter": OpKind.REDUCE_SCATTER,
+    "all_gather": OpKind.ALL_GATHER,
+    "all_to_all": OpKind.ALL_TO_ALL,
+}

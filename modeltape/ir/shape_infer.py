@@ -1,0 +1,232 @@
+"""Static shape and dtype inference/validation over a flat SSA IRGraph."""
+
+from __future__ import annotations
+
+from modeltape.ir.graph import IRGraph, Node, numel
+from modeltape.ir.ops import ELEMWISE_POINTWISE_OPS, OpKind
+
+
+class ShapeError(ValueError):
+    pass
+
+
+def _broadcast_shape(a: tuple[int, ...], b: tuple[int, ...], nd: Node) -> tuple[int, ...]:
+    ra, rb = list(reversed(a)), list(reversed(b))
+    n = max(len(ra), len(rb))
+    out: list[int] = []
+    for i in range(n):
+        da = ra[i] if i < len(ra) else 1
+        db = rb[i] if i < len(rb) else 1
+        if da == db:
+            out.append(da)
+        elif da == 1:
+            out.append(db)
+        elif db == 1:
+            out.append(da)
+        else:
+            raise ShapeError(f"{nd}: incompatible broadcast shapes {a} and {b}")
+    return tuple(reversed(out))
+
+
+def infer_shapes(graph: IRGraph) -> IRGraph:
+    """Propagate and strictly verify tensor shapes & dtypes across all IR nodes."""
+    for nd in graph.nodes:
+        op = nd.op
+        ins = nd.inputs
+        outs = nd.outputs
+
+        if op == OpKind.CONSTANT:
+            continue
+
+        if op == OpKind.EMBED:
+            tok, w = ins[0], ins[1]
+            if len(w.shape) != 2:
+                raise ShapeError(f"{nd}: embed weight must be 2D [V, D], got {w.shape}")
+            outs[0].shape = tok.shape + (w.shape[1],)
+            outs[0].dtype = w.dtype
+
+        elif op == OpKind.GEMM:
+            x, w = ins[0], ins[1]
+            if len(w.shape) != 2:
+                raise ShapeError(f"{nd}: gemm weight must be 2D [N, K], got {w.shape}")
+            if x.shape[-1] != w.shape[1]:
+                raise ShapeError(f"{nd}: gemm K mismatch: x={x.shape} vs w={w.shape}")
+            outs[0].shape = x.shape[:-1] + (w.shape[0],)
+            outs[0].dtype = x.dtype
+
+        elif op == OpKind.VIEW:
+            x = ins[0]
+            target = list(nd.attrs["shape"])
+            neg_idx = [i for i, d in enumerate(target) if d == -1]
+            if len(neg_idx) > 1:
+                raise ShapeError(f"{nd}: multiple -1 dims in view {target}")
+            if neg_idx:
+                known = 1
+                for d in target:
+                    if d != -1:
+                        known *= d
+                target[neg_idx[0]] = numel(x.shape) // known
+            if numel(tuple(target)) != numel(x.shape):
+                raise ShapeError(f"{nd}: view {x.shape} -> {tuple(target)} element count mismatch")
+            outs[0].shape = tuple(target)
+            outs[0].dtype = x.dtype
+
+        elif op == OpKind.TRANSPOSE:
+            x = ins[0]
+            sh = list(x.shape)
+            d0, d1 = int(nd.attrs["dim0"]), int(nd.attrs["dim1"])
+            sh[d0], sh[d1] = sh[d1], sh[d0]
+            outs[0].shape = tuple(sh)
+            outs[0].dtype = x.dtype
+
+        elif op == OpKind.SPLIT:
+            x = ins[0]
+            dim = int(nd.attrs.get("dim", -1))
+            if dim < 0:
+                dim += len(x.shape)
+            sizes = [int(s) for s in nd.attrs["sizes"]]
+            if sum(sizes) != x.shape[dim]:
+                raise ShapeError(f"{nd}: split sizes {sizes} do not sum to dim {dim}={x.shape[dim]}")
+            for ov, sz in zip(outs, sizes):
+                sh = list(x.shape)
+                sh[dim] = sz
+                ov.shape = tuple(sh)
+                ov.dtype = x.dtype
+
+        elif op == OpKind.SLICE:
+            x = ins[0]
+            sh = list(x.shape)
+            for i, (s0, s1) in enumerate(nd.attrs["slices"]):
+                lo = 0 if s0 is None else (s0 if s0 >= 0 else sh[i] + s0)
+                hi = sh[i] if s1 is None else (s1 if s1 >= 0 else sh[i] + s1)
+                sh[i] = max(0, hi - lo)
+            outs[0].shape = tuple(sh)
+            outs[0].dtype = x.dtype
+
+        elif op == OpKind.CONCAT:
+            dim = int(nd.attrs.get("dim", -1))
+            base = list(ins[0].shape)
+            if dim < 0:
+                dim += len(base)
+            base[dim] = sum(v.shape[dim] for v in ins)
+            outs[0].shape = tuple(base)
+            outs[0].dtype = ins[0].dtype
+
+        elif op in (OpKind.RMSNORM, OpKind.LAYERNORM):
+            x = ins[0]
+            if len(ins) >= 2 and ins[1].shape[-1] != x.shape[-1]:
+                raise ShapeError(f"{nd}: norm weight {ins[1].shape} != x last dim {x.shape[-1]}")
+            outs[0].shape = x.shape
+            outs[0].dtype = x.dtype
+
+        elif op == OpKind.ROPE:
+            if len(outs) == 2:
+                outs[0].shape, outs[0].dtype = ins[0].shape, ins[0].dtype
+                outs[1].shape, outs[1].dtype = ins[1].shape, ins[1].dtype
+            else:
+                outs[0].shape, outs[0].dtype = ins[0].shape, ins[0].dtype
+
+        elif op == OpKind.ATTN:
+            q, k, v = ins[0], ins[1], ins[2]
+            if q.shape[0] != k.shape[0] or k.shape[0] != v.shape[0]:
+                raise ShapeError(f"{nd}: attn seq len mismatch q={q.shape} k={k.shape} v={v.shape}")
+            if q.shape[-1] != k.shape[-1]:
+                raise ShapeError(f"{nd}: attn D_k mismatch q={q.shape} k={k.shape}")
+            outs[0].shape = (q.shape[0], q.shape[1], v.shape[-1])
+            outs[0].dtype = q.dtype
+
+        elif op == OpKind.SPARSE_INDEX:
+            q = ins[0]
+            top_k = int(nd.attrs.get("top_k", 2048))
+            outs[0].shape = (q.shape[0], top_k)
+            outs[0].dtype = "i32"
+
+        elif op in (OpKind.GDN, OpKind.KDA, OpKind.SSD):
+            q, k, v = ins[0], ins[1], ins[2]
+            outs[0].shape = v.shape  # [T, H_v, D_v]
+            outs[0].dtype = v.dtype
+
+        elif op == OpKind.MOE:
+            x = ins[0]
+            outs[0].shape = x.shape
+            outs[0].dtype = x.dtype
+
+        elif op in (OpKind.CONV1D, OpKind.ENGRAM, OpKind.MHC, OpKind.ATTN_RES, OpKind.PLE, OpKind.SOFTMAX):
+            x = ins[0]
+            outs[0].shape = x.shape
+            outs[0].dtype = x.dtype
+
+        elif op in (OpKind.CE, OpKind.HIRE_CE):
+            outs[0].shape = ()
+            outs[0].dtype = "f32"
+
+        elif op == OpKind.RES_RMSNORM:
+            x = ins[0]
+            outs[0].shape, outs[0].dtype = x.shape, x.dtype
+            outs[1].shape, outs[1].dtype = x.shape, x.dtype
+
+        elif op == OpKind.QK_NORM_ROPE:
+            outs[0].shape, outs[0].dtype = ins[0].shape, ins[0].dtype
+            outs[1].shape, outs[1].dtype = ins[1].shape, ins[1].dtype
+
+        elif op in (OpKind.CAUSAL_CONV1D_SILU, OpKind.RMSNORM_GATED):
+            outs[0].shape, outs[0].dtype = ins[0].shape, ins[0].dtype
+
+        elif op == OpKind.FUSED_GATED_ACT:
+            outs[0].shape, outs[0].dtype = ins[0].shape, ins[0].dtype
+
+        elif op in (OpKind.REDUCE_SUM, OpKind.REDUCE_MEAN):
+            x = ins[0]
+            dim = int(nd.attrs.get("dim", -1))
+            if dim < 0:
+                dim += len(x.shape)
+            keepdim = bool(nd.attrs.get("keepdim", False))
+            sh = list(x.shape)
+            if keepdim:
+                sh[dim] = 1
+            else:
+                sh.pop(dim)
+            outs[0].shape = tuple(sh)
+            outs[0].dtype = x.dtype
+
+        elif op == OpKind.CAST:
+            outs[0].shape = ins[0].shape
+            outs[0].dtype = str(nd.attrs["dtype"])
+
+        elif op in ELEMWISE_POINTWISE_OPS:
+            sh = ins[0].shape
+            for iv in ins[1:]:
+                sh = _broadcast_shape(sh, iv.shape, nd)
+            outs[0].shape = sh
+            outs[0].dtype = ins[0].dtype
+
+        elif op in (OpKind.ALL_REDUCE, OpKind.ALL_TO_ALL, OpKind.SEND, OpKind.RECV):
+            outs[0].shape, outs[0].dtype = ins[0].shape, ins[0].dtype
+
+        elif op == OpKind.ALL_GATHER:
+            x = ins[0]
+            ws = int(nd.attrs.get("world_size", 1))
+            dim = int(nd.attrs.get("dim", 0))
+            sh = list(x.shape)
+            sh[dim] *= ws
+            outs[0].shape, outs[0].dtype = tuple(sh), x.dtype
+
+        elif op == OpKind.REDUCE_SCATTER:
+            x = ins[0]
+            ws = int(nd.attrs.get("world_size", 1))
+            dim = int(nd.attrs.get("dim", 0))
+            sh = list(x.shape)
+            sh[dim] //= ws
+            outs[0].shape, outs[0].dtype = tuple(sh), x.dtype
+
+        elif op == OpKind.FUSED_ELEMWISE:
+            # Propagate internal subgraph shapes
+            outs[0].shape = ins[0].shape
+            outs[0].dtype = nd.attrs.get("out_dtype", ins[0].dtype)
+
+        else:
+            if ins and outs and not outs[0].shape:
+                outs[0].shape = ins[0].shape
+                outs[0].dtype = ins[0].dtype
+
+    return graph

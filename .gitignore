@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.modeltape_cache/
+*.cubin
+*.ptx
+*.o
+*.so
+*.dll
+build/
+dist/
+*.egg-info/
+.DS_Store

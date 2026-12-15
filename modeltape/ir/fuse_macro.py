@@ -1,0 +1,216 @@
+"""Local macro-fusion pass: lowers recognized adjacent ops onto hand-tuned SM121A fused kernels."""
+
+from __future__ import annotations
+
+from modeltape.ir.graph import IRGraph, Node, Value
+from modeltape.ir.ops import OpKind
+
+
+def _replace_value_uses(nodes: list[Node], old: Value, new: Value, skip_ids: set[int]) -> None:
+    for nd in nodes:
+        if nd.id in skip_ids:
+            continue
+        if any(v.id == old.id for v in nd.inputs):
+            nd.inputs = tuple(new if v.id == old.id else v for v in nd.inputs)
+
+
+def fuse_macro_patterns(graph: IRGraph, *, enable_hire_ce: bool = True) -> IRGraph:
+    """Match known SM121A fused-kernel patterns without rigid model templates."""
+    # Run iteratively until fixed point (max 4 tiny passes over flat node list)
+    for _ in range(4):
+        changed = False
+        nodes = graph.nodes
+        cons = graph.value_consumers()
+        by_prod: dict[int, Node] = {o.id: nd for nd in nodes for o in nd.outputs}
+        dead_ids: set[int] = set()
+        new_nodes: list[Node] = []
+
+        i = 0
+        while i < len(nodes):
+            nd = nodes[i]
+            if nd.id in dead_ids:
+                i += 1
+                continue
+
+            # 1. CONV1D + single-use SILU -> CAUSAL_CONV1D_SILU
+            if nd.op == OpKind.CONV1D:
+                out0 = nd.outputs[0]
+                cs = cons.get(out0.id, [])
+                if len(cs) == 1 and cs[0].op == OpKind.SILU and cs[0].recompute_group == nd.recompute_group:
+                    silu_nd = cs[0]
+                    fused = Node(
+                        id=nd.id,
+                        op=OpKind.CAUSAL_CONV1D_SILU,
+                        inputs=nd.inputs,
+                        outputs=silu_nd.outputs,
+                        attrs={**nd.attrs, "apply_silu": True},
+                        stream=nd.stream,
+                        recompute_group=nd.recompute_group,
+                        stage=nd.stage,
+                    )
+                    fused.outputs[0].producer = fused.id
+                    dead_ids.add(silu_nd.id)
+                    new_nodes.append(fused)
+                    changed = True
+                    i += 1
+                    continue
+
+            # 2. RMSNORM(o, w) * SILU(z) -> RMSNORM_GATED(o, z, w)
+            if nd.op == OpKind.MUL and len(nd.inputs) == 2:
+                a, b = nd.inputs
+                pa, pb = by_prod.get(a.id), by_prod.get(b.id)
+                if pa and pb:
+                    # Handle either operand order
+                    pair = None
+                    if pa.op == OpKind.RMSNORM and pb.op == OpKind.SILU:
+                        pair = (pa, pb)
+                    elif pb.op == OpKind.RMSNORM and pa.op == OpKind.SILU:
+                        pair = (pb, pa)
+                    if pair is not None:
+                        rn_nd, si_nd = pair
+                        if (
+                            len(cons.get(rn_nd.outputs[0].id, [])) == 1
+                            and len(cons.get(si_nd.outputs[0].id, [])) == 1
+                            and rn_nd.recompute_group == nd.recompute_group
+                            and si_nd.recompute_group == nd.recompute_group
+                            and rn_nd.inputs[0].shape == si_nd.inputs[0].shape
+                        ):
+                            o_in, w_in = rn_nd.inputs[0], rn_nd.inputs[1]
+                            z_in = si_nd.inputs[0]
+                            fused = Node(
+                                id=nd.id,
+                                op=OpKind.RMSNORM_GATED,
+                                inputs=(o_in, z_in, w_in),
+                                outputs=nd.outputs,
+                                attrs={"eps": rn_nd.attrs.get("eps", 1e-6)},
+                                stream=nd.stream,
+                                recompute_group=nd.recompute_group,
+                                stage=nd.stage,
+                            )
+                            dead_ids.add(rn_nd.id)
+                            dead_ids.add(si_nd.id)
+                            new_nodes = [x for x in new_nodes if x.id not in (rn_nd.id, si_nd.id)]
+                            new_nodes.append(fused)
+                            changed = True
+                            i += 1
+                            continue
+
+                    # 3. SILU(g) * u or GELU(g) * u -> FUSED_GATED_ACT(g, u)
+                    act_pair = None
+                    if pa.op in (OpKind.SILU, OpKind.GELU) and len(cons.get(a.id, [])) == 1:
+                        act_pair = (pa, b)
+                    elif pb.op in (OpKind.SILU, OpKind.GELU) and len(cons.get(b.id, [])) == 1:
+                        act_pair = (pb, a)
+                    if act_pair is not None:
+                        act_nd, up_val = act_pair
+                        if act_nd.inputs[0].shape == up_val.shape and act_nd.recompute_group == nd.recompute_group:
+                            act_name = "swiglu" if act_nd.op == OpKind.SILU else "geglu"
+                            fused = Node(
+                                id=nd.id,
+                                op=OpKind.FUSED_GATED_ACT,
+                                inputs=(act_nd.inputs[0], up_val),
+                                outputs=nd.outputs,
+                                attrs={"act": act_name},
+                                stream=nd.stream,
+                                recompute_group=nd.recompute_group,
+                                stage=nd.stage,
+                            )
+                            dead_ids.add(act_nd.id)
+                            new_nodes = [x for x in new_nodes if x.id != act_nd.id]
+                            new_nodes.append(fused)
+                            changed = True
+                            i += 1
+                            continue
+
+            # 4. Dual ROPE(RMSNORM(q, wq), RMSNORM(k, wk), pos) -> QK_NORM_ROPE(q, k, wq, wk, pos)
+            if nd.op == OpKind.ROPE and len(nd.outputs) == 2 and len(nd.inputs) >= 3:
+                qn, kn, pos = nd.inputs[0], nd.inputs[1], nd.inputs[2]
+                pq, pk = by_prod.get(qn.id), by_prod.get(kn.id)
+                if (
+                    pq and pk
+                    and pq.op == OpKind.RMSNORM and pk.op == OpKind.RMSNORM
+                    and len(cons.get(qn.id, [])) == 1 and len(cons.get(kn.id, [])) == 1
+                    and pq.recompute_group == nd.recompute_group and pk.recompute_group == nd.recompute_group
+                ):
+                    fused = Node(
+                        id=nd.id,
+                        op=OpKind.QK_NORM_ROPE,
+                        inputs=(pq.inputs[0], pk.inputs[0], pq.inputs[1], pk.inputs[1], pos),
+                        outputs=nd.outputs,
+                        attrs={**nd.attrs, "eps": pq.attrs.get("eps", 1e-6)},
+                        stream=nd.stream,
+                        recompute_group=nd.recompute_group,
+                        stage=nd.stage,
+                    )
+                    dead_ids.add(pq.id)
+                    dead_ids.add(pk.id)
+                    new_nodes = [x for x in new_nodes if x.id not in (pq.id, pk.id)]
+                    new_nodes.append(fused)
+                    changed = True
+                    i += 1
+                    continue
+
+            # 5. ADD(res, x) followed immediately by RMSNORM(sum, w) -> RES_RMSNORM(x, res, w) -> (normed, sum)
+            if nd.op == OpKind.RMSNORM and len(nd.inputs) >= 2:
+                src, w_rn = nd.inputs[0], nd.inputs[1]
+                p_add = by_prod.get(src.id)
+                if (
+                    p_add is not None
+                    and p_add.op == OpKind.ADD
+                    and len(p_add.inputs) == 2
+                    and p_add.inputs[0].shape == p_add.inputs[1].shape
+                    and p_add.recompute_group == nd.recompute_group
+                    and p_add.stage == nd.stage
+                ):
+                    # Safe to hoist RES_RMSNORM to p_add's position ONLY if w_rn is available at p_add
+                    # (params and earlier values always are!)
+                    w_prod = by_prod.get(w_rn.id)
+                    p_add_idx = next((idx for idx, x in enumerate(new_nodes) if x.id == p_add.id), -1)
+                    w_ok = (w_prod is None) or any(x.id == w_prod.id for x in new_nodes[:p_add_idx])
+                    if p_add_idx >= 0 and w_ok:
+                        fused = Node(
+                            id=p_add.id,
+                            op=OpKind.RES_RMSNORM,
+                            inputs=(p_add.inputs[0], p_add.inputs[1], w_rn),
+                            outputs=(nd.outputs[0], p_add.outputs[0]),
+                            attrs={"eps": nd.attrs.get("eps", 1e-6)},
+                            stream=p_add.stream,
+                            recompute_group=p_add.recompute_group,
+                            stage=p_add.stage,
+                        )
+                        fused.outputs[0].producer = fused.id
+                        fused.outputs[1].producer = fused.id
+                        new_nodes[p_add_idx] = fused
+                        dead_ids.add(nd.id)
+                        changed = True
+                        i += 1
+                        continue
+
+            # 6. CE(x, w_lm, targets) -> HIRE_CE when vocab is large (or explicitly enabled)
+            if nd.op == OpKind.CE and enable_hire_ce and len(nd.inputs) >= 3:
+                w_lm = nd.inputs[1]
+                use_hire = bool(nd.attrs.get("hire", w_lm.shape[0] >= 16384))
+                if use_hire:
+                    fused = Node(
+                        id=nd.id,
+                        op=OpKind.HIRE_CE,
+                        inputs=nd.inputs,
+                        outputs=nd.outputs,
+                        attrs=dict(nd.attrs),
+                        stream=nd.stream,
+                        recompute_group=nd.recompute_group,
+                        stage=nd.stage,
+                    )
+                    new_nodes.append(fused)
+                    changed = True
+                    i += 1
+                    continue
+
+            new_nodes.append(nd)
+            i += 1
+
+        graph.nodes = new_nodes
+        if not changed:
+            break
+
+    return graph

@@ -1,0 +1,211 @@
+"""Static multi-stream SM121A IR executor with automatic CUDA Graph capture/replay."""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+from typing import Any
+
+from modeltape.codegen.mem_plan import MemoryPlan
+from modeltape.dist.collectives import create_transport
+from modeltape.dist.spec import DistConfig, StreamId
+from modeltape.ir.graph import IRGraph, Node, Param, numel
+from modeltape.ir.ops import VIEW_OPS
+from modeltape.ops._ctx import ExecContext
+from modeltape.ops.dispatch import launch_node, prepare_node
+from modeltape.runtime.arena import StaticArena
+from modeltape.runtime.cuda_driver import CudaDriver
+from modeltape.runtime.cudagraph import CudaGraphRunner
+from modeltape.runtime.tensor import GpuTensor
+
+
+def _init_param_numpy(p: Param, seed: int) -> Any:
+    import numpy as np  # type: ignore
+
+    # Deterministic per-parameter seed derived from global seed + param name
+    h = int.from_bytes(hashlib.sha256(f"{seed}:{p.name}".encode()).digest()[:4], "little")
+    rng = np.random.default_rng(h)
+    shape = p.local_shape
+    spec = (p.init or "normal").lower()
+    if spec == "ones":
+        return np.ones(shape, dtype=np.float32)
+    if spec == "zeros":
+        return np.zeros(shape, dtype=np.float32)
+    if spec == "eye" and len(shape) == 2 and shape[0] == shape[1]:
+        return np.eye(shape[0], dtype=np.float32)
+    if spec.startswith("const:"):
+        v = float(spec.split(":", 1)[1])
+        return np.full(shape, v, dtype=np.float32)
+    # Default: scaled normal (keeps activation variance O(1) across deep & looped models!)
+    fan_in = shape[-1] if len(shape) >= 2 else max(1, numel(shape))
+    std = min(0.02, 1.0 / (fan_in ** 0.5)) if len(shape) >= 2 else 0.02
+    if spec == "normal_002":
+        std = 0.02
+    return rng.normal(0.0, std, size=shape).astype(np.float32)
+
+
+class Executor:
+    """Binds a compiled IRGraph + MemoryPlan onto GPU Params, StaticArena, multi-stream events, and CUDA Graphs."""
+
+    def __init__(
+        self,
+        graph: IRGraph,
+        mem_plan: MemoryPlan,
+        *,
+        dist: DistConfig | None = None,
+        cudagraph: bool = True,
+        strict_spills: bool = True,
+        verify_sass: bool = False,
+        seed: int = 42,
+    ) -> None:
+        self.graph = graph
+        self.mem_plan = mem_plan
+        self.dist = dist or DistConfig()
+        self.use_cudagraph = cudagraph
+        self.drv = CudaDriver.get()
+
+        # Multi-stream setup (COMPUTE primary + COMM + IO)
+        self.streams: dict[StreamId, ctypes.c_void_p] = {
+            StreamId.COMPUTE: self.drv.create_stream(),
+            StreamId.COMM: self.drv.create_stream(),
+            StreamId.IO: self.drv.create_stream(),
+        }
+        self._sync_events: list[ctypes.c_void_p] = []
+
+        self.transport = create_transport(self.dist, self.drv)
+        self.ctx = ExecContext(
+            drv=self.drv,
+            streams=self.streams,
+            transport=self.transport,
+            strict_spills=strict_spills,
+            verify_sass=verify_sass,
+        )
+
+        # 1. Allocate persistent Params & Inputs
+        self.params: dict[str, GpuTensor] = {}
+        self.inputs: dict[str, GpuTensor] = {}
+        self.val_tensors: dict[int, GpuTensor] = {}
+
+        for pname, p in graph.params.items():
+            t = GpuTensor.alloc(p.local_shape, p.dtype, name=pname, shard=p.shard)
+            t.copy_from_numpy(_init_param_numpy(p, seed))
+            self.params[pname] = t
+            self.val_tensors[graph.param_values[pname].id] = t
+
+        for iv in graph.inputs:
+            t = GpuTensor.alloc(iv.shape, iv.dtype, name=iv.name, zero=True)
+            self.inputs[iv.name] = t
+            self.val_tensors[iv.id] = t
+
+        # 2. Allocate contiguous StaticArena for all intermediate activations & gradients
+        self.arena = StaticArena(mem_plan, graph)
+        self.val_tensors.update(self.arena.tensors)
+
+        # Resolve zero-copy VIEW aliases pointing back to persistent Params or Inputs
+        for nd in graph.nodes:
+            if nd.op in VIEW_OPS and nd.inputs and nd.outputs:
+                ov = nd.outputs[0]
+                if ov.id not in self.val_tensors:
+                    src_t = self.val_tensors[nd.inputs[0].id]
+                    self.val_tensors[ov.id] = GpuTensor(
+                        ptr=src_t.ptr,
+                        shape=ov.shape,
+                        dtype=ov.dtype,
+                        owns_memory=False,
+                        name=ov.name,
+                    )
+
+        # Wire Param.grad directly to its arena slot (0 extra copies!)
+        for pname, gv in graph.param_grads.items():
+            if pname in self.params and gv.id in self.val_tensors:
+                self.params[pname].grad = self.val_tensors[gv.id]
+
+        # 3. Compile all .cubins (enforcing 0-spill SM121A gate!) & pre-allocate op aux/scratch buffers
+        for nd in graph.nodes:
+            prepare_node(self.ctx, nd)
+
+        # Pre-resolve per-node tensor lists for zero-overhead dispatch & graph capture
+        self._fwd_nodes = [nd for nd in graph.nodes if not nd.is_backward]
+        self._all_nodes = list(graph.nodes)
+        self._node_ins = {nd.id: [self.val_tensors[v.id] for v in nd.inputs] for nd in graph.nodes}
+        self._node_outs = {nd.id: [self.val_tensors[v.id] for v in nd.outputs] for nd in graph.nodes}
+
+        # Pre-allocate reusable cross-stream sync events (1 per stream transition)
+        n_transitions = 1 + sum(
+            1 for a, b in zip(graph.nodes, graph.nodes[1:]) if a.stream != b.stream
+        ) + 4
+        self._sync_events = [self.drv.create_event() for _ in range(n_transitions)]
+
+        self._graph_runner = CudaGraphRunner(self.streams[StreamId.COMPUTE])
+
+    def _run_node_list(self, nodes: list[Node]) -> None:
+        primary = self.streams[StreamId.COMPUTE]
+        ev_idx = 0
+        prev_stream = StreamId.COMPUTE
+
+        for nd in nodes:
+            cur_sid = nd.stream
+            cur_stream = self.streams[cur_sid]
+            if cur_sid != prev_stream:
+                ev = self._sync_events[ev_idx]
+                ev_idx += 1
+                self.drv.event_record(ev, self.streams[prev_stream])
+                self.drv.stream_wait_event(cur_stream, ev)
+                prev_stream = cur_sid
+            launch_node(self.ctx, nd, self._node_ins[nd.id], self._node_outs[nd.id], cur_stream)
+
+        # Always join back onto primary COMPUTE stream so CUDA Graph capture terminates cleanly!
+        if prev_stream != StreamId.COMPUTE:
+            ev = self._sync_events[ev_idx]
+            self.drv.event_record(ev, self.streams[prev_stream])
+            self.drv.stream_wait_event(primary, ev)
+
+    def _load_inputs(self, feed: dict[str, Any]) -> None:
+        for name, dst in self.inputs.items():
+            if name not in feed:
+                raise KeyError(f"Missing model input {name!r} (expected {list(self.inputs)})")
+            val = feed[name]
+            if isinstance(val, GpuTensor):
+                self.drv.memcpy_d2d_async(dst.ptr, val.ptr, dst.nbytes, self.streams[StreamId.COMPUTE])
+            else:
+                dst.copy_from_numpy(val)
+
+    def forward(self, **feed: Any) -> list[GpuTensor]:
+        """Run forward pass only (returns output GpuTensors)."""
+        self._load_inputs(feed)
+        self._run_node_list(self._fwd_nodes)
+        self.drv.stream_sync(self.streams[StreamId.COMPUTE])
+        return [self.val_tensors[o.id] for o in self.graph.outputs]
+
+    def fwd_bwd(self, **feed: Any) -> list[GpuTensor]:
+        """Run full forward + backward pass (automatically CUDA-graphed when enabled!)."""
+        self._load_inputs(feed)
+        if self.use_cudagraph:
+            if not self._graph_runner.is_captured:
+                self._graph_runner.capture([("gpu", lambda: self._run_node_list(self._all_nodes))])
+            self._graph_runner.replay()
+        else:
+            self._run_node_list(self._all_nodes)
+        self.drv.stream_sync(self.streams[StreamId.COMPUTE])
+        return [self.val_tensors[o.id] for o in self.graph.outputs]
+
+    def close(self) -> None:
+        self._graph_runner.release()
+        self.ctx.free_all()
+        self.arena.free()
+        for t in self.params.values():
+            t.free()
+        for t in self.inputs.values():
+            t.free()
+        for ev in self._sync_events:
+            try:
+                self.drv.destroy_event(ev)
+            except Exception:
+                pass
+        for s in self.streams.values():
+            try:
+                self.drv.destroy_stream(s)
+            except Exception:
+                pass
+        self._sync_events.clear()
+        self.streams.clear()
