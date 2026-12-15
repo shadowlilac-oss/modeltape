@@ -330,8 +330,36 @@ def test_3_e2e_auto_fusion_windowing_and_convergence() -> None:
     m_fused.close()
     m_unfused.close()
 
-    # 3c. Full-depth packed DCA model + QSOAP(hyperball=True) convergence test!
-    m_dca = Model.from_source(_DCA_PACKED_TAPE, cudagraph=True, seed=77)
+    # 3c. Full-depth packed DCA model: verify fused in-place BWD_DCA_MIX GRAD_ACCUM parity + QSOAP convergence!
+    m_dca = Model.from_source(_DCA_PACKED_TAPE, cudagraph=True, enable_fusion=True, seed=77)
+    m_dca_ref = Model.from_source(_DCA_PACKED_TAPE, cudagraph=False, enable_fusion=False, seed=77)
+    folded_ks = sum(
+        len(nd.attrs.get("_dca_accum_ks", ()))
+        for nd in m_dca.graph.nodes
+        if nd.op == OpKind.BWD_DCA_MIX
+    )
+    ga_fused = sum(1 for nd in m_dca.graph.nodes if nd.op == OpKind.GRAD_ACCUM)
+    ga_unfused = sum(1 for nd in m_dca_ref.graph.nodes if nd.op == OpKind.GRAD_ACCUM)
+    assert folded_ks >= 15, f"Expected >=15 BWD_DCA_MIX in-place accum folds, got {folded_ks}"
+    assert ga_fused <= ga_unfused - 15, f"Expected GRAD_ACCUM drop >=15, got {ga_unfused} -> {ga_fused}"
+
+    l_df = float(m_dca.fwd_bwd(**batch).item())
+    l_du = float(m_dca_ref.fwd_bwd(**batch).item())
+    assert abs(l_df - l_du) < 2e-3, f"Full-depth fused vs unfused DCA loss diff: {l_df} vs {l_du}"
+    for pname in m_dca.param_dict():
+        gf = m_dca.param_dict()[pname].grad.to_numpy()
+        gu = m_dca_ref.param_dict()[pname].grad.to_numpy()
+        nf, nu = float(np.linalg.norm(gf)), float(np.linalg.norm(gu))
+        if max(nf, nu) < 1e-3:
+            assert float(np.max(np.abs(gf - gu))) < 5e-4, f"Small grad mismatch on {pname}"
+        else:
+            c = _cos(gf, gu)
+            ratio = nf / (nu + 1e-30)
+            assert c > 0.998 and abs(ratio - 1.0) < 0.02, (
+                f"Full-depth BWD_DCA_MIX accum parity failed on {pname}: cos={c:.6f} ratio={ratio:.5f}"
+            )
+    m_dca_ref.close()
+
     opt = QSOAP(m_dca.params(), lr=0.02, wd=0.01, master_dtype="fp4", hyperball=True, seed=123)
     # Verify w_dca_qkv and b_dca_qkv actually received gradients and updated!
     w_before = m_dca.param_dict()["layers.2.w_dca_qkv"].to_numpy().copy()
@@ -346,7 +374,10 @@ def test_3_e2e_auto_fusion_windowing_and_convergence() -> None:
     assert np.linalg.norm(m_dca.param_dict()["layers.2.b_dca_qkv"].to_numpy() - b_before) > 1e-4
     opt.close()
     m_dca.close()
-    print(f"[PASS] E2E DCA auto-fusion (12->4 M=3 nodes), sliding-window hist[-W:], and QSOAP-H convergence ({loss0:.3f} -> {loss1:.3f})!")
+    print(
+        f"[PASS] E2E DCA auto-fusion (12->4 M=3), BWD_DCA_MIX accum fold ({ga_unfused}->{ga_fused} GRAD_ACCUM, "
+        f"{folded_ks} folded), sliding-window hist[-W:], and convergence ({loss0:.3f} -> {loss1:.3f})!"
+    )
 
 
 if __name__ == "__main__":

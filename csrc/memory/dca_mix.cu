@@ -280,8 +280,13 @@ __device__ __forceinline__ void dca_mix_bwd_fast_impl(
             __syncthreads();
 
             if (tid < n_blk) {
-                __nv_bfloat16* dhk = reinterpret_cast<__nv_bfloat16*>(dH_ptrs[k]);
+                uint64_t raw_dh = dH_ptrs[k];
+                bool do_accum = (raw_dh & 1ULL) != 0ULL;
+                __nv_bfloat16* dhk = reinterpret_cast<__nv_bfloat16*>(raw_dh & ~1ULL);
                 float dh[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                if (dhk != nullptr && do_accum) {
+                    ptx_load_bf16x16(dhk + tok_off + d0, dh);
+                }
                 #pragma unroll
                 for (int m = 0; m < M_FAST; ++m) {
                     float am = s_a[m];
@@ -395,12 +400,17 @@ extern "C" __global__ void mt_dca_mix_bwd_general(
         }
         __syncthreads();
 
-        __nv_bfloat16* dhk = reinterpret_cast<__nv_bfloat16*>(dH_ptrs[k]);
+        uint64_t raw_dh = dH_ptrs[k];
+        bool do_accum = (raw_dh & 1ULL) != 0ULL;
+        __nv_bfloat16* dhk = reinterpret_cast<__nv_bfloat16*>(raw_dh & ~1ULL);
         for (int b = tid; b < n_blk; b += bdim) {
             int d0 = b * 16;
             float hv[16];
             ptx_load_bf16x16(hk + d0, hv);
             float dh[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+            if (dhk != nullptr && do_accum) {
+                ptx_load_bf16x16(dhk + tok_off + d0, dh);
+            }
             for (int m = 0; m < M; ++m) {
                 float am = s_a[m], sm = s_s[m];
                 if (dW_f32 != nullptr && sm != 0.0f) {
@@ -421,7 +431,7 @@ extern "C" __global__ void mt_dca_mix_bwd_general(
         }
         for (int d = tail + tid; d < D; d += bdim) {
             float hv = __bfloat162float(hk[d]);
-            float dh = 0.0f;
+            float dh = (dhk != nullptr && do_accum) ? __bfloat162float(dhk[tok_off + d]) : 0.0f;
             for (int m = 0; m < M; ++m) {
                 float am = s_a[m], sm = s_s[m];
                 if (dW_f32 != nullptr && sm != 0.0f) atomicAdd(dW_f32 + m * D + d, sm * hv);

@@ -93,24 +93,39 @@ def fuse_bwd_gemm_accum(graph: IRGraph) -> IRGraph:
             else:
                 prev_val, prev_prod, g_val, gnd = b, pb, a, pa
 
-            if prev_prod.op in VIEW_OPS or gnd.op != OpKind.BWD_GEMM:
+            if prev_prod.op in VIEW_OPS or gnd.op not in (OpKind.BWD_GEMM, OpKind.BWD_DCA_MIX):
                 continue
             diff_indices = [int(k) for k in gnd.attrs.get("diff_indices", ())]
             out_idx = next((i for i, o in enumerate(gnd.outputs) if o.id == g_val.id), -1)
             if out_idx < 0 or out_idx >= len(diff_indices):
                 continue
             diff_idx = diff_indices[out_idx]
-            if diff_idx not in (0, 1):
-                continue
-            attr_key = "_dx_accum_in_idx" if diff_idx == 0 else "_dw_accum_in_idx"
-            if attr_key in gnd.attrs or not _bwd_gemm_supports_accum(gnd, diff_idx):
-                continue
             if any(v.id == prev_val.id for v in gnd.inputs):
                 continue
 
-            in_idx = len(gnd.inputs)
-            gnd.inputs = gnd.inputs + (prev_val,)
-            gnd.attrs[attr_key] = in_idx
+            if gnd.op == OpKind.BWD_GEMM:
+                if diff_idx not in (0, 1):
+                    continue
+                attr_key = "_dx_accum_in_idx" if diff_idx == 0 else "_dw_accum_in_idx"
+                if attr_key in gnd.attrs or not _bwd_gemm_supports_accum(gnd, diff_idx):
+                    continue
+                in_idx = len(gnd.inputs)
+                gnd.inputs = gnd.inputs + (prev_val,)
+                gnd.attrs[attr_key] = in_idx
+            else:
+                # BWD_DCA_MIX: fold GRAD_ACCUM into dH[k] (0 <= diff_idx < K) via bit-0 accum flag
+                n_in = int(gnd.attrs.get("n_fwd_ins", 0))
+                K = int(gnd.attrs.get("dca_k", max(1, n_in - 2)))
+                if not (0 <= diff_idx < K):
+                    continue
+                accum_ks = list(gnd.attrs.get("_dca_accum_ks", ()))
+                if diff_idx in accum_ks:
+                    continue
+                in_idx = len(gnd.inputs)
+                gnd.inputs = gnd.inputs + (prev_val,)
+                accum_ks.append(diff_idx)
+                gnd.attrs["_dca_accum_ks"] = accum_ks
+
             aliases = list(gnd.attrs.get("_inplace_aliases", ()))
             aliases.append((out_idx, in_idx))
             gnd.attrs["_inplace_aliases"] = aliases

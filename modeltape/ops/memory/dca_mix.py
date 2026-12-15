@@ -145,8 +145,13 @@ def launch_dca_mix(
     w_list, b_list = _expand_wb_ptrs(fwd_ins, K, counts, D)
     w_ptrs = _sync_ptr_table(ctx, node.id, "w_ptrs", w_list, stream)
     b_ptrs = _sync_ptr_table(ctx, node.id, "b_ptrs", b_list, stream)
+    accum_ks = {int(k) for k in node.attrs.get("_dca_accum_ks", ())}
     dh_ptrs = _sync_ptr_table(
-        ctx, node.id, "dh_ptrs", [grad_map[k].ptr if k in grad_map else 0 for k in range(K)], stream
+        ctx,
+        node.id,
+        "dh_ptrs",
+        [((grad_map[k].ptr | 1) if k in accum_ks else grad_map[k].ptr) if k in grad_map else 0 for k in range(K)],
+        stream,
     )
 
     dw_f32 = ctx.get_scratch(node.id, "dw_f32")
