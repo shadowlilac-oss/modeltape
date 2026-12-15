@@ -7,6 +7,7 @@ import ctypes
 from modeltape.ir.graph import Node
 from modeltape.ir.ops import OpKind
 from modeltape.ops._ctx import ExecContext
+from modeltape.ops.moe.aux_loss import launch_moe_aux_loss_bwd, launch_moe_aux_loss_fwd
 from modeltape.ops.moe.bwd import launch_moe_bwd
 from modeltape.ops.moe.fwd import launch_moe_fwd
 from modeltape.ops.moe.prepare import prepare_moe
@@ -27,6 +28,12 @@ def launch_moe(
         return
     if node.op == OpKind.BWD_MOE:
         launch_moe_bwd(ctx, node, ins, outs, stream)
+        return
+    if node.op == OpKind.MOE_AUX_LOSS:
+        launch_moe_aux_loss_fwd(ctx, node, ins, outs, stream)
+        return
+    if node.op == OpKind.BWD_MOE_AUX_LOSS:
+        launch_moe_aux_loss_bwd(ctx, node, ins, outs, stream)
         return
     raise NotImplementedError(f"launch_moe cannot handle {node.op}")
 

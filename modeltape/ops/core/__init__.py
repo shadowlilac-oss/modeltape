@@ -24,6 +24,7 @@ from modeltape.ops.core.embed_slice import (
 from modeltape.ops.core.reduce import (
     launch_reduce_bwd,
     launch_reduce_fwd,
+    launch_softmax_lse,
     prepare_reduce,
 )
 from modeltape.runtime.tensor import GpuTensor
@@ -49,8 +50,10 @@ def launch_core(
         launch_embed(ctx, node, ins, outs, stream)
     elif op in BINOP_MODES:
         launch_binop(ctx, node, ins, outs, stream)
-    elif op in (OpKind.SCALE, OpKind.NEG) or op in ACT_MODES:
+    elif op in (OpKind.SCALE, OpKind.NEG, OpKind.POW) or op in ACT_MODES:
         launch_scale_neg_unary(ctx, node, ins, outs, stream)
+    elif op in (OpKind.SOFTMAX, OpKind.BWD_SOFTMAX, OpKind.LOGSUMEXP, OpKind.BWD_LOGSUMEXP):
+        launch_softmax_lse(ctx, node, ins, outs, stream)
     elif op in (OpKind.REDUCE_SUM, OpKind.REDUCE_MEAN):
         launch_reduce_fwd(ctx, node, ins, outs, stream)
     elif op in (OpKind.BWD_REDUCE_SUM, OpKind.BWD_REDUCE_MEAN):

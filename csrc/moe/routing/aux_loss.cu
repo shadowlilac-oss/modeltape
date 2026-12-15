@@ -142,3 +142,144 @@ extern "C" __global__ void mt_moe_update_router_bias(
         bias[e] += gamma * sgn;
     }
 }
+
+// Standalone moe_aux_loss forward: compute probs[T, E] (softmax or sigmoid), lse[T], and ST-MoE router z-loss.
+template <typename T_LOGIT>
+__device__ __forceinline__ void moe_aux_probs_rz_fwd_impl(
+    const T_LOGIT* __restrict__ logits,
+    float* __restrict__ probs_out,
+    float* __restrict__ lse_out,
+    float* __restrict__ rz_loss_out,
+    int T, int E, int routing_mode
+) {
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int t = blockIdx.x * 8 + wid;
+    if (t >= T) return;
+
+    const T_LOGIT* row = logits + static_cast<int64_t>(t) * E;
+    float* prow = probs_out + static_cast<int64_t>(t) * E;
+    auto load_v = [&](int e) -> float {
+        if constexpr (sizeof(T_LOGIT) == 4) return static_cast<float>(row[e]);
+        else return __bfloat162float(row[e]);
+    };
+
+    if (routing_mode == 2) {
+        for (int e = lane; e < E; e += 32) {
+            float z = load_v(e);
+            prow[e] = 1.0f / (1.0f + expf(-z));
+        }
+        if (lane == 0 && lse_out != nullptr) lse_out[t] = 0.0f;
+        return;
+    }
+
+    float mx = -1e38f;
+    for (int e = lane; e < E; e += 32) mx = fmaxf(mx, load_v(e));
+    mx = warp_reduce_max(mx);
+
+    float sm = 0.0f;
+    for (int e = lane; e < E; e += 32) sm += expf(load_v(e) - mx);
+    sm = warp_reduce_sum(sm);
+    float inv_sm = 1.0f / fmaxf(sm, 1e-20f);
+
+    for (int e = lane; e < E; e += 32) prow[e] = expf(load_v(e) - mx) * inv_sm;
+    if (lane == 0) {
+        float lse = mx + logf(fmaxf(sm, 1e-20f));
+        if (lse_out != nullptr) lse_out[t] = lse;
+        if (rz_loss_out != nullptr) red_global_add_f32(rz_loss_out, (lse * lse) / static_cast<float>(T));
+    }
+}
+
+// Standalone moe_aux_loss backward: exact d_logits from (d_lb, d_rz) for softmax/sigmoid x (micro/global/seq).
+template <typename T_LOGIT>
+__device__ __forceinline__ void moe_aux_bwd_logits_impl(
+    const float* __restrict__ probs,
+    const float* __restrict__ lse_in,
+    const float* __restrict__ f_table,
+    const int32_t* __restrict__ tok_doc,
+    const int32_t* __restrict__ doc_len,
+    const float* __restrict__ d_lb_ptr,
+    const float* __restrict__ d_rz_ptr,
+    T_LOGIT* __restrict__ d_logits,
+    int T, int E, int max_docs, int routing_mode, int is_seq
+) {
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int t = blockIdx.x * 8 + wid;
+    if (t >= T) return;
+
+    float d_lb = (d_lb_ptr != nullptr) ? d_lb_ptr[0] : 0.0f;
+    float d_rz = (d_rz_ptr != nullptr) ? d_rz_ptr[0] : 0.0f;
+    const float* f_row = nullptr;
+    float lb_coeff = 0.0f;
+    if (f_table != nullptr && d_lb != 0.0f) {
+        if (is_seq) {
+            int d = tok_doc[t];
+            int L = doc_len[d];
+            int n_docs = doc_len[max_docs];
+            f_row = f_table + static_cast<int64_t>(d) * E;
+            lb_coeff = (L > 0 && n_docs > 0) ? (d_lb / (static_cast<float>(n_docs) * static_cast<float>(L))) : 0.0f;
+        } else {
+            f_row = f_table;
+            lb_coeff = d_lb / static_cast<float>(T);
+        }
+    }
+    float rz_coeff = (lse_in != nullptr && routing_mode != 2 && d_rz != 0.0f)
+        ? (d_rz * (2.0f / static_cast<float>(T)) * lse_in[t])
+        : 0.0f;
+
+    const float* prow = probs + static_cast<int64_t>(t) * E;
+    T_LOGIT* out = d_logits + static_cast<int64_t>(t) * E;
+    auto store_v = [&](int e, float v) {
+        if constexpr (sizeof(T_LOGIT) == 4) out[e] = v;
+        else out[e] = __float2bfloat16(v);
+    };
+
+    if (routing_mode == 2) {
+        float inv_s_all = 0.0f, dot_sp = 0.0f;
+        if (f_row != nullptr) {
+            float s_all = 0.0f;
+            for (int e = lane; e < E; e += 32) s_all += prow[e];
+            inv_s_all = 1.0f / fmaxf(warp_reduce_sum(s_all), 1e-20f);
+            for (int e = lane; e < E; e += 32) dot_sp += (prow[e] * inv_s_all) * (lb_coeff * f_row[e]);
+            dot_sp = warp_reduce_sum(dot_sp);
+        }
+        for (int e = lane; e < E; e += 32) {
+            float s_e = prow[e];
+            float ds_e = (f_row != nullptr) ? ((lb_coeff * f_row[e] - dot_sp) * inv_s_all) : 0.0f;
+            store_v(e, ds_e * s_e * (1.0f - s_e));
+        }
+        return;
+    }
+
+    float dot_lb = 0.0f;
+    if (f_row != nullptr) {
+        for (int e = lane; e < E; e += 32) dot_lb += prow[e] * (lb_coeff * f_row[e]);
+        dot_lb = warp_reduce_sum(dot_lb);
+    }
+    for (int e = lane; e < E; e += 32) {
+        float p_e = prow[e];
+        float dp_e = (f_row != nullptr) ? (lb_coeff * f_row[e]) : 0.0f;
+        store_v(e, p_e * (dp_e - dot_lb) + rz_coeff * p_e);
+    }
+}
+
+extern "C" __global__ void mt_moe_aux_probs_rz_fwd_bf16(
+    const __nv_bfloat16* logits, float* probs_out, float* lse_out, float* rz_loss_out, int T, int E, int routing_mode
+) { moe_aux_probs_rz_fwd_impl(logits, probs_out, lse_out, rz_loss_out, T, E, routing_mode); }
+
+extern "C" __global__ void mt_moe_aux_probs_rz_fwd_f32(
+    const float* logits, float* probs_out, float* lse_out, float* rz_loss_out, int T, int E, int routing_mode
+) { moe_aux_probs_rz_fwd_impl(logits, probs_out, lse_out, rz_loss_out, T, E, routing_mode); }
+
+extern "C" __global__ void mt_moe_aux_bwd_logits_bf16(
+    const float* probs, const float* lse_in, const float* f_table, const int32_t* tok_doc, const int32_t* doc_len,
+    const float* d_lb_ptr, const float* d_rz_ptr, __nv_bfloat16* d_logits,
+    int T, int E, int max_docs, int routing_mode, int is_seq
+) { moe_aux_bwd_logits_impl(probs, lse_in, f_table, tok_doc, doc_len, d_lb_ptr, d_rz_ptr, d_logits, T, E, max_docs, routing_mode, is_seq); }
+
+extern "C" __global__ void mt_moe_aux_bwd_logits_f32(
+    const float* probs, const float* lse_in, const float* f_table, const int32_t* tok_doc, const int32_t* doc_len,
+    const float* d_lb_ptr, const float* d_rz_ptr, float* d_logits,
+    int T, int E, int max_docs, int routing_mode, int is_seq
+) { moe_aux_bwd_logits_impl(probs, lse_in, f_table, tok_doc, doc_len, d_lb_ptr, d_rz_ptr, d_logits, T, E, max_docs, routing_mode, is_seq); }

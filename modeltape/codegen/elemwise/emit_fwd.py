@@ -16,6 +16,7 @@ from modeltape.codegen.elemwise.expr_ir import (
     emit_pointwise_fwd,
     emit_sq_pairs,
     emit_two_lane_eval,
+    f32_lit,
     unpack_pair_lines,
     vec_load_decl,
 )
@@ -209,7 +210,7 @@ def _emit_rmsnorm_reg_cache_fwd(
 {chr(10).join(p1_pairs)}
         }}
         sq = block_reduce_sum_256(sq);
-        float rstd = fast_rsqrt_f32(sq / (float)D + {plan.eps:.9g}f);
+        float rstd = fast_rsqrt_f32(sq / (float)D + {f32_lit(plan.eps)});
         if (tid < n_blk) {{
             int c0 = tid << 4;
             int64_t pos0 = row_off + c0;
@@ -318,7 +319,7 @@ extern "C" __global__ void {kname}({params}, {out_ptr} out, int64_t rows, int D)
         sq = __fmaf_rn(v{plan.rn_x_slot}, v{plan.rn_x_slot}, sq);
     }}
     sq = block_reduce_sum_256(sq);
-    float rstd = fast_rsqrt_f32(sq / (float)D + {plan.eps:.9g}f);
+    float rstd = fast_rsqrt_f32(sq / (float)D + {f32_lit(plan.eps)});
 
     for (int blk = tid; blk < n_blk; blk += 256) {{
         int c0 = blk << 4;

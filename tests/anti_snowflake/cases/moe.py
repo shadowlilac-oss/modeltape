@@ -89,23 +89,23 @@ def stress_moe() -> None:
                 bias[E // 2 :] = -10.0
             dy = torch.randn(T, D, device="cuda", dtype=torch.bfloat16)
             if use_aux:
-                src = f'model SfMoEAux<T={T}, D={D}, E={E}, K={K}, He={He}>:\n    param w_r: [E, D]\n    param w_g: [E, He, D]\n    param w_u: [E, He, D]\n    param w_d: [E, D, He]\n    buffer b_rtr: f32[E] init="zeros"\n    def forward(x: [T, D]) -> ([T, D], f32[], f32[]):\n        y, lb, rz = moe(x, w_r, w_g, w_u, w_d, top_k=K, norm_topk=true, act="{act}", routing="{routing}", bias=b_rtr, bias_gamma=0.0, return_aux=true)\n        return y, lb, rz\n'
+                src = f'model SfMoEAux<T={T}, D={D}, E={E}, K={K}, He={He}>:\n    param w_r: [E, D]\n    param w_g: [E, He, D]\n    param w_u: [E, He, D]\n    param w_d: [E, D, He]\n    buffer b_rtr: f32[E] init="zeros"\n    def forward(x: [T, D], dy: [T, D]) -> (f32[], [T, D], f32[], f32[]):\n        logits = linear(x, w_r, precision="bf16")\n        y, idx = moe(x, logits, w_g, w_u, w_d, top_k=K, norm_topk=true, act="{act}", routing="{routing}", bias=b_rtr, bias_gamma=0.0, return_idx=true)\n        lb, rz = moe_aux_loss(logits, idx, routing="{routing}")\n        loss = sum(cast(y, "f32") * cast(dy, "f32")) + 0.05 * lb + 0.01 * rz\n        return loss, y, lb, rz\n'
             else:
-                src = f'model SfMoE<T={T}, D={D}, E={E}, K={K}, He={He}>:\n    param w_r: [E, D]\n    param w_g: [E, He, D]\n    param w_u: [E, He, D]\n    param w_d: [E, D, He]\n    def forward(x: [T, D]) -> [T, D]:\n        return moe(x, w_r, w_g, w_u, w_d, top_k=K, norm_topk=true, act="{act}", routing="{routing}")\n'
+                src = f'model SfMoE<T={T}, D={D}, E={E}, K={K}, He={He}>:\n    param w_r: [E, D]\n    param w_g: [E, He, D]\n    param w_u: [E, He, D]\n    param w_d: [E, D, He]\n    def forward(x: [T, D]) -> [T, D]:\n        logits = linear(x, w_r, precision="bf16")\n        return moe(x, logits, w_g, w_u, w_d, top_k=K, norm_topk=true, act="{act}", routing="{routing}")\n'
             r = SingleOpRunner(src)
             r.set_input("x", x); r.set_param("w_r", w_r); r.set_param("w_g", w_g); r.set_param("w_u", w_u); r.set_param("w_d", w_d)
             if use_aux:
                 copy_torch_to_mt(bias, r.model.buffer_dict()["b_rtr"])
-                r.set_grad_out(dy, 0)
-                r.set_grad_out(torch.tensor(0.05, device="cuda", dtype=torch.float32), 1)
-                r.set_grad_out(torch.tensor(0.01, device="cuda", dtype=torch.float32), 2)
+                r.set_input("dy", dy)
+                r.set_grad_out(torch.tensor(1.0, device="cuda", dtype=torch.float32), 0)
             else:
                 r.set_grad_out(dy, 0)
             r.run_fwdbwd()
-            y_mt, dx_mt = r.get_out(0), r.get_input_grad("x")
+            y_mt = r.get_out(1) if use_aux else r.get_out(0)
+            dx_mt = r.get_input_grad("x")
             dwr_mt, dwg_mt, dwu_mt, dwd_mt = [r.get_param_grad(n) for n in ("w_r", "w_g", "w_u", "w_d")]
-            lb_mt = r.get_out(1).item() if use_aux else 0.0
-            rz_mt = r.get_out(2).item() if use_aux else 0.0
+            lb_mt = r.get_out(2).item() if use_aux else 0.0
+            rz_mt = r.get_out(3).item() if use_aux else 0.0
             cg_ok = r.test_cudagraph() if T <= 131 else True
             sp = r.max_spills()
             r.close()
@@ -157,15 +157,15 @@ def cliff_moe() -> None:
             w_d = torch.randn(E, D, He, device="cuda", dtype=torch.bfloat16) * (1.0 / math.sqrt(He))
             dy = torch.randn(T, D, device="cuda", dtype=torch.bfloat16)
             if use_aux:
-                src = f'model CM<T={T}, D={D}, E={E}, K={K}, He={He}>:\n    param w_r: [E, D]\n    param w_g: [E, He, D]\n    param w_u: [E, He, D]\n    param w_d: [E, D, He]\n    buffer b_rtr: f32[E] init="zeros"\n    def forward(x: [T, D]) -> ([T, D], f32[], f32[]):\n        y, lb, rz = moe(x, w_r, w_g, w_u, w_d, top_k=K, norm_topk=true, act="{act}", routing="{routing}", bias=b_rtr, bias_gamma=0.001, return_aux=true)\n        return y, lb, rz\n'
+                src = f'model CM<T={T}, D={D}, E={E}, K={K}, He={He}>:\n    param w_r: [E, D]\n    param w_g: [E, He, D]\n    param w_u: [E, He, D]\n    param w_d: [E, D, He]\n    buffer b_rtr: f32[E] init="zeros"\n    def forward(x: [T, D]) -> f32[]:\n        logits = linear(x, w_r, precision="bf16")\n        y, idx = moe(x, logits, w_g, w_u, w_d, top_k=K, norm_topk=true, act="{act}", routing="{routing}", bias=b_rtr, bias_gamma=0.001, return_idx=true)\n        lb, rz = moe_aux_loss(logits, idx, routing="{routing}")\n        return sum(cast(y, "f32")) + 0.01 * lb + 0.001 * rz\n'
             else:
-                src = f'model CM<T={T}, D={D}, E={E}, K={K}, He={He}>:\n    param w_r: [E, D]\n    param w_g: [E, He, D]\n    param w_u: [E, He, D]\n    param w_d: [E, D, He]\n    def forward(x: [T, D]) -> [T, D]:\n        return moe(x, w_r, w_g, w_u, w_d, top_k=K, norm_topk=true, act="{act}", routing="{routing}")\n'
+                src = f'model CM<T={T}, D={D}, E={E}, K={K}, He={He}>:\n    param w_r: [E, D]\n    param w_g: [E, He, D]\n    param w_u: [E, He, D]\n    param w_d: [E, D, He]\n    def forward(x: [T, D]) -> [T, D]:\n        logits = linear(x, w_r, precision="bf16")\n        return moe(x, logits, w_g, w_u, w_d, top_k=K, norm_topk=true, act="{act}", routing="{routing}")\n'
             r = SingleOpRunner(src)
             r.set_input("x", x); r.set_param("w_r", w_r); r.set_param("w_g", w_g); r.set_param("w_u", w_u); r.set_param("w_d", w_d)
-            r.set_grad_out(dy, 0)
             if use_aux:
-                r.set_grad_out(torch.tensor(0.01, device="cuda", dtype=torch.float32), 1)
-                r.set_grad_out(torch.tensor(0.001, device="cuda", dtype=torch.float32), 2)
+                r.set_grad_out(torch.tensor(1.0, device="cuda", dtype=torch.float32), 0)
+            else:
+                r.set_grad_out(dy, 0)
             ms = r.time_fwdbwd_ms(2, 5)
             r.close()
             tf = (18.0 * T * K * D * He) / (ms * 1e9)

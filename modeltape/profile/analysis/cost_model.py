@@ -126,7 +126,7 @@ def _op_category(op: OpKind) -> str:
         OpKind.CONV1D, OpKind.BWD_CONV1D, OpKind.CAUSAL_CONV1D_SILU, OpKind.BWD_CAUSAL_CONV1D_SILU,
     ):
         return "Linear Attn"
-    if op in (OpKind.MOE, OpKind.BWD_MOE):
+    if op in (OpKind.MOE, OpKind.BWD_MOE, OpKind.MOE_AUX_LOSS, OpKind.BWD_MOE_AUX_LOSS):
         return "MoE"
     if op in (OpKind.CE, OpKind.BWD_CE, OpKind.HIRE_CE, OpKind.BWD_HIRE_CE):
         return "Loss / CE"
@@ -319,13 +319,13 @@ def _structured_op_cost(
     if op in (OpKind.MOE, OpKind.BWD_MOE):
         x_idx = int(nd.attrs.get("n_out_grads", 0)) if op == OpKind.BWD_MOE else 0
         if x_idx + 3 < len(nd.inputs):
-            x, w_rtr, w_eg = nd.inputs[x_idx], nd.inputs[x_idx + 1], nd.inputs[x_idx + 2]
+            x, w_eg = nd.inputs[x_idx], nd.inputs[x_idx + 2]
             T = numel(x.shape[:-1]) if x.shape else 1
             D = x.shape[-1] if x.shape else 1
-            E = w_rtr.shape[0] if w_rtr.shape else 1
+            E = w_eg.shape[0] if w_eg.shape else 1
             H_e = w_eg.shape[1] if len(w_eg.shape) >= 2 else D
             top_k = int(nd.attrs.get("top_k", 2))
-            fwd_flops = 2 * T * E * D + 6 * T * top_k * H_e * D
+            fwd_flops = 6 * T * top_k * H_e * D
             flops = 2 * fwd_flops if op == OpKind.BWD_MOE else fwd_flops
             active_e = min(E, max(top_k, int(E * min(1.0, (T * top_k) / max(1, E * 64)))))
             w_bpe = 0.5625 if "nvfp4" in precision else 2.0

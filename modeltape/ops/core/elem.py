@@ -19,6 +19,11 @@ ACT_MODES = {
     OpKind.RELU: 2,
     OpKind.SIGMOID: 3,
     OpKind.TANH: 4,
+    OpKind.EXP: 5,
+    OpKind.LOG: 6,
+    OpKind.SQRT: 7,
+    OpKind.RSQRT: 8,
+    OpKind.POW: 9,
 }
 _ACT_NAME_MODES = {k.name: v for k, v in ACT_MODES.items()}
 BINOP_MODES = {
@@ -146,6 +151,7 @@ def launch_scale_neg_unary(
         fn = ctx.get_csrc_fn(_UNARY_SRC, f"mt_neg_{suffix}")
         ctx.drv.launch(fn, (_vec_blocks(n, out.dtype), 1, 1), (256, 1, 1), [c_ptr(x.ptr), c_ptr(out.ptr), c_i64(n)], stream)
     elif op in ACT_MODES:
+        param = float(node.attrs.get("exp", 2.0)) if op == OpKind.POW else 0.0
         if out.dtype == "f32":
             fn = ctx.get_csrc_fn(_UNARY_SRC, "mt_unary_act_fwd_f32")
             blocks = cdiv(n, 256)
@@ -154,7 +160,7 @@ def launch_scale_neg_unary(
             blocks = cdiv(n, 1024)
         ctx.drv.launch(
             fn, (blocks, 1, 1), (256, 1, 1),
-            [c_ptr(x.ptr), c_ptr(out.ptr), c_i64(n), c_i32(ACT_MODES[op])],
+            [c_ptr(x.ptr), c_ptr(out.ptr), c_i64(n), c_i32(ACT_MODES[op]), c_f32(param)],
             stream,
         )
     else:
@@ -219,6 +225,7 @@ def launch_bwd_elementwise(
         return
 
     if fwd_name in _ACT_NAME_MODES:
+        param = float(node.attrs.get("exp", 2.0)) if fwd_name == "POW" else 0.0
         if dy.dtype == "f32":
             fn = ctx.get_csrc_fn(_UNARY_SRC, "mt_unary_act_bwd_f32")
             blocks = cdiv(n, 256)
@@ -227,7 +234,7 @@ def launch_bwd_elementwise(
             blocks = cdiv(n, 1024)
         drv.launch(
             fn, (blocks, 1, 1), (256, 1, 1),
-            [c_ptr(dy.ptr), c_ptr(fwd_ins[0].ptr), c_ptr(outs[0].ptr), c_i64(n), c_i32(_ACT_NAME_MODES[fwd_name])],
+            [c_ptr(dy.ptr), c_ptr(fwd_ins[0].ptr), c_ptr(outs[0].ptr), c_i64(n), c_i32(_ACT_NAME_MODES[fwd_name]), c_f32(param)],
             stream,
         )
         return

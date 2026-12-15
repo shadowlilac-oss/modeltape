@@ -26,6 +26,7 @@ _MACRO_BWD_MAP: dict[OpKind, OpKind] = {
     OpKind.KDA: OpKind.BWD_KDA,
     OpKind.SSD: OpKind.BWD_SSD,
     OpKind.MOE: OpKind.BWD_MOE,
+    OpKind.MOE_AUX_LOSS: OpKind.BWD_MOE_AUX_LOSS,
     OpKind.CONV1D: OpKind.BWD_CONV1D,
     OpKind.ENGRAM: OpKind.BWD_ENGRAM,
     OpKind.MHC: OpKind.BWD_MHC,
@@ -44,6 +45,7 @@ _MACRO_BWD_MAP: dict[OpKind, OpKind] = {
     OpKind.LAYERNORM: OpKind.BWD_LAYERNORM,
     OpKind.ROPE: OpKind.BWD_ROPE,
     OpKind.SOFTMAX: OpKind.BWD_SOFTMAX,
+    OpKind.LOGSUMEXP: OpKind.BWD_LOGSUMEXP,
     OpKind.REDUCE_SUM: OpKind.BWD_REDUCE_SUM,
     OpKind.REDUCE_MEAN: OpKind.BWD_REDUCE_MEAN,
 }
@@ -268,8 +270,8 @@ def vjp_macro_op(
     if not diff_indices:
         return
 
-    # ATTN p_teacher (outs[1]) is strictly detached -> never materialize a dummy zero d_p_t tensor
-    if nd.op == OpKind.ATTN:
+    # ATTN p_teacher (outs[1]) & MOE i32 topk_idx (outs[1]) are strictly detached -> never materialize dummy zero grads
+    if nd.op in (OpKind.ATTN, OpKind.MOE):
         if out_grads[0] is None:
             return
         dys = (req_g(0),)

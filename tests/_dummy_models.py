@@ -77,7 +77,9 @@ block GDNMoELayer<D=4096, H_k=16, H_v=32, Dh=128, K_conv=4, E=128, K_top=8, H_e=
         x = x + linear(o, w_o)
 
         h = rmsnorm(x, w_n2)
-        ffn, l_lb, l_rz = moe(h, w_rtr, w_eg, w_eu, w_ed, top_k=K_top, norm_topk=true, routing="softmax", bias=b_rtr, bias_gamma=BIAS_GAMMA, aux_mode="global", cu_seqlens=cu_seqlens, return_aux=true)
+        logits = linear(h, w_rtr, precision="bf16")
+        ffn, m_idx = moe(h, logits, w_eg, w_eu, w_ed, top_k=K_top, norm_topk=true, routing="softmax", bias=b_rtr, bias_gamma=BIAS_GAMMA, return_idx=true)
+        l_lb, l_rz = moe_aux_loss(logits, m_idx, routing="softmax", aux_mode="global", cu_seqlens=cu_seqlens)
         return x + ffn, 0.001 * l_lb + 0.001 * l_rz
 
 
@@ -117,7 +119,9 @@ block QSAMoELayer<D=4096, H=32, H_kv=8, Dh=128, H_idx=4, D_idx=64, TOP_K=2048, E
         x = x + linear(o.view(T, H * Dh), w_o)
 
         h = rmsnorm(x, w_n2)
-        ffn, l_lb, l_rz = moe(h, w_rtr, w_eg, w_eu, w_ed, top_k=K_top, norm_topk=true, routing="softmax", bias=b_rtr, bias_gamma=BIAS_GAMMA, aux_mode="global", cu_seqlens=cu_seqlens, return_aux=true)
+        logits = linear(h, w_rtr, precision="bf16")
+        ffn, m_idx = moe(h, logits, w_eg, w_eu, w_ed, top_k=K_top, norm_topk=true, routing="softmax", bias=b_rtr, bias_gamma=BIAS_GAMMA, return_idx=true)
+        l_lb, l_rz = moe_aux_loss(logits, m_idx, routing="softmax", aux_mode="global", cu_seqlens=cu_seqlens)
         return x + ffn, l_idx + 0.001 * l_lb + 0.001 * l_rz
 
 
@@ -208,7 +212,9 @@ block DummyMLAmHCLayer<D=4096, N_STR=4, H=32, D_NOPE=128, D_ROPE=64, D_V=128, D_
         // FFN MoE branch (Aux-Loss-Free sigmoid + complementary sequence-wise balance loss) -> mHC Sinkhorn update
         x1 = streams[:, 0, :].view(T, D)
         h2 = rmsnorm(x1, w_n2)
-        ffn, l_lb, l_rz = moe(h2, w_rtr, w_eg, w_eu, w_ed, top_k=K_TOP, norm_topk=true, routing="sigmoid", bias=b_rtr, bias_gamma=BIAS_GAMMA, aux_mode="seq", cu_seqlens=cu_seqlens, return_aux=true)
+        logits = linear(h2, w_rtr, precision="bf16")
+        ffn, m_idx = moe(h2, logits, w_eg, w_eu, w_ed, top_k=K_TOP, norm_topk=true, routing="sigmoid", bias=b_rtr, bias_gamma=BIAS_GAMMA, return_idx=true)
+        l_lb, l_rz = moe_aux_loss(logits, m_idx, routing="sigmoid", aux_mode="seq", cu_seqlens=cu_seqlens)
         return mhc(streams, ffn, mhc_f_m, mhc_f_o, iters=4), l_idx + 0.0001 * l_lb
 
 
@@ -333,7 +339,9 @@ block KDAMoELayer<D=4096, H_k=16, H_v=32, Dh=128, K_conv=4, E=64, K_top=6, H_e=1
         x = attn_res(x, bank, w_ar_q)
 
         h = rmsnorm(x, w_n2)
-        ffn, l_lb, l_rz = moe(h, w_rtr, w_eg, w_eu, w_ed, top_k=K_top, norm_topk=true, routing="sigmoid", bias=b_rtr, bias_gamma=BIAS_GAMMA, aux_mode="seq", cu_seqlens=cu_seqlens, return_aux=true)
+        logits = linear(h, w_rtr, precision="bf16")
+        ffn, m_idx = moe(h, logits, w_eg, w_eu, w_ed, top_k=K_top, norm_topk=true, routing="sigmoid", bias=b_rtr, bias_gamma=BIAS_GAMMA, return_idx=true)
+        l_lb, l_rz = moe_aux_loss(logits, m_idx, routing="sigmoid", aux_mode="seq", cu_seqlens=cu_seqlens)
         return x + ffn, 0.0001 * l_lb
 
 
@@ -372,7 +380,9 @@ block MLAMoELayer<D=4096, H=32, D_NOPE=128, D_ROPE=64, D_V=128, D_C=512, E=64, K
         x = attn_res(x, bank, w_ar_q)
 
         h = rmsnorm(x, w_n2)
-        ffn, l_lb, l_rz = moe(h, w_rtr, w_eg, w_eu, w_ed, top_k=K_top, norm_topk=true, routing="sigmoid", bias=b_rtr, bias_gamma=BIAS_GAMMA, aux_mode="seq", cu_seqlens=cu_seqlens, return_aux=true)
+        logits = linear(h, w_rtr, precision="bf16")
+        ffn, m_idx = moe(h, logits, w_eg, w_eu, w_ed, top_k=K_top, norm_topk=true, routing="sigmoid", bias=b_rtr, bias_gamma=BIAS_GAMMA, return_idx=true)
+        l_lb, l_rz = moe_aux_loss(logits, m_idx, routing="sigmoid", aux_mode="seq", cu_seqlens=cu_seqlens)
         return x + ffn, 0.0001 * l_lb
 
 

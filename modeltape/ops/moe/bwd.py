@@ -10,14 +10,12 @@ from modeltape.ops.gemm import (
     CU_TENSOR_MAP_SWIZZLE_64B,
     CU_TENSOR_MAP_SWIZZLE_128B,
     encode_tma_2d_u8,
-    launch_gemm_bf16_hmma,
 )
 from modeltape.ops.moe.weights import (
     MoeWeightsFP4,
     _choose_redg_swz_n,
     _moe_dims,
     _normalize_precision,
-    _parse_aux_mode,
     _parse_routing_mode,
     _smem_bytes_bwd_dh,
     _smem_bytes_std,
@@ -160,26 +158,15 @@ def _launch_moe_router_bwd(
     ctx: ExecContext,
     node_id: int,
     oid: int,
-    x: GpuTensor,
-    w_router: GpuTensor,
     bias: GpuTensor | None,
-    cu_seqlens: GpuTensor | None,
-    d_lb: GpuTensor | None,
-    d_rz: GpuTensor | None,
-    grad_x: GpuTensor,
-    grad_wr: GpuTensor | None,
-    has_dx_grad: bool,
+    grad_logits: GpuTensor | None,
     T: int,
-    D: int,
     E: int,
     K: int,
     norm_topk: int,
     routing_mode: int,
     route_scale: float,
     bias_gamma: float,
-    return_aux: bool,
-    aux_mode: str,
-    has_seq: bool,
     stream: ctypes.c_void_p,
 ) -> None:
     drv = ctx.drv
@@ -187,55 +174,32 @@ def _launch_moe_router_bwd(
     topk_w = ctx.get_aux(oid, "topk_w")
     probs = ctx.get_aux(oid, "probs")
     dS_f32 = ctx.get_scratch(node_id, "dS_f32")
-    d_logits = ctx.get_scratch(node_id, "d_logits")
-    dx_router = ctx.get_scratch(node_id, "dx_router")
 
-    lse_ptr = ctx.get_aux(oid, "router_lse").ptr if (return_aux and (oid, "router_lse") in ctx.aux) else 0
-    f_table_ptr = 0
-    tok_doc_ptr = 0
-    doc_len_ptr = 0
-    max_docs = 0
-    if return_aux:
-        if has_seq and cu_seqlens is not None and (oid, "aux_doc_f") in ctx.aux:
-            max_docs = cu_seqlens.numel - 1
-            f_table_ptr = ctx.get_aux(oid, "aux_doc_f").ptr
-            tok_doc_ptr = ctx.get_aux(oid, "aux_tok_doc").ptr
-            doc_len_ptr = ctx.get_aux(oid, "aux_doc_len").ptr
-        elif (oid, "aux_f_e") in ctx.aux:
-            f_table_ptr = ctx.get_aux(oid, "aux_f_e").ptr
-    fn_rb = ctx.get_csrc_fn("moe/routing/router.cu", "mt_moe_router_bwd_logits")
-    drv.launch(
-        fn_rb, (cdiv(T, 8), 1, 1), (256, 1, 1),
-        [
-            c_ptr(topk_idx.ptr), c_ptr(topk_w.ptr), c_ptr(probs.ptr), c_ptr(dS_f32.ptr),
-            c_ptr(lse_ptr), c_ptr(f_table_ptr), c_ptr(tok_doc_ptr), c_ptr(doc_len_ptr),
-            c_ptr(d_lb.ptr if d_lb is not None else 0),
-            c_ptr(d_rz.ptr if d_rz is not None else 0),
-            c_ptr(d_logits.ptr),
-            c_i32(T), c_i32(E), c_i32(K), c_i32(max_docs),
-            c_i32(norm_topk), c_i32(routing_mode), c_f32(route_scale), c_i32(1 if has_seq else 0),
-        ],
-        stream,
-    )
-
-    if grad_wr is not None:
-        launch_gemm_bf16_hmma(ctx, d_logits.ptr, x.ptr, grad_wr.ptr, E, D, T, 2, stream)
-
-    if has_dx_grad:
-        launch_gemm_bf16_hmma(ctx, d_logits.ptr, w_router.ptr, dx_router.ptr, T, D, E, 1, stream)
-        fn_add = ctx.get_csrc_fn("moe/routing/router.cu", "mt_add_bf16_inplace_256")
-        n_el = T * D
+    if grad_logits is not None:
+        rb_sym = "mt_moe_router_bwd_logits_f32" if grad_logits.dtype == "f32" else "mt_moe_router_bwd_logits"
+        fn_rb = ctx.get_csrc_fn("moe/routing/router.cu", rb_sym)
         drv.launch(
-            fn_add, (cdiv(cdiv(n_el, 16), 256), 1, 1), (256, 1, 1),
-            [c_ptr(grad_x.ptr), c_ptr(dx_router.ptr), c_i64(n_el)],
+            fn_rb, (cdiv(T, 8), 1, 1), (256, 1, 1),
+            [
+                c_ptr(topk_idx.ptr), c_ptr(topk_w.ptr), c_ptr(probs.ptr), c_ptr(dS_f32.ptr),
+                c_ptr(grad_logits.ptr),
+                c_i32(T), c_i32(E), c_i32(K), c_i32(norm_topk), c_i32(routing_mode), c_f32(route_scale),
+            ],
             stream,
         )
 
     # Aux-Loss-Free Dynamic Bias Update (ONCE at end of BWD_MOE -> 100% @recompute & eval safe)
     if bias is not None and bias_gamma != 0.0:
         expert_counts = ctx.get_aux(oid, "expert_counts")
-        use_global_f = 1 if (return_aux and aux_mode == "global" and (oid, "aux_f_e") in ctx.aux) else 0
-        f_e_ptr = ctx.get_aux(oid, "aux_f_e").ptr if use_global_f else 0
+        use_global_f = 0
+        f_e_ptr = 0
+        if getattr(ctx.transport, "world_size", 1) > 1:
+            bias_f_e = ctx.get_scratch(node_id, "bias_f_e")
+            fn_fe = ctx.get_csrc_fn("moe/routing/aux_loss.cu", "mt_moe_aux_make_f_e")
+            drv.launch(fn_fe, (cdiv(E, 256), 1, 1), (256, 1, 1), [c_ptr(expert_counts.ptr), c_ptr(bias_f_e.ptr), c_i32(E), c_i32(T * K)], stream)
+            ctx.transport.all_reduce(bias_f_e.ptr, bias_f_e.ptr, E, "f32", stream, op="avg")
+            use_global_f = 1
+            f_e_ptr = bias_f_e.ptr
         fn_ub = ctx.get_csrc_fn("moe/routing/aux_loss.cu", "mt_moe_update_router_bias")
         drv.launch(
             fn_ub, (cdiv(E, 256), 1, 1), (256, 1, 1),
@@ -254,14 +218,11 @@ def launch_moe_bwd(
     dys, fwd_ins, _, grad_map, fwd_out_ids = extract_bwd_parts(node, ins, outs)
     pos_ins, kw_ins = extract_kw_tensors(node, fwd_ins)
     dO = dys[0]
-    d_lb = dys[1] if len(dys) >= 2 else None
-    d_rz = dys[2] if len(dys) >= 3 else None
-    x, w_router, w_gate = pos_ins[0], pos_ins[1], pos_ins[2]
+    x, w_gate = pos_ins[0], pos_ins[2]
     bias = kw_ins.get("bias")
-    cu_seqlens = kw_ins.get("cu_seqlens")
 
     T, D = x.shape
-    E = w_router.shape[0]
+    E = w_gate.shape[0]
     H_e = w_gate.shape[1]
     K = int(node.attrs.get("top_k", 2))
     norm_topk = 1 if bool(node.attrs.get("norm_topk", True)) else 0
@@ -269,9 +230,6 @@ def launch_moe_bwd(
     routing_mode = _parse_routing_mode(node.attrs)
     route_scale = float(node.attrs.get("route_scale", 1.0))
     bias_gamma = float(node.attrs.get("bias_gamma", 0.001 if bias is not None else 0.0))
-    return_aux = bool(node.attrs.get("return_aux", False)) or (len(dys) >= 3)
-    aux_mode = _parse_aux_mode(node.attrs)
-    has_seq = return_aux and (aux_mode == "seq") and (cu_seqlens is not None) and (cu_seqlens.numel >= 2)
     precision = _normalize_precision(node.attrs.get("precision", "nvfp4_dense"))
     prequant: MoeWeightsFP4 | None = node.attrs.get("prequant_weights", None)
     sr_seed = int(node.attrs.get("sr_seed", 12345)) & 0xFFFFFFFF
@@ -411,7 +369,6 @@ def launch_moe_bwd(
 
     # 7-8. Router Backward + Aux-Loss-Free Dynamic Bias Update
     _launch_moe_router_bwd(
-        ctx, node.id, oid, x, w_router, bias, cu_seqlens, d_lb, d_rz, grad_x, grad_wr,
-        0 in grad_map, T, D, E, K, norm_topk, routing_mode, route_scale, bias_gamma,
-        return_aux, aux_mode, has_seq, stream,
+        ctx, node.id, oid, bias, grad_wr,
+        T, E, K, norm_topk, routing_mode, route_scale, bias_gamma, stream,
     )

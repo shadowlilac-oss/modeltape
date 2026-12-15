@@ -57,6 +57,21 @@ def _infer_dca_mix_shape(nd: Node, ins: tuple[Value, ...], outs: tuple[Value, ..
         o.dtype = ins[0].dtype
 
 
+def _infer_moe_shape(nd: Node, ins: tuple[Value, ...], outs: tuple[Value, ...]) -> None:
+    x, logits, w_g = ins[0], ins[1], ins[2]
+    T, D = x.shape
+    E = w_g.shape[0]
+    K = int(nd.attrs.get("top_k", 2))
+    if logits.shape != (T, E):
+        raise ShapeError(f"{nd}: moe logits shape {logits.shape} != expected {(T, E)}")
+    if logits.dtype not in ("bf16", "f32"):
+        raise ShapeError(f"{nd}: moe logits dtype must be bf16 or f32, got {logits.dtype}")
+    outs[0].shape = x.shape
+    outs[0].dtype = x.dtype
+    if bool(nd.attrs.get("return_idx", False)):
+        outs[1].shape, outs[1].dtype = (T, K), "i32"
+
+
 def infer_shapes(graph: IRGraph) -> IRGraph:
     """Propagate and strictly verify tensor shapes & dtypes across all IR nodes."""
     for nd in graph.nodes:
@@ -196,14 +211,25 @@ def infer_shapes(graph: IRGraph) -> IRGraph:
             outs[0].dtype = v.dtype
 
         elif op == OpKind.MOE:
+            _infer_moe_shape(nd, ins, outs)
+
+        elif op == OpKind.MOE_AUX_LOSS:
+            logits, topk_idx = ins[0], ins[1]
+            if len(logits.shape) != 2 or len(topk_idx.shape) != 2 or logits.shape[0] != topk_idx.shape[0]:
+                raise ShapeError(f"{nd}: moe_aux_loss expects logits [T, E] and topk_idx [T, K], got {logits.shape}, {topk_idx.shape}")
+            outs[0].shape, outs[0].dtype = (), "f32"
+            outs[1].shape, outs[1].dtype = (), "f32"
+
+        elif op == OpKind.LOGSUMEXP:
             x = ins[0]
-            outs[0].shape = x.shape
-            outs[0].dtype = x.dtype
-            if len(outs) >= 3:
-                outs[1].shape = ()
-                outs[1].dtype = "f32"
-                outs[2].shape = ()
-                outs[2].dtype = "f32"
+            dim = int(nd.attrs.get("dim", -1))
+            if dim < 0:
+                dim += len(x.shape)
+            if dim != len(x.shape) - 1:
+                raise ShapeError(f"{nd}: logsumexp currently requires dim=-1 (last dim), got dim={dim} for {x.shape}")
+            keepdim = bool(nd.attrs.get("keepdim", False))
+            outs[0].shape = (x.shape[:-1] + (1,)) if keepdim else x.shape[:-1]
+            outs[0].dtype = "f32"
 
         elif op in (OpKind.CONV1D, OpKind.ENGRAM, OpKind.MHC, OpKind.ATTN_RES, OpKind.PLE, OpKind.SOFTMAX):
             x = ins[0]

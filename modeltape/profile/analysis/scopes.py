@@ -183,7 +183,7 @@ def _seed_forward_scopes(
             fwd_sub[nd.id] = "gdn"
         elif nd.op in (OpKind.ATTN, OpKind.ROPE, OpKind.QK_NORM_ROPE, OpKind.SPARSE_INDEX, OpKind.SPARSE_INDEX_KL):
             fwd_sub[nd.id] = "attn"
-        elif nd.op == OpKind.MOE:
+        elif nd.op in (OpKind.MOE, OpKind.MOE_AUX_LOSS):
             fwd_sub[nd.id] = "moe"
         elif nd.op == OpKind.ENGRAM:
             fwd_block[nd.id] = "engram"

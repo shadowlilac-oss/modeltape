@@ -14,6 +14,7 @@ from modeltape.codegen.elemwise.expr_ir import (
     emit_pointwise_fwd,
     emit_sq_pairs,
     emit_two_lane_eval,
+    f32_lit,
     unpack_pair_lines,
     vec_load_decl,
 )
@@ -219,7 +220,7 @@ def _emit_row_reg_cache_bwd(
 {chr(10).join(sq_pairs)}
             }}
             sq = block_reduce_sum_256(sq);
-            float rstd = fast_rsqrt_f32(sq / (float)D + {eps:.9g}f);
+            float rstd = fast_rsqrt_f32(sq / (float)D + {f32_lit(eps)});
 
             float dot = 0.0f;
             if (tid < n_blk) {{
@@ -298,7 +299,7 @@ def _emit_row_general_rn_passes(
             sq = __fmaf_rn({rn_x}, {rn_x}, sq);
         }}
         sq = block_reduce_sum_256(sq);
-        float rstd = fast_rsqrt_f32(sq / (float)D + {eps:.9g}f);
+        float rstd = fast_rsqrt_f32(sq / (float)D + {f32_lit(eps)});
 
         float dot = 0.0f;
         for (int blk = tid; blk < n_blk; blk += 256) {{
