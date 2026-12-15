@@ -16,7 +16,7 @@ from modeltape.ir.fuse_macro import fuse_macro_patterns
 from modeltape.ir.graph import IRGraph
 from modeltape.ir.lower import lower_program
 from modeltape.ir.shape_infer import infer_shapes
-from modeltape.runtime.safetensors_io import load_safetensors, save_safetensors
+from modeltape.runtime.safetensors_io import SafeTensors, load_safetensors, save_safetensors
 from modeltape.runtime.tensor import GpuTensor
 
 
@@ -42,6 +42,7 @@ class Model:
         strict_spills: bool = True,
         verify_sass: bool = False,
         compile_only: bool = False,
+        init: bool = True,
         seed: int = 42,
         **overrides: Any,
     ) -> None:
@@ -58,6 +59,7 @@ class Model:
             strict_spills=strict_spills,
             verify_sass=verify_sass,
             compile_only=compile_only,
+            init=init,
             seed=seed,
             overrides=overrides,
         )
@@ -76,6 +78,7 @@ class Model:
         strict_spills: bool = True,
         verify_sass: bool = False,
         compile_only: bool = False,
+        init: bool = True,
         seed: int = 42,
         **overrides: Any,
     ) -> Model:
@@ -91,6 +94,7 @@ class Model:
             strict_spills=strict_spills,
             verify_sass=verify_sass,
             compile_only=compile_only,
+            init=init,
             seed=seed,
             overrides=overrides,
         )
@@ -109,6 +113,7 @@ class Model:
         strict_spills: bool,
         verify_sass: bool,
         compile_only: bool,
+        init: bool,
         seed: int,
         overrides: dict[str, Any],
     ) -> None:
@@ -140,6 +145,7 @@ class Model:
                 strict_spills=strict_spills,
                 verify_sass=verify_sass,
                 seed=seed,
+                init=init,
             )
 
     def forward(self, **inputs: Any) -> GpuTensor | tuple[GpuTensor, ...]:
@@ -157,9 +163,40 @@ class Model:
     def params(self) -> list[GpuTensor]:
         if self.executor is None:
             return []
-        return list(self.executor.params.values())
+        return [
+            self.executor.params[k]
+            for k, p in self.graph.params.items()
+            if p.requires_grad and k in self.executor.params
+        ]
 
     def param_dict(self) -> dict[str, GpuTensor]:
+        if self.executor is None:
+            return {}
+        return {
+            k: self.executor.params[k]
+            for k, p in self.graph.params.items()
+            if p.requires_grad and k in self.executor.params
+        }
+
+    def buffers(self) -> list[GpuTensor]:
+        if self.executor is None:
+            return []
+        return [
+            self.executor.params[k]
+            for k, p in self.graph.params.items()
+            if (not p.requires_grad) and k in self.executor.params
+        ]
+
+    def buffer_dict(self) -> dict[str, GpuTensor]:
+        if self.executor is None:
+            return {}
+        return {
+            k: self.executor.params[k]
+            for k, p in self.graph.params.items()
+            if (not p.requires_grad) and k in self.executor.params
+        }
+
+    def state_dict(self) -> dict[str, GpuTensor]:
         if self.executor is None:
             return {}
         return dict(self.executor.params)
@@ -174,6 +211,120 @@ class Model:
         if self.executor is None:
             raise RuntimeError("Cannot save weights from compile_only Model")
         save_safetensors(path, self.executor.params, metadata=metadata)
+
+    def weight_loader(
+        self,
+        hf: SafeTensors | str | Path | None = None,
+        *,
+        default_dtype: str = "bf16",
+        quant: str = "auto",
+        calib: Any = None,
+        for_training: bool = True,
+        damp: float = 0.01,
+        ignore: tuple[str, ...] | list[str] | str = (),
+        strict: bool = True,
+        check_unused_hf: bool = True,
+        cache: str | Path | None = None,
+        staging_bytes: int = 64 * 1024 * 1024,
+    ) -> WeightLoader:
+        """Open a streaming zero-PyTorch HuggingFace weight loader with SM121A GPU dequant/ScaleSweep & disk cache."""
+        from modeltape.runtime.weight_loader import WeightLoader
+
+        return WeightLoader(
+            self,
+            hf,
+            default_dtype=default_dtype,
+            quant=quant,
+            calib=calib,
+            for_training=for_training,
+            damp=damp,
+            ignore=ignore,
+            strict=strict,
+            check_unused_hf=check_unused_hf,
+            cache=cache,
+            staging_bytes=staging_bytes,
+        )
+
+    def weight_exporter(
+        self,
+        out_dir: str | Path,
+        *,
+        max_shard_bytes: int = 5 * 1024 * 1024 * 1024,
+        metadata: dict[str, str] | None = None,
+        default_dtype: str | None = None,
+        staging_bytes: int = 64 * 1024 * 1024,
+    ) -> WeightExporter:
+        """Open a symmetric streaming sharded `.safetensors` + `model.safetensors.index.json` exporter."""
+        from modeltape.runtime.weight_loader import WeightExporter
+
+        return WeightExporter(
+            self,
+            out_dir,
+            max_shard_bytes=max_shard_bytes,
+            metadata=metadata,
+            default_dtype=default_dtype,
+            staging_bytes=staging_bytes,
+        )
+
+    def materialize_compute_weights(self) -> None:
+        """Lazily materialize BF16 compute buffers from packed fp4/fp6/fp8 master weights on GPU."""
+        if self.executor is None:
+            raise RuntimeError("Cannot materialize compute weights on compile_only Model")
+        self.executor.ensure_compute_weights()
+
+    def profile(
+        self,
+        logdir: str | Path,
+        *,
+        steps: list[int] | tuple[int, ...] | set[int] | None = None,
+        dataloader: Any = None,
+        optimizer: Any = None,
+        run_name: str | None = None,
+        active_precision: str | None = None,
+        auto_save: bool = True,
+    ) -> Any:
+        """Open a zero-overhead SM121A hardware cuEvent profiler & XProf TensorBoard exporter."""
+        from modeltape.profile.collector import ProfileSession
+
+        return ProfileSession(
+            self,
+            logdir,
+            steps=steps,
+            dataloader=dataloader,
+            optimizer=optimizer,
+            run_name=run_name,
+            active_precision=active_precision,
+            auto_save=auto_save,
+        )
+
+    def export_graph_profile(
+        self,
+        logdir: str | Path,
+        *,
+        run_name: str | None = None,
+        active_precision: str | None = None,
+        num_steps: int = 1,
+        packing_util: float = 0.985,
+        dataloader_wait_ms: float = 0.0,
+        optimizer_ms: float = 0.0,
+        optimizer_bytes: int = 0,
+        optimizer_name: str = "QSOAP",
+    ) -> Path:
+        """Export a zero-GPU static Graph + MemoryPlan + Roofline profile directly to `logdir`."""
+        from modeltape.profile.collector import export_graph_profile as _export_graph_profile
+
+        return _export_graph_profile(
+            self,
+            logdir,
+            run_name=run_name,
+            active_precision=active_precision,
+            num_steps=num_steps,
+            packing_util=packing_util,
+            dataloader_wait_ms=dataloader_wait_ms,
+            optimizer_ms=optimizer_ms,
+            optimizer_bytes=optimizer_bytes,
+            optimizer_name=optimizer_name,
+        )
 
     @property
     def cubins(self):

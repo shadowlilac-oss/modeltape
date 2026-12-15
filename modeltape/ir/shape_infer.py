@@ -71,6 +71,10 @@ def infer_shapes(graph: IRGraph) -> IRGraph:
             outs[0].shape = tuple(target)
             outs[0].dtype = x.dtype
 
+        elif op == OpKind.STOP_GRAD:
+            outs[0].shape = ins[0].shape
+            outs[0].dtype = ins[0].dtype
+
         elif op == OpKind.TRANSPOSE:
             x = ins[0]
             sh = list(x.shape)
@@ -134,12 +138,28 @@ def infer_shapes(graph: IRGraph) -> IRGraph:
                 raise ShapeError(f"{nd}: attn D_k mismatch q={q.shape} k={k.shape}")
             outs[0].shape = (q.shape[0], q.shape[1], v.shape[-1])
             outs[0].dtype = q.dtype
+            if len(outs) >= 2:
+                kw_names = list(nd.attrs.get("_kw_tensors", ()))
+                n_kw = len(kw_names)
+                kws = dict(zip(kw_names, ins[len(ins) - n_kw :])) if n_kw else {}
+                if "indices" in kws:
+                    outs[1].shape = (q.shape[0], kws["indices"].shape[-1])
+                else:
+                    outs[1].shape = (q.shape[0], q.shape[1])
+                outs[1].dtype = "f32"
 
         elif op == OpKind.SPARSE_INDEX:
             q = ins[0]
             top_k = int(nd.attrs.get("top_k", 2048))
             outs[0].shape = (q.shape[0], top_k)
             outs[0].dtype = "i32"
+
+        elif op == OpKind.SPARSE_INDEX_KL:
+            q_i = ins[0]
+            if len(q_i.shape) != 3:
+                raise ShapeError(f"{nd}: sparse_index_kl q_i must be 3D [T, H_I, D_I], got {q_i.shape}")
+            outs[0].shape = ()
+            outs[0].dtype = "f32"
 
         elif op in (OpKind.GDN, OpKind.KDA, OpKind.SSD):
             q, k, v = ins[0], ins[1], ins[2]
@@ -150,6 +170,11 @@ def infer_shapes(graph: IRGraph) -> IRGraph:
             x = ins[0]
             outs[0].shape = x.shape
             outs[0].dtype = x.dtype
+            if len(outs) >= 3:
+                outs[1].shape = ()
+                outs[1].dtype = "f32"
+                outs[2].shape = ()
+                outs[2].dtype = "f32"
 
         elif op in (OpKind.CONV1D, OpKind.ENGRAM, OpKind.MHC, OpKind.ATTN_RES, OpKind.PLE, OpKind.SOFTMAX):
             x = ins[0]
@@ -177,16 +202,22 @@ def infer_shapes(graph: IRGraph) -> IRGraph:
 
         elif op in (OpKind.REDUCE_SUM, OpKind.REDUCE_MEAN):
             x = ins[0]
-            dim = int(nd.attrs.get("dim", -1))
-            if dim < 0:
-                dim += len(x.shape)
+            dim = nd.attrs.get("dim", None)
             keepdim = bool(nd.attrs.get("keepdim", False))
-            sh = list(x.shape)
-            if keepdim:
-                sh[dim] = 1
+            if dim is None:
+                outs[0].shape = tuple(1 for _ in x.shape) if keepdim else ()
             else:
-                sh.pop(dim)
-            outs[0].shape = tuple(sh)
+                d = int(dim)
+                if d < 0:
+                    d += len(x.shape)
+                if d < 0 or d >= len(x.shape):
+                    raise ShapeError(f"{nd}: reduce dim {dim} out of range for shape {x.shape}")
+                sh = list(x.shape)
+                if keepdim:
+                    sh[d] = 1
+                else:
+                    sh.pop(d)
+                outs[0].shape = tuple(sh)
             outs[0].dtype = x.dtype
 
         elif op == OpKind.CAST:
@@ -198,7 +229,7 @@ def infer_shapes(graph: IRGraph) -> IRGraph:
             for iv in ins[1:]:
                 sh = _broadcast_shape(sh, iv.shape, nd)
             outs[0].shape = sh
-            outs[0].dtype = ins[0].dtype
+            outs[0].dtype = "f32" if any(iv.dtype == "f32" for iv in ins) else ins[0].dtype
 
         elif op in (OpKind.ALL_REDUCE, OpKind.ALL_TO_ALL, OpKind.SEND, OpKind.RECV):
             outs[0].shape, outs[0].dtype = ins[0].shape, ins[0].dtype

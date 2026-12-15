@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Callable
 
-from modeltape.ir.graph import IRGraph, Node, Value
-from modeltape.ir.ops import ELEMWISE_POINTWISE_OPS, OpKind
+from modeltape.ir.graph import IRGraph, Node, Value, numel
+from modeltape.ir.ops import OpKind
+from modeltape.ir.vjp_rules import emit_node_vjp
 
 
 def _is_float_dtype(dt: str) -> bool:
@@ -22,6 +23,120 @@ def _emit_grad_accum(graph: IRGraph, acc: Value | None, delta: Value, stage: int
         stage=stage,
         is_backward=True,
     ).outputs[0]
+
+
+class BackwardContext:
+    """Mutable state for reverse-mode autodiff: cotangents, @recompute replay, and unbroadcasting."""
+
+    def __init__(self, graph: IRGraph, fwd_nodes: list[Node], grads: dict[int, Value]) -> None:
+        self.graph = graph
+        self.grads = grads
+        self.const_val_ids: set[int] = {
+            o.id for nd in fwd_nodes if nd.op == OpKind.CONSTANT for o in nd.outputs
+        }
+        # Group contiguous @recompute scopes so we can re-emit their forward slice right before backward!
+        self.recomp_slices: dict[str, list[Node]] = {}
+        for nd in fwd_nodes:
+            if nd.recompute_group is not None:
+                self.recomp_slices.setdefault(nd.recompute_group, []).append(nd)
+        self.recomputed_val_map: dict[int, Value] = {}
+        self.recomputed_groups_done: set[str] = set()
+
+    def needs_grad(self, v: Value) -> bool:
+        if not _is_float_dtype(v.dtype):
+            return False
+        if v.id in self.const_val_ids:
+            return False
+        if v.is_param and v.param_name is not None:
+            p = self.graph.params.get(v.param_name)
+            if p is not None and not p.requires_grad:
+                return False
+        return True
+
+    def unbroadcast(self, dv: Value, target_shape: tuple[int, ...], target_dtype: str, stage: int) -> Value:
+        cur = dv
+        if cur.shape != target_shape:
+            if numel(cur.shape) == numel(target_shape):
+                cur = self.graph.emit(
+                    OpKind.VIEW, (cur,), [(f"ubv_{cur.name}", target_shape, cur.dtype)],
+                    attrs={"shape": target_shape}, stage=stage, is_backward=True,
+                ).outputs[0]
+            elif target_shape == ():
+                cur = self.graph.emit(
+                    OpKind.REDUCE_SUM, (cur,), [(f"ubs_{cur.name}", (), cur.dtype)],
+                    attrs={"dim": None, "keepdim": False}, stage=stage, is_backward=True,
+                ).outputs[0]
+            else:
+                while len(cur.shape) > len(target_shape):
+                    next_sh = cur.shape[1:]
+                    cur = self.graph.emit(
+                        OpKind.REDUCE_SUM, (cur,), [(f"ub0_{cur.name}", next_sh, cur.dtype)],
+                        attrs={"dim": 0, "keepdim": False}, stage=stage, is_backward=True,
+                    ).outputs[0]
+                for ax, (cs, ts) in enumerate(zip(cur.shape, target_shape)):
+                    if ts == 1 and cs > 1:
+                        sh_list = list(cur.shape)
+                        sh_list[ax] = 1
+                        cur = self.graph.emit(
+                            OpKind.REDUCE_SUM, (cur,), [(f"ub{ax}_{cur.name}", tuple(sh_list), cur.dtype)],
+                            attrs={"dim": ax, "keepdim": True}, stage=stage, is_backward=True,
+                        ).outputs[0]
+        if cur.dtype != target_dtype:
+            cur = self.graph.emit(
+                OpKind.CAST, (cur,), [(f"ubc_{cur.name}", cur.shape, target_dtype)],
+                attrs={"dtype": target_dtype}, stage=stage, is_backward=True,
+            ).outputs[0]
+        return cur
+
+    def resolve_val(self, v: Value) -> Value:
+        return self.recomputed_val_map.get(v.id, v)
+
+    def maybe_recompute(self, group: str | None) -> None:
+        if group is None or group in self.recomputed_groups_done:
+            return
+        self.recomputed_groups_done.add(group)
+        # Re-emit forward nodes in this @recompute group using boundary inputs
+        for orig in self.recomp_slices[group]:
+            remapped_in = tuple(self.resolve_val(v) for v in orig.inputs)
+            out_specs = [(f"rc_{o.name}", o.shape, o.dtype) for o in orig.outputs]
+            cloned = self.graph.emit(
+                orig.op,
+                remapped_in,
+                out_specs,
+                attrs={**orig.attrs, "_recomputed": True},
+                stream=orig.stream,
+                recompute_group=None,
+                stage=orig.stage,
+                is_backward=True,
+            )
+            for old_o, new_o in zip(orig.outputs, cloned.outputs):
+                self.recomputed_val_map[old_o.id] = new_o
+
+    def add_grad(self, v: Value, dv: Value, stage: int) -> None:
+        if not self.needs_grad(v):
+            return
+        if dv.dtype != v.dtype:
+            dv = self.graph.emit(
+                OpKind.CAST, (dv,), [(f"gc_{dv.name}", dv.shape, v.dtype)],
+                attrs={"dtype": v.dtype}, stage=stage, is_backward=True,
+            ).outputs[0]
+        self.grads[v.id] = _emit_grad_accum(self.graph, self.grads.get(v.id), dv, stage)
+
+    def make_req_grad(self, nd: Node, out_grads: list[Value | None]) -> Callable[[int], Value]:
+        """Return helper that fills missing multi-output grads with zero constant if a sibling is live."""
+        st = nd.stage
+
+        def req_g(idx: int) -> Value:
+            g = out_grads[idx]
+            if g is not None:
+                return g
+            o = nd.outputs[idx]
+            return self.graph.emit(
+                OpKind.CONSTANT, (), [(f"zero_{o.name}", o.shape, o.dtype)],
+                attrs={"value": 0.0}, stage=st, is_backward=True,
+            ).outputs[0]
+
+        return req_g
 
 
 def build_backward(graph: IRGraph) -> IRGraph:
@@ -41,304 +156,41 @@ def build_backward(graph: IRGraph) -> IRGraph:
         is_backward=True,
     ).outputs[0]
 
-    grads: dict[int, Value] = {loss_val.id: seed}
-
-    # Group contiguous @recompute scopes so we can re-emit their forward slice right before backward!
-    recomp_slices: dict[str, list[Node]] = {}
-    for nd in fwd_nodes:
-        if nd.recompute_group is not None:
-            recomp_slices.setdefault(nd.recompute_group, []).append(nd)
-    recomputed_val_map: dict[int, Value] = {}
-    recomputed_groups_done: set[str] = set()
-
-    def resolve_val(v: Value) -> Value:
-        return recomputed_val_map.get(v.id, v)
-
-    def maybe_recompute(group: str | None) -> None:
-        if group is None or group in recomputed_groups_done:
-            return
-        recomputed_groups_done.add(group)
-        # Re-emit forward nodes in this @recompute group using boundary inputs
-        for orig in recomp_slices[group]:
-            remapped_in = tuple(resolve_val(v) for v in orig.inputs)
-            out_specs = [(f"rc_{o.name}", o.shape, o.dtype) for o in orig.outputs]
-            cloned = graph.emit(
-                orig.op,
-                remapped_in,
-                out_specs,
-                attrs={**orig.attrs, "_recomputed": True},
-                stream=orig.stream,
-                recompute_group=None,
-                stage=orig.stage,
-                is_backward=True,
-            )
-            for old_o, new_o in zip(orig.outputs, cloned.outputs):
-                recomputed_val_map[old_o.id] = new_o
-
-    def add_grad(v: Value, dv: Value, stage: int) -> None:
-        if not _is_float_dtype(v.dtype):
-            return
-        grads[v.id] = _emit_grad_accum(graph, grads.get(v.id), dv, stage)
+    ctx = BackwardContext(graph, fwd_nodes, {loss_val.id: seed})
 
     # Walk forward nodes in reverse topological order
     for nd in reversed(fwd_nodes):
-        # Check if any output of `nd` has an incoming gradient
-        out_grads = [grads.get(o.id) for o in nd.outputs]
+        out_grads = [ctx.grads.get(o.id) for o in nd.outputs]
         if not any(g is not None for g in out_grads):
             continue
 
+        # stop_grad / detach: drop upstream cotangent immediately (do not propagate or trigger recompute)
+        if nd.op == OpKind.STOP_GRAD:
+            continue
+
         if nd.recompute_group is not None:
-            maybe_recompute(nd.recompute_group)
+            ctx.maybe_recompute(nd.recompute_group)
 
-        op = nd.op
-        ins = tuple(resolve_val(v) for v in nd.inputs)
-        outs = tuple(resolve_val(o) for o in nd.outputs)
-        st = nd.stage
+        ins = tuple(ctx.resolve_val(v) for v in nd.inputs)
+        outs = tuple(ctx.resolve_val(o) for o in nd.outputs)
+        req_g = ctx.make_req_grad(nd, out_grads)
+        emit_node_vjp(ctx, nd, ins, outs, out_grads, req_g)
 
-        # Fill missing multi-output grads with zero constant if one sibling is live
-        def req_g(idx: int) -> Value:
-            g = out_grads[idx]
-            if g is not None:
-                return g
-            o = nd.outputs[idx]
-            return graph.emit(
-                OpKind.CONSTANT, (), [(f"zero_{o.name}", o.shape, o.dtype)],
-                attrs={"value": 0.0}, stage=st, is_backward=True,
-            ).outputs[0]
-
-        # --- Zero-copy views ---
-        if op == OpKind.VIEW:
-            dy = req_g(0)
-            dx = graph.emit(
-                OpKind.VIEW, (dy,), [(f"d_{ins[0].name}", ins[0].shape, ins[0].dtype)],
-                attrs={"shape": ins[0].shape}, stage=st, is_backward=True,
-            ).outputs[0]
-            add_grad(nd.inputs[0], dx, st)
-
-        elif op == OpKind.TRANSPOSE:
-            dy = req_g(0)
-            dx = graph.emit(
-                OpKind.TRANSPOSE, (dy,), [(f"d_{ins[0].name}", ins[0].shape, ins[0].dtype)],
-                attrs=dict(nd.attrs), stage=st, is_backward=True,
-            ).outputs[0]
-            add_grad(nd.inputs[0], dx, st)
-
-        elif op == OpKind.SPLIT:
-            dys = tuple(req_g(k) for k in range(len(nd.outputs)))
-            dx = graph.emit(
-                OpKind.CONCAT, dys, [(f"d_{ins[0].name}", ins[0].shape, ins[0].dtype)],
-                attrs={"dim": nd.attrs.get("dim", -1)}, stage=st, is_backward=True,
-            ).outputs[0]
-            add_grad(nd.inputs[0], dx, st)
-
-        elif op == OpKind.CONCAT:
-            dy = req_g(0)
-            dim = int(nd.attrs.get("dim", -1))
-            sizes = [v.shape[dim] for v in ins]
-            dxs = graph.emit(
-                OpKind.SPLIT, (dy,), [(f"d_{v.name}", v.shape, v.dtype) for v in ins],
-                attrs={"sizes": sizes, "dim": dim}, stage=st, is_backward=True,
-            ).outputs
-            for iv, dx in zip(nd.inputs, dxs):
-                add_grad(iv, dx, st)
-
-        elif op == OpKind.SLICE:
-            dy = req_g(0)
-            dx = graph.emit(
-                OpKind.BWD_SLICE, (dy,), [(f"d_{ins[0].name}", ins[0].shape, ins[0].dtype)],
-                attrs={**nd.attrs, "orig_shape": ins[0].shape}, stage=st, is_backward=True,
-            ).outputs[0]
-            add_grad(nd.inputs[0], dx, st)
-
-        # --- Collectives (exact mathematical duals on COMM stream!) ---
-        elif op == OpKind.ALL_REDUCE:
-            dy = req_g(0)
-            dx = graph.emit(
-                OpKind.ALL_REDUCE, (dy,), [(f"d_{ins[0].name}", ins[0].shape, ins[0].dtype)],
-                attrs=dict(nd.attrs), stream=nd.stream, stage=st, is_backward=True,
-            ).outputs[0]
-            add_grad(nd.inputs[0], dx, st)
-
-        elif op == OpKind.ALL_GATHER:
-            dy = req_g(0)
-            dx = graph.emit(
-                OpKind.REDUCE_SCATTER, (dy,), [(f"d_{ins[0].name}", ins[0].shape, ins[0].dtype)],
-                attrs=dict(nd.attrs), stream=nd.stream, stage=st, is_backward=True,
-            ).outputs[0]
-            add_grad(nd.inputs[0], dx, st)
-
-        elif op == OpKind.REDUCE_SCATTER:
-            dy = req_g(0)
-            dx = graph.emit(
-                OpKind.ALL_GATHER, (dy,), [(f"d_{ins[0].name}", ins[0].shape, ins[0].dtype)],
-                attrs=dict(nd.attrs), stream=nd.stream, stage=st, is_backward=True,
-            ).outputs[0]
-            add_grad(nd.inputs[0], dx, st)
-
-        elif op == OpKind.ALL_TO_ALL:
-            dy = req_g(0)
-            dx = graph.emit(
-                OpKind.ALL_TO_ALL, (dy,), [(f"d_{ins[0].name}", ins[0].shape, ins[0].dtype)],
-                attrs=dict(nd.attrs), stream=nd.stream, stage=st, is_backward=True,
-            ).outputs[0]
-            add_grad(nd.inputs[0], dx, st)
-
-        elif op == OpKind.SEND:
-            dy = req_g(0)
-            dx = graph.emit(
-                OpKind.RECV, (dy,), [(f"d_{ins[0].name}", ins[0].shape, ins[0].dtype)],
-                attrs=dict(nd.attrs), stream=nd.stream, stage=st, is_backward=True,
-            ).outputs[0]
-            add_grad(nd.inputs[0], dx, st)
-
-        elif op == OpKind.RECV:
-            dy = req_g(0)
-            dx = graph.emit(
-                OpKind.SEND, (dy,), [(f"d_{ins[0].name}", ins[0].shape, ins[0].dtype)],
-                attrs=dict(nd.attrs), stream=nd.stream, stage=st, is_backward=True,
-            ).outputs[0]
-            add_grad(nd.inputs[0], dx, st)
-
-        # --- Fused generated elementwise / row-reduce subgraph ---
-        elif op == OpKind.FUSED_ELEMWISE:
-            dy = req_g(0)
-            diff_indices = [k for k, v in enumerate(ins) if _is_float_dtype(v.dtype) and v.shape != (1,)]
-            out_specs = [(f"d_{ins[k].name}", ins[k].shape, ins[k].dtype) for k in diff_indices]
-            bwd = graph.emit(
-                OpKind.FUSED_ELEMWISE_BWD,
-                (dy,) + ins,
-                out_specs,
-                attrs={**nd.attrs, "diff_indices": diff_indices},
-                stage=st,
-                is_backward=True,
-            )
-            for k, dv in zip(diff_indices, bwd.outputs):
-                add_grad(nd.inputs[k], dv, st)
-
-        # --- Simple binary / unary pointwise ops ---
-        elif op == OpKind.ADD:
-            dy = req_g(0)
-            if ins[0].shape == dy.shape:
-                add_grad(nd.inputs[0], dy, st)
-            if ins[1].shape == dy.shape:
-                add_grad(nd.inputs[1], dy, st)
-
-        elif op == OpKind.SUB:
-            dy = req_g(0)
-            add_grad(nd.inputs[0], dy, st)
-            neg_dy = graph.emit(
-                OpKind.NEG, (dy,), [(f"neg_{dy.name}", dy.shape, dy.dtype)], stage=st, is_backward=True
-            ).outputs[0]
-            add_grad(nd.inputs[1], neg_dy, st)
-
-        elif op == OpKind.SCALE:
-            dy = req_g(0)
-            dx = graph.emit(
-                OpKind.SCALE, (dy,), [(f"d_{ins[0].name}", ins[0].shape, ins[0].dtype)],
-                attrs=dict(nd.attrs), stage=st, is_backward=True,
-            ).outputs[0]
-            add_grad(nd.inputs[0], dx, st)
-
-        elif op == OpKind.NEG:
-            dy = req_g(0)
-            dx = graph.emit(
-                OpKind.NEG, (dy,), [(f"d_{ins[0].name}", ins[0].shape, ins[0].dtype)],
-                stage=st, is_backward=True,
-            ).outputs[0]
-            add_grad(nd.inputs[0], dx, st)
-
-        elif op in ELEMWISE_POINTWISE_OPS:
-            dy = req_g(0)
-            diff_indices = [k for k, v in enumerate(ins) if _is_float_dtype(v.dtype) and v.shape != (1,)]
-            out_specs = [(f"d_{ins[k].name}", ins[k].shape, ins[k].dtype) for k in diff_indices]
-            bwd = graph.emit(
-                OpKind.BWD_ELEMENTWISE,
-                (dy,) + ins,
-                out_specs,
-                attrs={"fwd_op": op.name, "diff_indices": diff_indices, **nd.attrs},
-                stage=st,
-                is_backward=True,
-            )
-            for k, dv in zip(diff_indices, bwd.outputs):
-                add_grad(nd.inputs[k], dv, st)
-
-        # --- Macro & Pre-Fused SM121A Ops ---
-        else:
-            _emit_macro_backward(graph, nd, ins, outs, out_grads, req_g, add_grad, st)
-
-    # Record final parameter & input gradients
+    # Record final parameter & input gradients (skip requires_grad=False buffers!)
     for pname, pval in graph.param_values.items():
-        if pval.id in grads:
-            g = grads[pval.id]
+        if not graph.params[pname].requires_grad:
+            continue
+        if pval.id in ctx.grads:
+            g = ctx.grads[pval.id]
             g.is_grad = True
             g.grad_of_param = pname
             graph.param_grads[pname] = g
 
     for iv in graph.inputs:
-        if iv.id in grads:
-            graph.input_grads[iv.name] = grads[iv.id]
+        if iv.id in ctx.grads:
+            graph.input_grads[iv.name] = ctx.grads[iv.id]
 
     return graph
 
 
-_MACRO_BWD_MAP: dict[OpKind, OpKind] = {
-    OpKind.EMBED: OpKind.BWD_EMBED,
-    OpKind.GEMM: OpKind.BWD_GEMM,
-    OpKind.ATTN: OpKind.BWD_ATTN,
-    OpKind.SPARSE_INDEX: OpKind.BWD_SPARSE_INDEX,
-    OpKind.GDN: OpKind.BWD_GDN,
-    OpKind.KDA: OpKind.BWD_KDA,
-    OpKind.SSD: OpKind.BWD_SSD,
-    OpKind.MOE: OpKind.BWD_MOE,
-    OpKind.CONV1D: OpKind.BWD_CONV1D,
-    OpKind.ENGRAM: OpKind.BWD_ENGRAM,
-    OpKind.MHC: OpKind.BWD_MHC,
-    OpKind.ATTN_RES: OpKind.BWD_ATTN_RES,
-    OpKind.PLE: OpKind.BWD_PLE,
-    OpKind.CE: OpKind.BWD_CE,
-    OpKind.HIRE_CE: OpKind.BWD_HIRE_CE,
-    OpKind.RES_RMSNORM: OpKind.BWD_RES_RMSNORM,
-    OpKind.QK_NORM_ROPE: OpKind.BWD_QK_NORM_ROPE,
-    OpKind.CAUSAL_CONV1D_SILU: OpKind.BWD_CAUSAL_CONV1D_SILU,
-    OpKind.RMSNORM_GATED: OpKind.BWD_RMSNORM_GATED,
-    OpKind.FUSED_GATED_ACT: OpKind.BWD_FUSED_GATED_ACT,
-    OpKind.RMSNORM: OpKind.BWD_RMSNORM,
-    OpKind.LAYERNORM: OpKind.BWD_LAYERNORM,
-    OpKind.ROPE: OpKind.BWD_ROPE,
-    OpKind.SOFTMAX: OpKind.BWD_SOFTMAX,
-}
-
-
-def _emit_macro_backward(
-    graph: IRGraph,
-    nd: Node,
-    ins: tuple[Value, ...],
-    outs: tuple[Value, ...],
-    out_grads: list[Value | None],
-    req_g: Any,
-    add_grad: Any,
-    stage: int,
-) -> None:
-    bwd_op = _MACRO_BWD_MAP.get(nd.op)
-    if bwd_op is None:
-        return
-
-    # Integer inputs (tokens, targets, pos, cu_seqlens, indices) do not receive gradients
-    diff_indices = [k for k, v in enumerate(ins) if _is_float_dtype(v.dtype)]
-    if not diff_indices:
-        return
-
-    dys = tuple(req_g(k) for k in range(len(nd.outputs)))
-    bwd_inputs = dys + ins + outs
-    out_specs = [(f"d_{ins[k].name}", ins[k].shape, ins[k].dtype) for k in diff_indices]
-    bwd = graph.emit(
-        bwd_op,
-        bwd_inputs,
-        out_specs,
-        attrs={**nd.attrs, "diff_indices": diff_indices, "n_out_grads": len(dys), "n_fwd_ins": len(ins)},
-        stream=nd.stream,
-        stage=stage,
-        is_backward=True,
-    )
-    for k, dv in zip(diff_indices, bwd.outputs):
-        add_grad(nd.inputs[k], dv, stage)
+__all__ = ["BackwardContext", "build_backward"]

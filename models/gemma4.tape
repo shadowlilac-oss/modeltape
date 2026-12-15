@@ -22,13 +22,13 @@ block Gemma4Layer<D=3840, V=262144, D_PLE=256, H=16, H_kv=8, Dh=256, F=15360, WI
     param w_ple_g:   [D_PLE, D]
     param w_ple_p:   [D, D_PLE]
 
-    def forward(x: [T, D], tokens: i32[T], pos: i32[T]) -> [T, D]:
+    def forward(x: [T, D], tokens: i32[T], pos: i32[T], cu_seqlens = none) -> [T, D]:
         h = rmsnorm(x, w_pre_a)
         q = rmsnorm(linear(h, w_q).view(T, H, Dh), w_qn)
         k = rmsnorm(linear(h, w_k).view(T, H_kv, Dh), w_kn)
         v = linear(h, w_v).view(T, H_kv, Dh)
         q, k = rope(q, k, pos, theta=1000000.0)
-        o = attn(q, k, v, causal=true, window=WIN, softcap=SOFTCAP).view(T, H * Dh)
+        o = attn(q, k, v, causal=true, window=WIN, softcap=SOFTCAP, cu_seqlens=cu_seqlens).view(T, H * Dh)
         // Post-Attention Sandwich RMSNorm!
         x = x + rmsnorm(linear(o, w_o), w_post_a)
 
@@ -41,7 +41,7 @@ block Gemma4Layer<D=3840, V=262144, D_PLE=256, H=16, H_kv=8, Dh=256, F=15360, WI
         return ple(x, tokens, w_ple, w_ple_g, w_ple_p)
 
 
-model Gemma4<L=32, V=262144, D=3840, D_PLE=256, H=16, H_kv=8, Dh=256, F=15360, SWA_WIN=1024, T=4096>:
+model Gemma4<L=32, V=262144, D=3840, D_PLE=256, H=16, H_kv=8, Dh=256, F=15360, SWA_WIN=1024, T=4096, MAX_DOCS=0>:
     param w_tok: [V, D]
     param w_out: [D] init="ones"
 
@@ -53,11 +53,11 @@ model Gemma4<L=32, V=262144, D=3840, D_PLE=256, H=16, H_kv=8, Dh=256, F=15360, S
         for i in 0..L
     ]
 
-    def forward(tokens: i32[T], targets: i32[T], pos: i32[T]) -> f32[]:
+    def forward(tokens: i32[T], targets: i32[T], pos: i32[T], cu_seqlens: i32[MAX_DOCS + 1 if MAX_DOCS > 0 else 0] = none) -> f32[]:
         x = embed(tokens, w_tok)
         @recompute
         for layer in layers:
-            x = layer(x, tokens, pos)
+            x = layer(x, tokens, pos, cu_seqlens)
         x = rmsnorm(x, w_out)
         // Tied w_tok head + final logit softcap=30.0
-        return ce(x, w_tok, targets, softcap=30.0)
+        return ce(x, w_tok, targets, softcap=30.0, cu_seqlens=cu_seqlens)

@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ModelTape XProf — GB10 SM121A Profiler</title>
+  <script>
+    (() => {
+      try {
+        const match = document.location.pathname.match(/^(.*?\/data\/plugin\/modeltape_xprof)(?:\/|$)/);
+        if (match && match[1]) {
+          const base = document.createElement('base');
+          base.href = match[1] + '/';
+          document.head.appendChild(base);
+        }
+        const saved = localStorage.getItem('modeltape_xprof_theme');
+        if (saved === 'dark' || saved === 'light') {
+          document.documentElement.setAttribute('data-theme', saved);
+        }
+      } catch {}
+    })();
+  </script>
+  <link rel="stylesheet" href="styles/tokens.css">
+  <link rel="stylesheet" href="styles/layout.css">
+  <link rel="stylesheet" href="styles/charts.css">
+  <link rel="stylesheet" href="styles/tables.css">
+  <link rel="stylesheet" href="styles/graph.css">
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <!-- Top Application Bar (XProf Material 3 Toolbar) -->
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <button id="btn-toggle-sidebar" class="icon-btn" title="Toggle navigation rail" aria-label="Toggle sidebar">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/>
+          </svg>
+        </button>
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+              <rect x="2.5" y="2.5" width="19" height="19" rx="5" stroke="currentColor" stroke-width="2"/>
+              <path d="M6.5 16L10 9.5L13.5 13.5L17.5 7.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+              <circle cx="17.5" cy="7.5" r="1.6" fill="currentColor"/>
+            </svg>
+          </span>
+          <span class="brand-title">ModelTape XProf</span>
+          <span class="chip chip-hw">GB10 SM121A</span>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <label class="select-field" title="Select profiled run">
+          <span class="select-label">Run</span>
+          <select id="select-run" aria-label="Run selector"></select>
+        </label>
+
+        <label class="select-field" title="Select profiled training step">
+          <span class="select-label">Step</span>
+          <select id="select-step" aria-label="Step selector"></select>
+        </label>
+
+        <label class="select-field" title="Select profiling tool">
+          <span class="select-label">Tool</span>
+          <select id="select-tool" aria-label="Tool selector">
+            <option value="overview">Overview</option>
+            <option value="op_profile">Op Profile / Kernels</option>
+            <option value="roofline">Roofline Model</option>
+            <option value="trace">Trace Viewer</option>
+            <option value="memory">Memory Viewer</option>
+            <option value="graph">Model Graph</option>
+            <option value="input_pipeline">Input Pipeline</option>
+          </select>
+        </label>
+
+        <span id="badge-mode" class="chip chip-mode" title="Profile capture mode">Static</span>
+
+        <button id="btn-refresh" class="icon-btn" title="Refresh runs from logdir" aria-label="Refresh">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+          </svg>
+        </button>
+
+        <button id="btn-theme" class="theme-btn" title="Switch Light / Dark theme" aria-label="Toggle theme">
+          <span id="theme-icon" aria-hidden="true"></span>
+          <span id="theme-label">Dark</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workspace: Collapsible M3 Navigation Drawer + Content Pane -->
+    <div class="workspace">
+      <aside id="sidebar" class="sidebar" aria-label="Profiler tools">
+        <nav class="nav-groups">
+          <div class="nav-group">
+            <div class="nav-group-label">Performance</div>
+            <button class="nav-item active" data-tool="overview">
+              <span class="nav-icon">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+              </span>
+              <span class="nav-text">Overview</span>
+            </button>
+            <button class="nav-item" data-tool="op_profile">
+              <span class="nav-icon">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 5h6v4H3zM15 3h6v4h-6zM15 10h6v4h-6zM15 17h6v4h-6z"/><path d="M9 7h3v12h3M12 5h3M12 12h3"/></svg>
+              </span>
+              <span class="nav-text">Op Profile</span>
+            </button>
+            <button class="nav-item" data-tool="roofline">
+              <span class="nav-icon">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 3v18h18"/><path d="M5 18l6-9h10"/><circle cx="13" cy="12" r="1.7" fill="currentColor"/><circle cx="17" cy="11" r="1.7" fill="currentColor"/></svg>
+              </span>
+              <span class="nav-text">Roofline Model</span>
+            </button>
+          </div>
+
+          <div class="nav-group">
+            <div class="nav-group-label">Execution &amp; Memory</div>
+            <button class="nav-item" data-tool="trace">
+              <span class="nav-icon">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="9" height="4" rx="1"/><rect x="8" y="10" width="12" height="4" rx="1"/><rect x="4" y="16" width="7" height="4" rx="1"/><rect x="13" y="16" width="8" height="4" rx="1"/></svg>
+              </span>
+              <span class="nav-text">Trace Viewer</span>
+            </button>
+            <button class="nav-item" data-tool="memory">
+              <span class="nav-icon">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="8" y="8" width="8" height="8" rx="1"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg>
+              </span>
+              <span class="nav-text">Memory Viewer</span>
+            </button>
+            <button class="nav-item" data-tool="graph">
+              <span class="nav-icon">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="8" y="2.5" width="8" height="4.5" rx="1.5"/><rect x="2.5" y="10" width="7" height="4.5" rx="1.5"/><rect x="14.5" y="10" width="7" height="4.5" rx="1.5"/><rect x="8" y="17.5" width="8" height="4.5" rx="1.5"/><path d="M12 7v1.5L6 10M12 8.5L18 10M6 14.5L12 17.5M18 14.5L12 17.5"/></svg>
+              </span>
+              <span class="nav-text">Model Graph</span>
+            </button>
+          </div>
+
+          <div class="nav-group">
+            <div class="nav-group-label">Data &amp; Host</div>
+            <button class="nav-item" data-tool="input_pipeline">
+              <span class="nav-icon">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 6h13l4 6-4 6H3l4-6-4-6z"/></svg>
+              </span>
+              <span class="nav-text">Input Pipeline</span>
+            </button>
+          </div>
+        </nav>
+
+        <div id="sidebar-summary" class="sidebar-summary"></div>
+      </aside>
+
+      <main id="main-view" class="main-view" role="main" tabindex="-1">
+        <div class="loading-state">Loading ModelTape XProf telemetry…</div>
+      </main>
+    </div>
+  </div>
+
+  <div id="global-tooltip" class="floating-tooltip" role="tooltip" hidden></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

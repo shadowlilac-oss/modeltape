@@ -11,6 +11,7 @@ class OpKind(Enum):
     GEMM = auto()
     ATTN = auto()
     SPARSE_INDEX = auto()
+    SPARSE_INDEX_KL = auto()
     GDN = auto()
     KDA = auto()
     SSD = auto()
@@ -62,6 +63,7 @@ class OpKind(Enum):
 
     # --- Zero-Copy Views & Tensor Wiring ---
     VIEW = auto()
+    STOP_GRAD = auto()
     SPLIT = auto()
     SLICE = auto()
     CONCAT = auto()
@@ -82,6 +84,7 @@ class OpKind(Enum):
     BWD_GEMM = auto()
     BWD_ATTN = auto()
     BWD_SPARSE_INDEX = auto()
+    BWD_SPARSE_INDEX_KL = auto()
     BWD_GDN = auto()
     BWD_KDA = auto()
     BWD_SSD = auto()
@@ -106,6 +109,8 @@ class OpKind(Enum):
     BWD_SPLIT = auto()
     BWD_SLICE = auto()
     BWD_CONCAT = auto()
+    BWD_REDUCE_SUM = auto()
+    BWD_REDUCE_MEAN = auto()
 
 
 ELEMWISE_POINTWISE_OPS: frozenset[OpKind] = frozenset({
@@ -135,6 +140,7 @@ ELEMWISE_FUSIBLE_OPS: frozenset[OpKind] = ELEMWISE_POINTWISE_OPS | frozenset({
 
 VIEW_OPS: frozenset[OpKind] = frozenset({
     OpKind.VIEW,
+    OpKind.STOP_GRAD,
 })
 
 COLLECTIVE_OPS: frozenset[OpKind] = frozenset({
@@ -153,6 +159,7 @@ BUILTIN_CALL_MAP: dict[str, OpKind] = {
     "linear": OpKind.GEMM,
     "attn": OpKind.ATTN,
     "sparse_index": OpKind.SPARSE_INDEX,
+    "sparse_index_kl": OpKind.SPARSE_INDEX_KL,
     "gdn": OpKind.GDN,
     "kda": OpKind.KDA,
     "ssd": OpKind.SSD,
@@ -186,6 +193,8 @@ BUILTIN_CALL_MAP: dict[str, OpKind] = {
     "transpose": OpKind.TRANSPOSE,
     "view": OpKind.VIEW,
     "reshape": OpKind.VIEW,
+    "stop_grad": OpKind.STOP_GRAD,
+    "detach": OpKind.STOP_GRAD,
     "all_reduce": OpKind.ALL_REDUCE,
     "reduce_scatter": OpKind.REDUCE_SCATTER,
     "all_gather": OpKind.ALL_GATHER,

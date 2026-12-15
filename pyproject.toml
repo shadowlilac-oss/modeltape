@@ -12,6 +12,13 @@ dependencies = []
 
 [project.optional-dependencies]
 cuda = ["cuda-python>=12.6"]
+tensorboard = ["tensorboard>=2.14", "werkzeug>=2.3"]
+
+[project.entry-points."tensorboard_plugins"]
+modeltape_xprof = "modeltape.profile.tb_plugin:ModelTapeXProfPluginLoader"
 
 [tool.setuptools.packages.find]
 include = ["modeltape*"]
+
+[tool.setuptools.package-data]
+"modeltape.profile" = ["static/*", "static/styles/*", "static/views/*", "static/views/graph/*"]

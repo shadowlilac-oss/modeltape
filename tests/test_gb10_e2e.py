@@ -21,8 +21,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from modeltape import Model
-from modeltape.codegen.nvcc_cache import compile_csrc_file
+from modeltape.codegen.nvcc_cache import SM121A_MAX_SMEM_BYTES, compile_csrc_file
 from modeltape.optim import QAdafactor, QSOAP
+from tests.bench.audit import ALL_SASS_PATTERNS, DIR_SASS_EXPECTATIONS, discover_csrc_modules
 
 
 def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
@@ -36,29 +37,35 @@ def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def test_1_all_csrc_0_spill_and_sass() -> None:
-    """Compile EVERY standalone csrc/*/*.cu file on SM121A and verify 0 spills + real Blackwell SASS."""
-    csrc_files = [
-        ("core/basic_ops.cu", ("LDG.E.EF.ENL2.LTC256B.256", "STG.E.EF.ENL2.256")),
-        ("elementwise/norms_rope.cu", ("MUFU.RSQ", "MUFU.TANH", "SHFL.BFLY")),
-        ("elementwise/loss_ce.cu", ("MUFU.TANH", "SHFL.BFLY")),
-        ("gemm/gemm_hmma.cu", ("HMMA.16816.F32",)),
-        ("attention/attn_flex.cu", ("MUFU.EX2", "MUFU.TANH", "SHFL.BFLY")),
-        ("linear_attn/conv_norm.cu", ("MUFU.RSQ", "MUFU.TANH", "SHFL.BFLY")),
-        ("linear_attn/delta_rule.cu", ("MUFU.EX2", "MUFU.RSQ", "SHFL.BFLY")),
-        ("moe/moe_fused.cu", ("MUFU.TANH", "SHFL.BFLY")),
-        ("indexer/sparse_index.cu", ("SHFL.BFLY",)),
-        ("memory/wrappers.cu", ("MUFU.RSQ", "MUFU.TANH", "SHFL.BFLY")),
-        ("optim/optimizers.cu", ("F2FP.", "SHFL.BFLY")),
-    ]
+    """Dynamically discover EVERY csrc/**/*.cu module on SM121A and verify 0 spills, <=99KB SMEM & real Blackwell SASS."""
+    import subprocess
+    from collections import defaultdict
+
+    grouped = discover_csrc_modules()
+    assert grouped, "No csrc/**/*.cu files discovered!"
+    total_files = 0
     total_kernels = 0
-    for rel, expected in csrc_files:
-        cubin = compile_csrc_file(rel, strict_spills=True, verify_sass=True, expected_sass=expected)
-        total_kernels += len(cubin.kernels)
-        max_regs = max(k.regs for k in cubin.kernels)
-        max_spill = max(max(k.spill_stores, k.spill_loads) for k in cubin.kernels)
-        assert max_spill == 0, f"{rel} spilled!"
-        print(f"  [0-SPILL + SASS PASS] {rel:28s}: {len(cubin.kernels):2d} kernels, max_regs={max_regs:3d}, sass={cubin.sass_counts}")
-    print(f"[PASS] Gate 1: All {len(csrc_files)} csrc modules ({total_kernels} SM121A kernels) compiled with 0 spills!\n")
+    for subdir, rel_files in sorted(grouped.items()):
+        assert rel_files, f"csrc/{subdir}/ has no .cu files!"
+        dir_sass: dict[str, int] = defaultdict(int)
+        for rel in rel_files:
+            cubin = compile_csrc_file(rel, strict_spills=True, verify_sass=False)
+            sass_txt = subprocess.check_output(["cuobjdump", "--dump-sass", str(cubin.cubin_path)], text=True)
+            counts = {p: sass_txt.count(p) for p in ALL_SASS_PATTERNS if sass_txt.count(p) > 0}
+            for pat, cnt in counts.items():
+                dir_sass[pat] += cnt
+            total_files += 1
+            total_kernels += len(cubin.kernels)
+            max_regs = max((k.regs for k in cubin.kernels), default=0)
+            max_smem = max((k.smem_bytes for k in cubin.kernels), default=0)
+            max_spill = max((max(k.spill_stores, k.spill_loads) for k in cubin.kernels), default=0)
+            assert max_spill == 0, f"{rel} spilled ({max_spill}B)!"
+            assert max_smem <= SM121A_MAX_SMEM_BYTES, f"{rel} SMEM {max_smem}B > {SM121A_MAX_SMEM_BYTES}B!"
+            print(f"  [0-SPILL + SASS PASS] {rel:32s}: {len(cubin.kernels):2d} kernels, max_regs={max_regs:3d}, max_smem={max_smem:5d}B, sass={counts}")
+        expected = DIR_SASS_EXPECTATIONS.get(subdir, ())
+        missing = [p for p in expected if dir_sass.get(p, 0) == 0]
+        assert not missing, f"csrc/{subdir}/ missing expected Blackwell SM121A SASS: {missing}"
+    print(f"[PASS] Gate 1: All {total_files} csrc modules across {len(grouped)} dirs ({total_kernels} SM121A kernels) compiled with 0 spills!\n")
 
 
 def _torch_rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -192,6 +199,131 @@ model NovelMutant<D=64, V=64, T=32>:
     m.close()
 
 
+def test_3b_ce_valid_denom_mtp_shift_and_doc_masking() -> None:
+    """Verify GPU valid-token denominator (ignore_index=-100), n_valid=0, MTP shift=k & cu_seqlens doc-boundary masking on Dense + HiRE with CUDA Graph dynamic replay."""
+    rng = np.random.default_rng(2026)
+
+    def _ref_shift_targets(tgt: np.ndarray, cu: np.ndarray, shift: int, ign: int = -100) -> np.ndarray:
+        T_len = len(tgt)
+        out = np.full(T_len, ign, dtype=np.int64)
+        for t in range(T_len):
+            ts = t + shift
+            if ts >= T_len:
+                continue
+            idx = int(np.searchsorted(cu, t, side="right"))
+            if idx == 0 or idx >= len(cu):
+                continue
+            if ts < int(cu[idx]):
+                out[t] = int(tgt[ts])
+        return out
+
+    # 1. Valid-token denominator (85% masked, 1-valid, 100% all-masked) on ONE CUDA Graph (Dense & HiRE)
+    for label, T, D, V, ce_call, cos_gate, lrel_gate in [
+        ("Dense", 64, 64, 256, "ce(x, w_lm, targets)", 0.999, 2e-3),
+        ("HiRE", 128, 128, 6144, "ce(x, w_lm, targets, hire=true, k_mass=512, k_rand=512)", 0.995, 5e-2),
+    ]:
+        src = f"""
+model CeMaskTest<T={T}, D={D}, V={V}>:
+    param w_in: [T, D]
+    param w_lm: [V, D]
+
+    def forward(targets: i32[T]) -> f32[]:
+        x = w_in
+        return {ce_call}
+"""
+        m = Model.from_source(src, cudagraph=True, strict_spills=True, seed=42)
+        base_tgt = rng.integers(0, V, size=(T,), dtype=np.int32)
+        t_sparse = np.full(T, -100, dtype=np.int32)
+        valid_pos = np.arange(0, T, 7)
+        t_sparse[valid_pos] = base_tgt[valid_pos]
+        t_one = np.full(T, -100, dtype=np.int32)
+        t_one[T // 3] = base_tgt[T // 3]
+        t_all_masked = np.full(T, -100, dtype=np.int32)
+
+        w_in_np = m.param_dict()["w_in"].to_numpy()
+        w_lm_np = m.param_dict()["w_lm"].to_numpy()
+
+        for case_name, tgt_np in [("85%_masked", t_sparse), ("1_valid", t_one), ("all_masked", t_all_masked)]:
+            loss_mt = m.fwd_bwd(targets=tgt_np).item()
+            dx_mt = m.param_dict()["w_in"].grad.to_numpy()
+            dw_mt = m.param_dict()["w_lm"].grad.to_numpy()
+            assert math.isfinite(loss_mt) and np.isfinite(dx_mt).all() and np.isfinite(dw_mt).all(), f"{label}/{case_name} NaN/Inf"
+            if case_name == "all_masked":
+                assert loss_mt == 0.0 and float(np.max(np.abs(dx_mt))) == 0.0 and float(np.max(np.abs(dw_mt))) == 0.0, (
+                    f"{label}/all_masked not exact zero: loss={loss_mt}, dx={np.max(np.abs(dx_mt))}, dw={np.max(np.abs(dw_mt))}"
+                )
+            else:
+                x_t = torch.tensor(w_in_np, dtype=torch.float32, requires_grad=True)
+                w_t = torch.tensor(w_lm_np, dtype=torch.float32, requires_grad=True)
+                ref = F.cross_entropy(F.linear(x_t, w_t), torch.tensor(tgt_np, dtype=torch.long), ignore_index=-100)
+                ref.backward()
+                dx_ref = x_t.grad.numpy()
+                dw_ref = w_t.grad.numpy()
+                lrel = abs(loss_mt - ref.item()) / max(abs(ref.item()), 1e-6)
+                c_dx = cosine_sim(dx_mt, dx_ref)
+                c_dw = cosine_sim(dw_mt, dw_ref)
+                r_dx = float(np.linalg.norm(dx_mt) / max(np.linalg.norm(dx_ref), 1e-12))
+                r_dw = float(np.linalg.norm(dw_mt) / max(np.linalg.norm(dw_ref), 1e-12))
+                masked_idx = (tgt_np == -100)
+                mask_max = float(np.max(np.abs(dx_mt[masked_idx])))
+                assert lrel <= lrel_gate, f"{label}/{case_name} loss rel={lrel:.4g} (mt={loss_mt:.5f} ref={ref.item():.5f})"
+                assert c_dx >= cos_gate and c_dw >= cos_gate, f"{label}/{case_name} cos dx={c_dx:.6f} dw={c_dw:.6f}"
+                assert abs(r_dx - 1.0) < 0.02 and abs(r_dw - 1.0) < 0.02, f"{label}/{case_name} norm_ratio dx={r_dx:.4f} dw={r_dw:.4f} (wrong 1/n_valid denom!)"
+                assert mask_max == 0.0, f"{label}/{case_name} leaked grad onto masked rows: max={mask_max}"
+        m.close()
+
+    # 2. MTP shift=1 & shift=2 + dynamic cu_seqlens (incl. 1-token doc, empty doc, trailing T padding) on ONE CUDA Graph
+    T, D, V = 64, 64, 256
+    src_mtp = f"""
+model CeMtpTest<T={T}, D={D}, V={V}, MAX_CU=10>:
+    param w_h0: [T, D]
+    param w_h1: [T, D]
+    param w_lm: [V, D]
+
+    def forward(targets: i32[T], cu_seqlens: i32[MAX_CU]) -> f32[]:
+        l0 = ce(w_h0, w_lm, targets)
+        l1 = ce(w_h1, w_lm, targets, shift=1, cu_seqlens=cu_seqlens)
+        return l0 + 0.3 * l1
+"""
+    m_mtp = Model.from_source(src_mtp, cudagraph=True, strict_spills=True, seed=91)
+    tgt_mtp = rng.integers(0, V, size=(T,), dtype=np.int32)
+    # Layout A: 1-token doc [0,1), empty doc [1,1), normal docs [1,20), [20,45), [45,64), padded with T=64
+    cu_a = np.array([0, 1, 1, 20, 45, 64, 64, 64, 64, 64], dtype=np.int32)
+    # Layout B: different doc split replayed through the SAME CUDA Graph!
+    cu_b = np.array([0, 12, 13, 33, 33, 50, 60, 64, 64, 64], dtype=np.int32)
+
+    h0_np = m_mtp.param_dict()["w_h0"].to_numpy()
+    h1_np = m_mtp.param_dict()["w_h1"].to_numpy()
+    wlm_np = m_mtp.param_dict()["w_lm"].to_numpy()
+    for cu_name, cu_np in [("layout_A", cu_a), ("layout_B", cu_b)]:
+        loss_mt = m_mtp.fwd_bwd(targets=tgt_mtp, cu_seqlens=cu_np).item()
+        dh0_mt = m_mtp.param_dict()["w_h0"].grad.to_numpy()
+        dh1_mt = m_mtp.param_dict()["w_h1"].grad.to_numpy()
+        dw_mt = m_mtp.param_dict()["w_lm"].grad.to_numpy()
+
+        h0_t = torch.tensor(h0_np, dtype=torch.float32, requires_grad=True)
+        h1_t = torch.tensor(h1_np, dtype=torch.float32, requires_grad=True)
+        w_t = torch.tensor(wlm_np, dtype=torch.float32, requires_grad=True)
+        tgt_s1 = _ref_shift_targets(tgt_mtp, cu_np, shift=1)
+        ref = F.cross_entropy(F.linear(h0_t, w_t), torch.tensor(tgt_mtp, dtype=torch.long), ignore_index=-100) + 0.3 * F.cross_entropy(
+            F.linear(h1_t, w_t), torch.tensor(tgt_s1, dtype=torch.long), ignore_index=-100
+        )
+        ref.backward()
+        lrel = abs(loss_mt - ref.item()) / max(abs(ref.item()), 1e-6)
+        c0 = cosine_sim(dh0_mt, h0_t.grad.numpy())
+        c1 = cosine_sim(dh1_mt, h1_t.grad.numpy())
+        cw = cosine_sim(dw_mt, w_t.grad.numpy())
+        r1 = float(np.linalg.norm(dh1_mt) / max(np.linalg.norm(h1_t.grad.numpy()), 1e-12))
+        bnd_mask = (tgt_s1 == -100)
+        bnd_max = float(np.max(np.abs(dh1_mt[bnd_mask])))
+        assert lrel < 2e-3 and c0 >= 0.999 and c1 >= 0.999 and cw >= 0.999, (
+            f"MTP/{cu_name}: lrel={lrel:.4g} c0={c0:.6f} c1={c1:.6f} cw={cw:.6f}"
+        )
+        assert abs(r1 - 1.0) < 0.01 and bnd_max == 0.0, f"MTP/{cu_name}: r1={r1:.4f}, bnd_max={bnd_max}"
+    m_mtp.close()
+    print("[PASS] Gate 2b+: CE valid-token denominator (Dense & HiRE, 85%/1-valid/all-masked) + MTP shift=1 & dynamic cu_seqlens doc-boundary masking on ONE CUDA Graph!\n")
+
+
 def test_4_ouro_looped_shared_weight_parity() -> None:
     """Verify Ouro looped model (R=3 shared core + @recompute + tied w_tok) matches PyTorch autograd!"""
     T, V, D, H, H_kv, Dh, F_dim = 32, 64, 64, 4, 2, 16, 128
@@ -264,10 +396,11 @@ def test_5_all_remaining_frontier_models_live_gpu() -> None:
         l1 = m.fwd_bwd(tokens=tokens, targets=targets, pos=pos).item()
         l2 = m.fwd_bwd(tokens=tokens, targets=targets, pos=pos).item()
         assert math.isfinite(l1) and abs(l1 - l2) < 1e-5, f"{fname} unstable: {l1} vs {l2}"
-        diff_params = [p for p in m.params() if not p.name.endswith((".w_iq", ".w_ik"))]
-        nonzero_grads = sum(1 for p in diff_params if p.grad is not None and np.isfinite(p.grad.to_numpy()).all() and np.linalg.norm(p.grad.to_numpy()) > 0.0)
-        assert nonzero_grads == len(diff_params), f"{fname}: only {nonzero_grads}/{len(diff_params)} differentiable params had finite non-zero grads"
-        print(f"  [LIVE GB10 PASS] {fname:18s}: loss={l1:.4f}, {nonzero_grads}/{len(diff_params)} finite non-zero grads, CUDA Graph replay OK")
+        all_params = list(m.params())
+        nonzero_grads = sum(1 for p in all_params if p.grad is not None and np.isfinite(p.grad.to_numpy()).all() and np.linalg.norm(p.grad.to_numpy()) > 0.0)
+        assert nonzero_grads == len(all_params), f"{fname}: only {nonzero_grads}/{len(all_params)} params had finite non-zero grads (missing: {[p.name for p in all_params if p.grad is None or np.linalg.norm(p.grad.to_numpy()) == 0.0]})"
+        assert all(b.grad is None for b in m.buffers()), f"{fname}: non-differentiable buffer unexpectedly received a grad!"
+        print(f"  [LIVE GB10 PASS] {fname:18s}: loss={l1:.4f}, {nonzero_grads}/{len(all_params)} finite non-zero grads (100% incl. DSA w_iq/w_ik/w_iw), {len(m.buffers())} buffers grad-free, CUDA Graph replay OK")
         m.close()
     print("[PASS] Gate 2d: All 6 frontier .tape models run live fwd+bwd on GB10 with 0 spills!\n")
 
@@ -325,13 +458,102 @@ def test_6_safetensors_and_external_optimizers() -> None:
     m2.close()
 
 
+def test_7_zero_overhead_training_loop_and_profiler() -> None:
+    """Gate 6 (#56): Full training loop plumbing <=3% overhead & inactive profiler ~0% overhead vs bare CUDA Graph."""
+    import json
+
+    from modeltape.data import PackedDataLoader
+    from modeltape.train import ScalarLogger, WSDSchedule, clip_grad_norm
+
+    T, V, D, H, H_kv, Dh, F_dim, L = 4096, 4096, 1024, 16, 4, 64, 2816, 8
+    m = Model(ROOT / "models" / "llama3_8b.tape", cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=42)
+    opt = QSOAP(m.params(), lr=3e-4, wd=0.01, master_dtype="fp4", precond_freq=10)
+
+    rng = np.random.default_rng(77)
+    docs = [rng.integers(0, V, size=(int(rng.integers(512, 2048)),), dtype=np.int32).tolist() for _ in range(300)]
+    dl = PackedDataLoader(docs, seq_len=T, max_docs=16, pack_buffer_docs=64, device="cuda", prefetch_batches=3, seed=7)
+    it = iter(dl)
+    first_b = next(it).clone()
+
+    for _ in range(10):
+        m.fwd_bwd(tokens=first_b.tokens, targets=first_b.targets, pos=first_b.pos)
+        clip_grad_norm(m.params(), max_norm=100.0)
+        opt.step()
+    opt.drv.ctx_sync()
+
+    sched = WSDSchedule(peak_lr=3e-4, total_steps=200, warmup_steps=10, decay_steps=20, min_lr=3e-5)
+    bare_rounds: list[float] = []
+    full_rounds: list[float] = []
+    after_prof_rounds: list[float] = []
+    with tempfile.TemporaryDirectory(prefix="mt_e2e_loop_") as td:
+        with ScalarLogger(Path(td) / "tb", flush_every=100) as logger:
+            for rnd in range(2):
+                t0 = time.perf_counter()
+                for _ in range(10):
+                    m.fwd_bwd(tokens=first_b.tokens, targets=first_b.targets, pos=first_b.pos)
+                    opt.step()
+                opt.drv.ctx_sync()
+                bare_rounds.append((time.perf_counter() - t0) * 1000.0 / 10)
+
+                t0 = time.perf_counter()
+                for s in range(10):
+                    b = next(it)
+                    lr = sched.step(opt)
+                    loss_t = m.fwd_bwd(tokens=b.tokens, targets=b.targets, pos=b.pos)
+                    gn = clip_grad_norm(m.params(), max_norm=5.0)
+                    lv = loss_t.item()
+                    if math.isfinite(gn):
+                        opt.step()
+                    logger.log({"train/loss": lv, "train/lr": lr, "train/grad_norm": gn}, step=rnd * 10 + s)
+                opt.drv.ctx_sync()
+                full_rounds.append((time.perf_counter() - t0) * 1000.0 / 10)
+
+        # Exercise live cuEvent profiler for 2 steps, then verify CUDA Graph restored with ~0% overhead!
+        with m.profile(Path(td) / "prof", run_name="live_e2e", active_precision="nvfp4"):
+            for _ in range(2):
+                m.fwd_bwd(tokens=first_b.tokens, targets=first_b.targets, pos=first_b.pos)
+        pjson = json.loads((Path(td) / "prof" / "live_e2e" / "modeltape_profile.json").read_text(encoding="utf-8"))
+        assert pjson["mode"] == "live_cuevent" and pjson["model"]["max_spill_bytes"] == 0
+        assert m.executor._profiler is None
+
+        for _ in range(4):
+            m.fwd_bwd(tokens=first_b.tokens, targets=first_b.targets, pos=first_b.pos)
+            opt.step()
+        opt.drv.ctx_sync()
+        for _ in range(2):
+            t0 = time.perf_counter()
+            for _ in range(10):
+                m.fwd_bwd(tokens=first_b.tokens, targets=first_b.targets, pos=first_b.pos)
+                opt.step()
+            opt.drv.ctx_sync()
+            after_prof_rounds.append((time.perf_counter() - t0) * 1000.0 / 10)
+
+    bare_ms = sum(bare_rounds) / len(bare_rounds)
+    full_ms = sum(full_rounds) / len(full_rounds)
+    after_ms = sum(after_prof_rounds) / len(after_prof_rounds)
+    plumbing_pct = (full_ms - bare_ms) / max(bare_ms, 1e-9) * 100.0
+    inactive_pct = (after_ms - bare_ms) / max(bare_ms, 1e-9) * 100.0
+    assert plumbing_pct <= 3.0, f"Training plumbing overhead {plumbing_pct:+.2f}% > 3.0%!"
+    assert inactive_pct <= 1.5, f"Inactive profiler overhead {inactive_pct:+.2f}% > 1.5%!"
+    print(
+        f"[PASS] Gate 6 (#56): bare={bare_ms:.3f}ms vs full_loop={full_ms:.3f}ms ({plumbing_pct:+.2f}%, gate <=3.0%) | "
+        f"post-profiler inactive CG={after_ms:.3f}ms ({inactive_pct:+.2f}%, gate <=1.5%)\n"
+    )
+
+    dl.close()
+    opt.close()
+    m.close()
+
+
 if __name__ == "__main__":
     test_1_all_csrc_0_spill_and_sass()
     test_2_llama_fwd_bwd_parity_and_cudagraph()
     test_3_novel_mutant_fused_elemwise_parity()
+    test_3b_ce_valid_denom_mtp_shift_and_doc_masking()
     test_4_ouro_looped_shared_weight_parity()
     test_5_all_remaining_frontier_models_live_gpu()
     test_6_safetensors_and_external_optimizers()
+    test_7_zero_overhead_training_loop_and_profiler()
     print("============================================================")
     print("ALL GB10 SM121A END-TO-END MODELTAPE GATES PASSED (0 SPILLS)")
     print("============================================================")

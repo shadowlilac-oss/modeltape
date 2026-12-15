@@ -155,6 +155,7 @@ class WeightDecl:
     type_spec: TensorType
     alias: str | None = None
     init: str | None = None
+    requires_grad: bool = True
 
 
 # --- Statements ---

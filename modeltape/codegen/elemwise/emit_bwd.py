@@ -1,0 +1,176 @@
+"""Backward CUDA kernel emitter for FUSED_ELEMWISE_BWD subgraphs (flat 256-bit & row-reduce dispatch)."""
+
+from __future__ import annotations
+
+from modeltape.codegen.elemwise.compile import (
+    COMMON_EW_HELPERS,
+    GeneratedElemwiseKernel,
+    make_bwd_kernel_name,
+)
+from modeltape.codegen.elemwise.emit_bwd_row import BwdSpec, emit_row_reduce_bwd
+from modeltape.codegen.elemwise.expr_ir import (
+    classify_inputs,
+    cuda_load_scalar_expr,
+    cuda_ptr_type,
+    dy_unpack,
+    dy_vec_decl,
+    emit_pointwise_bwd,
+    emit_pointwise_fwd,
+    emit_two_lane_eval,
+    unpack_pair_lines,
+    vec_load_decl,
+)
+from modeltape.ir.fuse_elemwise import SubOp
+from modeltape.ir.graph import Node
+
+
+def _emit_flat_bwd(spec: BwdSpec) -> GeneratedElemwiseKernel:
+    """Pure pointwise backward without 1D reductions (256-bit flat streaming)."""
+    all_in_idx = spec.all_in_idx
+    has_row1d_in = any(k == "row1d" for k in spec.in_kinds)
+    vec_cond = "bi < n_blk" if not has_row1d_in else "(bi < n_blk) && ((D & 15) == 0)"
+    vec_loads = "\n".join(
+        [dy_vec_decl(spec.dy_dtype, "pos0", "        ")]
+        + [vec_load_decl(i, spec.in_dtypes[i], spec.in_kinds[i], "pos0", "c0", "        ") for i in all_in_idx]
+    )
+    grad_decls = "\n".join(
+        f"        float f_g{k}[16];" if spec.in_dtypes[k] == "f32" else f"        u32x8 pk_g{k};"
+        for k in spec.full_grads
+    )
+    eval_body = (
+        [emit_pointwise_fwd(s) for s in spec.sub_ops]
+        + spec.g_init_lines
+        + [f"g{spec.out_slot} = _dy_v;"]
+        + [ln for s in reversed(spec.sub_ops) for ln in emit_pointwise_bwd(s)]
+    )
+
+    pair_chunks: list[str] = []
+    for p in range(8):
+        fld = f"x{p}"
+        i0, i1 = 2 * p, 2 * p + 1
+        blk = ["        {"]
+        blk.append(dy_unpack(spec.dy_dtype, fld, i0, i1, "            "))
+        blk.extend(unpack_pair_lines(all_in_idx, spec.in_dtypes, spec.in_kinds, fld, i0, i1, "            "))
+        for k in spec.full_grads:
+            blk.append(f"            float _ga{k}, _gb{k};")
+        caps = [(f"g{k}", f"_ga{k}", f"_gb{k}") for k in spec.full_grads]
+        blk.extend(
+            emit_two_lane_eval(
+                all_in_idx,
+                eval_body,
+                caps,
+                "            ",
+                extra_a=["float _dy_v = _dya;"],
+                extra_b=["float _dy_v = _dyb;"],
+            )
+        )
+        for k in spec.full_grads:
+            if spec.in_dtypes[k] == "f32":
+                blk.append(f"            f_g{k}[{i0}] = _ga{k}; f_g{k}[{i1}] = _gb{k};")
+            else:
+                blk.append(f"            pk_g{k}.{fld} = f32x2_to_bf16x2(_ga{k}, _gb{k});")
+        blk.append("        }")
+        pair_chunks.append("\n".join(blk))
+
+    vec_stores = "\n".join(
+        f"        ew_store_f32_16(grad_{k} + pos0, f_g{k});"
+        if spec.in_dtypes[k] == "f32"
+        else f"        ew_store_bf16_16_pk(grad_{k} + pos0, pk_g{k});"
+        for k in spec.full_grads
+    )
+
+    sc_loads = "\n".join(
+        f"            float v{i} = {cuda_load_scalar_expr(i, spec.in_dtypes[i], spec.in_kinds[i])};" for i in all_in_idx
+    )
+    sc_body = "\n".join(
+        [f"            float _dy_v = {spec.dy_scalar_load};"] + ["            " + ln for ln in eval_body]
+    )
+    sc_stores = "\n".join(
+        f"            grad_{k}[pos] = g{k};"
+        if spec.in_dtypes[k] == "f32"
+        else f"            grad_{k}[pos] = __float2bfloat16(g{k});"
+        for k in spec.full_grads
+    )
+    tail_block = (
+        f"""    }} else if (bi == n_blk) {{
+        for (int64_t pos = n_blk << 4; pos < N; ++pos) {{
+            int c = (int)(pos % D);
+{sc_loads}
+{sc_body}
+{sc_stores}
+        }}
+    }}"""
+        if not has_row1d_in
+        else f"""    }} else {{
+        int64_t base = bi << 4;
+        for (int k = 0; k < 16; ++k) {{
+            int64_t pos = base + k;
+            if (pos >= N) return;
+            int c = (int)(pos % D);
+{sc_loads}
+{sc_body}
+{sc_stores}
+        }}
+    }}"""
+    )
+
+    src = f"""{COMMON_EW_HELPERS}
+extern "C" __global__ void {spec.kname}({spec.in_params}, {spec.out_params}, int64_t N, int D) {{
+    int64_t n_blk = N >> 4;
+    int64_t bi = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if ({vec_cond}) {{
+        int64_t pos0 = bi << 4;
+        int c0 = (int)(pos0 % D);
+{vec_loads}
+{grad_decls}
+{chr(10).join(pair_chunks)}
+{vec_stores}
+{tail_block}
+}}
+"""
+    return GeneratedElemwiseKernel(spec.kname, src, is_row_reduce=False)
+
+
+def generate_fused_elemwise_bwd(node: Node) -> GeneratedElemwiseKernel:
+    """Emit exact symbolic reverse-mode 256-bit SM121A CUDA backward kernel for FUSED_ELEMWISE_BWD."""
+    sub_ops: list[SubOp] = node.attrs["sub_ops"]
+    out_slot: int = node.attrs["out_slot"]
+    has_rn: bool = bool(node.attrs.get("has_rmsnorm", False))
+    diff_indices: list[int] = list(node.attrs["diff_indices"])
+    dy_val = node.inputs[0]
+    fwd_ins = node.inputs[1:]
+
+    in_kinds, in_dtypes = classify_inputs(fwd_ins, dy_val.shape)
+    row1d_grads = [k for k in diff_indices if in_kinds[k] == "row1d"]
+    full_grads = [k for k in diff_indices if in_kinds[k] != "row1d"]
+    is_row_reduce = has_rn or (len(row1d_grads) > 0)
+
+    kname = make_bwd_kernel_name(has_rn, dy_val.dtype, diff_indices, in_kinds, fwd_ins, sub_ops)
+    n_slots = len(fwd_ins) + len(sub_ops)
+    in_params = ", ".join(
+        [f"{cuda_ptr_type(dy_val.dtype, True)} dy"]
+        + [f"{cuda_ptr_type(iv.dtype, True)} in{i}" for i, iv in enumerate(fwd_ins)]
+    )
+    out_params = ", ".join(
+        f"{'float* __restrict__' if in_kinds[k] == 'row1d' else cuda_ptr_type(fwd_ins[k].dtype, False)} grad_{k}"
+        for k in diff_indices
+    )
+    spec = BwdSpec(
+        kname=kname,
+        in_params=in_params,
+        out_params=out_params,
+        dy_dtype=dy_val.dtype,
+        sub_ops=sub_ops,
+        out_slot=out_slot,
+        has_rn=has_rn,
+        diff_indices=diff_indices,
+        in_kinds=in_kinds,
+        in_dtypes=in_dtypes,
+        full_grads=full_grads,
+        row1d_grads=row1d_grads,
+        g_init_lines=[f"float g{s} = 0.0f;" for s in range(n_slots)],
+    )
+
+    if not is_row_reduce:
+        return _emit_flat_bwd(spec)
+    return emit_row_reduce_bwd(spec)
