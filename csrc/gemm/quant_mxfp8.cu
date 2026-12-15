@@ -154,8 +154,9 @@ extern "C" __global__ void mt_quant_mxfp8_row_sp24(
     else        mt_quant_mxfp8_row_impl<64, true, false>(src, fp8, sf, e, R, K, R_pad, K_pad, tile_rows, seed);
 }
 
-// Transposed Col-wise BF16 -> MXFP8 via 64x136 SMEM tile.
-// Grid: (C_pad / 128, R_pad / 64), Block: (256,)
+// Transposed Col-wise BF16 -> MXFP8 with SMEM-staged coalesced global stores (0 spills).
+//   d32:       64x128 tile, Grid = (C_pad / 128, R_pad / 64),  Block = (256,)
+//   d64/sp24: 128x128 tile, Grid = (C_pad / 128, R_pad / 128), Block = (256,) (all 256 threads active!)
 template <int SF_BLK, bool IS_SPARSE, bool USE_SR>
 __device__ __forceinline__ void mt_quant_mxfp8_col_impl(
     uint16_t* __restrict__ sTile,
@@ -169,16 +170,12 @@ __device__ __forceinline__ void mt_quant_mxfp8_col_impl(
     int tid = threadIdx.x;
     int c_blk = blockIdx.x;
     int r_blk = blockIdx.y;
-
-    gemm_load_bf16_tile_128c<64>(sTile, src, R, C, r_blk, c_blk);
+    int cl = tid >> 1;
+    int half_r = tid & 1;
 
     if constexpr (!IS_SPARSE && SF_BLK == 32) {
-        int cl = tid >> 1;
-        int half_r = tid & 1;
+        gemm_load_bf16_tile_128c<64>(sTile, src, R, C, r_blk, c_blk);
         int out_row = c_blk * 128 + cl;
-        int out_rt = out_row / col_tile_rows;
-        int out_rin = out_row - out_rt * col_tile_rows;
-        int num_kt = R_pad >> 6;
         float f[32];
         int rb = half_r * 32;
         #pragma unroll
@@ -196,102 +193,152 @@ __device__ __forceinline__ void mt_quant_mxfp8_col_impl(
                 sr_seed, static_cast<uint32_t>(out_row), static_cast<uint32_t>(r_blk * 16 + half_r * 8 + j), 0x5A5AA5A5u
             );
         }
-        uint8_t* dst = col_fp8 + static_cast<int64_t>(out_row) * R_pad + r_blk * 64 + half_r * 32;
-        *reinterpret_cast<uint4*>(dst)      = make_uint4(p[0], p[1], p[2], p[3]);
-        *reinterpret_cast<uint4*>(dst + 16) = make_uint4(p[4], p[5], p[6], p[7]);
-        int64_t sf_tile_idx = static_cast<int64_t>(out_rt) * num_kt + r_blk;
-        col_sf_tm[(sf_tile_idx * col_tile_rows + out_rin) * 4 + half_r] = sf_b;
-        if (half_r == 0) {
-            col_sf_tm[(sf_tile_idx * col_tile_rows + out_rin) * 4 + 2] = 0u;
-            col_sf_tm[(sf_tile_idx * col_tile_rows + out_rin) * 4 + 3] = 0u;
+        uint32_t sf_other = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(sf_b), 1);
+        __syncthreads();
+
+        uint4* sOut = reinterpret_cast<uint4*>(sTile);
+        uint32_t* sSf = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(sTile) + 8192);
+        sOut[cl * 4 + ((half_r * 2 + 0) ^ (cl & 3))] = make_uint4(p[0], p[1], p[2], p[3]);
+        sOut[cl * 4 + ((half_r * 2 + 1) ^ (cl & 3))] = make_uint4(p[4], p[5], p[6], p[7]);
+        if (half_r == 0) sSf[cl] = static_cast<uint32_t>(sf_b) | (sf_other << 8);
+        __syncthreads();
+
+        int q = tid & 3;
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            int row_loc = (tid >> 2) + it * 64;
+            int g_row = c_blk * 128 + row_loc;
+            uint4 v = sOut[row_loc * 4 + (q ^ (row_loc & 3))];
+            u32x4 pk = {v.x, v.y, v.z, v.w};
+            st_global_128_ef(col_fp8 + static_cast<int64_t>(g_row) * R_pad + r_blk * 64 + q * 16, pk);
+        }
+        if (tid < 128) {
+            int g_row = c_blk * 128 + tid;
+            int out_rt = g_row / col_tile_rows;
+            int out_rin = g_row - out_rt * col_tile_rows;
+            int num_kt = R_pad >> 6;
+            int64_t sf_tile_idx = static_cast<int64_t>(out_rt) * num_kt + r_blk;
+            *reinterpret_cast<uint32_t*>(col_sf_tm + (sf_tile_idx * col_tile_rows + out_rin) * 4) = sSf[tid];
         }
     } else if constexpr (!IS_SPARSE && SF_BLK == 64) {
-        if (tid < 128) {
-            int cl = tid;
-            int out_row = c_blk * 128 + cl;
-            int out_rt = out_row / col_tile_rows;
-            int out_rin = out_row - out_rt * col_tile_rows;
-            int num_kt = R_pad >> 7;
-            int k_tile = r_blk >> 1;
-            int half_k = r_blk & 1;
-            float f0[32], f1[32];
-            #pragma unroll
-            for (int i = 0; i < 32; ++i) {
-                f0[i] = ptx_bf16_u16_to_f32(sTile[i * 136 + cl]);
-                f1[i] = ptx_bf16_u16_to_f32(sTile[(i + 32) * 136 + cl]);
-            }
-            float amax = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fmaxf(fabsf(f0[i]), fabsf(f1[i])));
-            float inv_sf;
-            uint8_t sf_b = encode_ue8m0_rp(amax * (1.0f / 448.0f), inv_sf);
-            uint8_t* dst = col_fp8 + static_cast<int64_t>(out_row) * R_pad + r_blk * 64;
-            #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const float* fp = (h == 0) ? f0 : f1;
-                uint32_t p[8];
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    p[j] = gemm_pack_e4m3x4<USE_SR>(
-                        fp[j * 4], fp[j * 4 + 1], fp[j * 4 + 2], fp[j * 4 + 3], inv_sf,
-                        sr_seed, static_cast<uint32_t>(out_row), static_cast<uint32_t>(r_blk * 16 + h * 8 + j), 0x5A5AA5A5u
-                    );
-                }
-                *reinterpret_cast<uint4*>(dst + h * 32)      = make_uint4(p[0], p[1], p[2], p[3]);
-                *reinterpret_cast<uint4*>(dst + h * 32 + 16) = make_uint4(p[4], p[5], p[6], p[7]);
-            }
-            int64_t sf_tile_idx = static_cast<int64_t>(out_rt) * num_kt + k_tile;
-            col_sf_tm[(sf_tile_idx * col_tile_rows + out_rin) * 4 + half_k] = sf_b;
-            if (half_k == 0) {
-                col_sf_tm[(sf_tile_idx * col_tile_rows + out_rin) * 4 + 2] = 0u;
-                col_sf_tm[(sf_tile_idx * col_tile_rows + out_rin) * 4 + 3] = 0u;
-            }
+        gemm_load_bf16_tile_128c<128>(sTile, src, R, C, r_blk, c_blk);
+        int out_row = c_blk * 128 + cl;
+        int rb = half_r * 64;
+        float amax = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 64; ++i) {
+            amax = fmaxf(amax, fabsf(ptx_bf16_u16_to_f32(sTile[(rb + i) * 136 + cl])));
         }
-    } else {
-        if (tid < 128) {
-            int cl = tid;
-            int out_row = c_blk * 128 + cl;
-            int out_rt = out_row / col_tile_rows;
-            int out_rin = out_row - out_rt * col_tile_rows;
-            int num_kt = R_pad >> 7;
-            int k_tile = r_blk >> 1;
-            int half_k = r_blk & 1;
-            float kept[32];
-            uint32_t e0 = 0u, e1 = 0u;
+        float inv_sf;
+        uint8_t sf_b = encode_ue8m0_rp(amax * (1.0f / 448.0f), inv_sf);
+        int r_blk_64 = r_blk * 2 + half_r;
+        uint4 out_q[4];
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            uint32_t p[4];
             #pragma unroll
-            for (int g = 0; g < 16; ++g) {
-                float v4[4];
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) v4[i] = ptx_bf16_u16_to_f32(sTile[(g * 4 + i) * 136 + cl]);
-                uint32_t nib = ptx_prune_24_elems_abs(v4, &kept[g * 2]);
-                if (g < 8) e0 |= (nib << (g * 4));
-                else       e1 |= (nib << ((g - 8) * 4));
-            }
-            float amax = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(kept[i]));
-            float inv_sf;
-            uint8_t sf_b = encode_ue8m0_rp(amax * (1.0f / 448.0f), inv_sf);
-            uint32_t p[8];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
+            for (int j = 0; j < 4; ++j) {
+                int r0 = rb + q * 16 + j * 4;
+                float f0 = ptx_bf16_u16_to_f32(sTile[(r0 + 0) * 136 + cl]);
+                float f1 = ptx_bf16_u16_to_f32(sTile[(r0 + 1) * 136 + cl]);
+                float f2 = ptx_bf16_u16_to_f32(sTile[(r0 + 2) * 136 + cl]);
+                float f3 = ptx_bf16_u16_to_f32(sTile[(r0 + 3) * 136 + cl]);
                 p[j] = gemm_pack_e4m3x4<USE_SR>(
-                    kept[j * 4], kept[j * 4 + 1], kept[j * 4 + 2], kept[j * 4 + 3], inv_sf,
-                    sr_seed, static_cast<uint32_t>(out_row), static_cast<uint32_t>(r_blk * 8 + j), 0x5A5AA5A5u
+                    f0, f1, f2, f3, inv_sf,
+                    sr_seed, static_cast<uint32_t>(out_row), static_cast<uint32_t>(r_blk_64 * 16 + q * 4 + j), 0x5A5AA5A5u
                 );
             }
-            uint8_t* dst = col_fp8 + static_cast<int64_t>(out_row) * (R_pad >> 1) + r_blk * 32;
-            *reinterpret_cast<uint4*>(dst)      = make_uint4(p[0], p[1], p[2], p[3]);
-            *reinterpret_cast<uint4*>(dst + 16) = make_uint4(p[4], p[5], p[6], p[7]);
-            int64_t tile_idx = static_cast<int64_t>(out_rt) * num_kt + k_tile;
-            col_sf_tm[(tile_idx * col_tile_rows + out_rin) * 4 + half_k] = sf_b;
-            if (half_k == 0) {
-                col_sf_tm[(tile_idx * col_tile_rows + out_rin) * 4 + 2] = 0u;
-                col_sf_tm[(tile_idx * col_tile_rows + out_rin) * 4 + 3] = 0u;
-            }
-            uint32_t* dst_e = col_e_tm + (tile_idx * col_tile_rows + out_rin) * 4 + half_k * 2;
-            dst_e[0] = e0;
-            dst_e[1] = e1;
+            out_q[q] = make_uint4(p[0], p[1], p[2], p[3]);
+        }
+        uint32_t sf_other = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(sf_b), 1);
+        __syncthreads();
+
+        uint4* sOut = reinterpret_cast<uint4*>(sTile);
+        uint32_t* sSf = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(sTile) + 16384);
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            sOut[cl * 8 + ((half_r * 4 + q) ^ (cl & 7))] = out_q[q];
+        }
+        if (half_r == 0) sSf[cl] = static_cast<uint32_t>(sf_b) | (sf_other << 8);
+        __syncthreads();
+
+        int q = tid & 7;
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            int row_loc = (tid >> 3) + it * 32;
+            int g_row = c_blk * 128 + row_loc;
+            uint4 v = sOut[row_loc * 8 + (q ^ (row_loc & 7))];
+            u32x4 pk = {v.x, v.y, v.z, v.w};
+            st_global_128_ef(col_fp8 + static_cast<int64_t>(g_row) * R_pad + r_blk * 128 + q * 16, pk);
+        }
+        if (tid < 128) {
+            int g_row = c_blk * 128 + tid;
+            int out_rt = g_row / col_tile_rows;
+            int out_rin = g_row - out_rt * col_tile_rows;
+            int num_kt = R_pad >> 7;
+            int64_t sf_tile_idx = static_cast<int64_t>(out_rt) * num_kt + r_blk;
+            *reinterpret_cast<uint32_t*>(col_sf_tm + (sf_tile_idx * col_tile_rows + out_rin) * 4) = sSf[tid];
+        }
+    } else {
+        gemm_load_bf16_tile_128c<128>(sTile, src, R, C, r_blk, c_blk);
+        int out_row = c_blk * 128 + cl;
+        int rb = half_r * 64;
+        int r_blk_64 = r_blk * 2 + half_r;
+        float kept[32];
+        uint32_t e0 = 0u, e1 = 0u;
+        #pragma unroll
+        for (int g = 0; g < 16; ++g) {
+            float v4[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) v4[i] = ptx_bf16_u16_to_f32(sTile[(rb + g * 4 + i) * 136 + cl]);
+            uint32_t nib = ptx_prune_24_elems_abs(v4, &kept[g * 2]);
+            if (g < 8) e0 |= (nib << (g * 4));
+            else       e1 |= (nib << ((g - 8) * 4));
+        }
+        float amax = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(kept[i]));
+        float inv_sf;
+        uint8_t sf_b = encode_ue8m0_rp(amax * (1.0f / 448.0f), inv_sf);
+        uint32_t p[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            p[j] = gemm_pack_e4m3x4<USE_SR>(
+                kept[j * 4], kept[j * 4 + 1], kept[j * 4 + 2], kept[j * 4 + 3], inv_sf,
+                sr_seed, static_cast<uint32_t>(out_row), static_cast<uint32_t>(r_blk_64 * 8 + j), 0x5A5AA5A5u
+            );
+        }
+        uint32_t sf_other = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(sf_b), 1);
+        __syncthreads();
+
+        uint4* sOut = reinterpret_cast<uint4*>(sTile);
+        uint32_t* sE = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(sTile) + 8192);
+        uint32_t* sSf = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(sTile) + 10240);
+        sOut[cl * 4 + ((half_r * 2 + 0) ^ (cl & 3))] = make_uint4(p[0], p[1], p[2], p[3]);
+        sOut[cl * 4 + ((half_r * 2 + 1) ^ (cl & 3))] = make_uint4(p[4], p[5], p[6], p[7]);
+        sE[cl * 4 + half_r * 2 + 0] = e0;
+        sE[cl * 4 + half_r * 2 + 1] = e1;
+        if (half_r == 0) sSf[cl] = static_cast<uint32_t>(sf_b) | (sf_other << 8);
+        __syncthreads();
+
+        int q = tid & 3;
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            int row_loc = (tid >> 2) + it * 64;
+            int g_row = c_blk * 128 + row_loc;
+            uint4 v = sOut[row_loc * 4 + (q ^ (row_loc & 3))];
+            u32x4 pk = {v.x, v.y, v.z, v.w};
+            st_global_128_ef(col_fp8 + static_cast<int64_t>(g_row) * (R_pad >> 1) + r_blk * 64 + q * 16, pk);
+        }
+        if (tid < 128) {
+            int g_row = c_blk * 128 + tid;
+            int out_rt = g_row / col_tile_rows;
+            int out_rin = g_row - out_rt * col_tile_rows;
+            int num_kt = R_pad >> 7;
+            int64_t tile_idx = static_cast<int64_t>(out_rt) * num_kt + r_blk;
+            *reinterpret_cast<uint32_t*>(col_sf_tm + (tile_idx * col_tile_rows + out_rin) * 4) = sSf[tid];
+            u32x4 ev = {sE[tid * 4 + 0], sE[tid * 4 + 1], sE[tid * 4 + 2], sE[tid * 4 + 3]};
+            st_global_128_ef(col_e_tm + (tile_idx * col_tile_rows + out_rin) * 4, ev);
         }
     }
 }
@@ -309,7 +356,7 @@ extern "C" __global__ void mt_quant_mxfp8_col_d64(
     const __nv_bfloat16* src, uint8_t* fp8, uint8_t* sf,
     int R, int C, int R_pad, int C_pad, int tile_rows, uint32_t seed, int use_sr
 ) {
-    __shared__ __align__(128) uint16_t sTile[64 * 136];
+    __shared__ __align__(128) uint16_t sTile[128 * 136];
     if (use_sr) mt_quant_mxfp8_col_impl<64, false, true>(sTile, src, fp8, sf, nullptr, R, C, R_pad, C_pad, tile_rows, seed);
     else        mt_quant_mxfp8_col_impl<64, false, false>(sTile, src, fp8, sf, nullptr, R, C, R_pad, C_pad, tile_rows, seed);
 }
@@ -318,7 +365,7 @@ extern "C" __global__ void mt_quant_mxfp8_col_sp24(
     const __nv_bfloat16* src, uint8_t* fp8, uint8_t* sf, uint32_t* e,
     int R, int C, int R_pad, int C_pad, int tile_rows, uint32_t seed, int use_sr
 ) {
-    __shared__ __align__(128) uint16_t sTile[64 * 136];
+    __shared__ __align__(128) uint16_t sTile[128 * 136];
     if (use_sr) mt_quant_mxfp8_col_impl<64, true, true>(sTile, src, fp8, sf, e, R, C, R_pad, C_pad, tile_rows, seed);
     else        mt_quant_mxfp8_col_impl<64, true, false>(sTile, src, fp8, sf, e, R, C, R_pad, C_pad, tile_rows, seed);
 }

@@ -182,12 +182,9 @@ __device__ __forceinline__ void mt_quant_nvfp4_col_impl(
     int cl = tid >> 1;
     int half_r = tid & 1;
     int out_row = c_blk * 128 + cl;
-    int out_rt = out_row / col_tile_rows;
-    int out_rin = out_row - out_rt * col_tile_rows;
 
     if constexpr (!IS_SPARSE && SF_BLK == 16) {
-        int num_kt = R_pad >> 7;
-        uint8_t* dst_fp4 = col_fp4 + static_cast<int64_t>(out_row) * (R_pad >> 1) + r_blk * 64 + half_r * 32;
+        uint32_t p[8];
         uint32_t sf_pack = 0u;
         #pragma unroll
         for (int b = 0; b < 4; ++b) {
@@ -203,17 +200,39 @@ __device__ __forceinline__ void mt_quant_nvfp4_col_impl(
                 f, inv_outer, sr_seed, static_cast<uint32_t>(out_row),
                 static_cast<uint32_t>(r_blk * 8 + half_r * 4 + b), p0, p1, sf_b
             );
-            *reinterpret_cast<uint2*>(dst_fp4 + b * 8) = make_uint2(p0, p1);
+            p[b * 2 + 0] = p0;
+            p[b * 2 + 1] = p1;
             sf_pack |= (static_cast<uint32_t>(sf_b) << (b * 8));
         }
-        int64_t sf_tile_idx = static_cast<int64_t>(out_rt) * num_kt + r_blk;
-        *reinterpret_cast<uint32_t*>(col_sf_tm + (sf_tile_idx * col_tile_rows + out_rin) * 8 + half_r * 4) = sf_pack;
+        __syncthreads();
+
+        uint4* sOut = reinterpret_cast<uint4*>(sTile);
+        uint32_t* sSf = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(sTile) + 8192);
+        sOut[cl * 4 + ((half_r * 2 + 0) ^ (cl & 3))] = make_uint4(p[0], p[1], p[2], p[3]);
+        sOut[cl * 4 + ((half_r * 2 + 1) ^ (cl & 3))] = make_uint4(p[4], p[5], p[6], p[7]);
+        sSf[cl * 2 + half_r] = sf_pack;
+        __syncthreads();
+
+        int q = tid & 3;
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            int row_loc = (tid >> 2) + it * 64;
+            int g_row = c_blk * 128 + row_loc;
+            uint4 v = sOut[row_loc * 4 + (q ^ (row_loc & 3))];
+            u32x4 pk = {v.x, v.y, v.z, v.w};
+            st_global_128_ef(col_fp4 + static_cast<int64_t>(g_row) * (R_pad >> 1) + r_blk * 64 + q * 16, pk);
+        }
+        if (tid < 128) {
+            int g_row = c_blk * 128 + tid;
+            int g_rt = g_row / col_tile_rows;
+            int g_rin = g_row - g_rt * col_tile_rows;
+            int num_kt = R_pad >> 7;
+            int64_t sf_tile_idx = static_cast<int64_t>(g_rt) * num_kt + r_blk;
+            st_global_64(col_sf_tm + (sf_tile_idx * col_tile_rows + g_rin) * 8, sSf[tid * 2 + 0], sSf[tid * 2 + 1]);
+        }
     } else if constexpr (!IS_SPARSE && SF_BLK == 32) {
-        int num_kt = R_pad >> 8;
-        int k_tile = r_blk >> 1;
-        int sub_off = (r_blk & 1) * 4 + half_r * 2;
-        uint8_t* dst_fp4 = col_fp4 + static_cast<int64_t>(out_row) * (R_pad >> 1) + r_blk * 64 + half_r * 32;
-        uint16_t sf16 = 0u;
+        uint4 out_q[2];
+        uint32_t sf16 = 0u;
         #pragma unroll
         for (int b32 = 0; b32 < 2; ++b32) {
             float f[32];
@@ -228,16 +247,39 @@ __device__ __forceinline__ void mt_quant_nvfp4_col_impl(
                 f, inv_outer, sr_seed, static_cast<uint32_t>(out_row),
                 static_cast<uint32_t>(r_blk * 4 + half_r * 2 + b32), p0, p1, p2, p3, sf_b
             );
-            *reinterpret_cast<uint4*>(dst_fp4 + b32 * 16) = make_uint4(p0, p1, p2, p3);
-            sf16 |= static_cast<uint16_t>(static_cast<uint32_t>(sf_b) << (b32 * 8));
+            out_q[b32] = make_uint4(p0, p1, p2, p3);
+            sf16 |= (static_cast<uint32_t>(sf_b) << (b32 * 8));
         }
-        int64_t sf_tile_idx = static_cast<int64_t>(out_rt) * num_kt + k_tile;
-        *reinterpret_cast<uint16_t*>(col_sf_tm + (sf_tile_idx * col_tile_rows + out_rin) * 8 + sub_off) = sf16;
+        uint32_t sf_other = __shfl_xor_sync(0xffffffffu, sf16, 1);
+        __syncthreads();
+
+        uint4* sOut = reinterpret_cast<uint4*>(sTile);
+        uint32_t* sSf = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(sTile) + 8192);
+        sOut[cl * 4 + ((half_r * 2 + 0) ^ (cl & 3))] = out_q[0];
+        sOut[cl * 4 + ((half_r * 2 + 1) ^ (cl & 3))] = out_q[1];
+        if (half_r == 0) sSf[cl] = sf16 | (sf_other << 16);
+        __syncthreads();
+
+        int q = tid & 3;
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            int row_loc = (tid >> 2) + it * 64;
+            int g_row = c_blk * 128 + row_loc;
+            uint4 v = sOut[row_loc * 4 + (q ^ (row_loc & 3))];
+            u32x4 pk = {v.x, v.y, v.z, v.w};
+            st_global_128_ef(col_fp4 + static_cast<int64_t>(g_row) * (R_pad >> 1) + r_blk * 64 + q * 16, pk);
+        }
+        if (tid < 128) {
+            int g_row = c_blk * 128 + tid;
+            int g_rt = g_row / col_tile_rows;
+            int g_rin = g_row - g_rt * col_tile_rows;
+            int num_kt = R_pad >> 8;
+            int k_tile = r_blk >> 1;
+            int sub_off = (r_blk & 1) * 4;
+            int64_t sf_tile_idx = static_cast<int64_t>(g_rt) * num_kt + k_tile;
+            *reinterpret_cast<uint32_t*>(col_sf_tm + (sf_tile_idx * col_tile_rows + g_rin) * 8 + sub_off) = sSf[tid];
+        }
     } else {
-        int num_kt = R_pad >> 8;
-        int k_tile = r_blk >> 1;
-        int qtr_k  = (r_blk & 1) * 2 + half_r;
-        uint8_t* dst_fp4 = col_fp4 + static_cast<int64_t>(out_row) * (R_pad >> 2) + (r_blk * 2 + half_r) * 16;
         float f0[32], f1[32];
         int rbase = half_r * 64;
         #pragma unroll
@@ -256,12 +298,37 @@ __device__ __forceinline__ void mt_quant_nvfp4_col_impl(
             f1, inv_outer, sr_seed, static_cast<uint32_t>(out_row),
             static_cast<uint32_t>(r_blk * 4 + half_r * 2 + 1), p2, p3, sf1, e_hi
         );
-        *reinterpret_cast<uint4*>(dst_fp4) = make_uint4(p0, p1, p2, p3);
-        int64_t tile_idx = static_cast<int64_t>(out_rt) * num_kt + k_tile;
-        *reinterpret_cast<uint16_t*>(col_sf_tm + (tile_idx * col_tile_rows + out_rin) * 8 + qtr_k * 2) =
-            static_cast<uint16_t>(sf0) | (static_cast<uint16_t>(sf1) << 8);
-        col_e_tm[(tile_idx * col_tile_rows + out_rin) * 4 + qtr_k] =
-            static_cast<uint32_t>(e_lo) | (static_cast<uint32_t>(e_hi) << 16);
+        uint32_t sf16 = static_cast<uint32_t>(sf0) | (static_cast<uint32_t>(sf1) << 8);
+        uint32_t sf_other = __shfl_xor_sync(0xffffffffu, sf16, 1);
+        uint32_t e32 = static_cast<uint32_t>(e_lo) | (static_cast<uint32_t>(e_hi) << 16);
+        __syncthreads();
+
+        uint4* sOut = reinterpret_cast<uint4*>(sTile);
+        uint32_t* sSf = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(sTile) + 4096);
+        uint32_t* sE = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(sTile) + 4608);
+        sOut[cl * 2 + (half_r ^ (cl & 1))] = make_uint4(p0, p1, p2, p3);
+        if (half_r == 0) sSf[cl] = sf16 | (sf_other << 16);
+        sE[cl * 2 + half_r] = e32;
+        __syncthreads();
+
+        int q = tid & 1;
+        int row_loc = tid >> 1;
+        int g_row = c_blk * 128 + row_loc;
+        uint4 v = sOut[row_loc * 2 + (q ^ (row_loc & 1))];
+        u32x4 pk = {v.x, v.y, v.z, v.w};
+        st_global_128_ef(col_fp4 + static_cast<int64_t>(g_row) * (R_pad >> 2) + r_blk * 32 + q * 16, pk);
+
+        if (tid < 128) {
+            int r_row = c_blk * 128 + tid;
+            int g_rt = r_row / col_tile_rows;
+            int g_rin = r_row - g_rt * col_tile_rows;
+            int num_kt = R_pad >> 8;
+            int k_tile = r_blk >> 1;
+            int half_k = r_blk & 1;
+            int64_t tile_idx = static_cast<int64_t>(g_rt) * num_kt + k_tile;
+            *reinterpret_cast<uint32_t*>(col_sf_tm + (tile_idx * col_tile_rows + g_rin) * 8 + half_k * 4) = sSf[tid];
+            st_global_64(col_e_tm + (tile_idx * col_tile_rows + g_rin) * 4 + half_k * 2, sE[tid * 2 + 0], sE[tid * 2 + 1]);
+        }
     }
 }
 

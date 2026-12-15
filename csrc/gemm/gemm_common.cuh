@@ -164,6 +164,13 @@ __device__ __forceinline__ int gemm_clc_consumer_next(
 // Coalesced Bank-Conflict-Free Warp-Private 1 KB STG.NA BF16 Epilogue
 // ----------------------------------------------------------------------------
 
+__device__ __forceinline__ uint32_t gemm_add_bf16x2_f32(uint32_t a, uint32_t b) {
+    float a0, a1, b0, b1;
+    bf16x2_to_f32x2(a, a0, a1);
+    bf16x2_to_f32x2(b, b0, b1);
+    return f32x2_to_bf16x2(a0 + b0, a1 + b1);
+}
+
 template <int NUM_WM, bool APPLY_SCALE>
 __device__ __forceinline__ void gemm_epilogue_stg_bf16(
     const float (&acc)[NUM_WM][8][4],
@@ -171,7 +178,8 @@ __device__ __forceinline__ void gemm_epilogue_stg_bf16(
     uint32_t epi_base,
     __nv_bfloat16* gC,
     int M, int N, int row_tile, int col_tile,
-    int g_lane, int t_lane, int lane, uint64_t pol_first
+    int g_lane, int t_lane, int lane, uint64_t pol_first,
+    int accum_c = 0
 ) {
     uint64_t gC_base = reinterpret_cast<uint64_t>(gC);
     #pragma unroll
@@ -201,12 +209,26 @@ __device__ __forceinline__ void gemm_epilogue_stg_bf16(
                     if (g_col + 7 < N && ((gptr & 15ull) == 0ull)) {
                         uint32_t q0, q1, q2, q3;
                         ptx_lds_v4_u32(smem_p, q0, q1, q2, q3);
+                        if (accum_c) {
+                            u32x4 prev = ld_global_128_ef(reinterpret_cast<const void*>(gptr));
+                            q0 = gemm_add_bf16x2_f32(prev.x0, q0);
+                            q1 = gemm_add_bf16x2_f32(prev.x1, q1);
+                            q2 = gemm_add_bf16x2_f32(prev.x2, q2);
+                            q3 = gemm_add_bf16x2_f32(prev.x3, q3);
+                        }
                         st_global_128_na_hint(reinterpret_cast<void*>(gptr), q0, q1, q2, q3, pol_first);
                     } else {
                         #pragma unroll
                         for (int cr = 0; cr < 8; ++cr) {
                             if (g_col + cr < N) {
-                                *reinterpret_cast<uint16_t*>(gptr + cr * 2) = ptx_lds_u16(smem_p + cr * 2);
+                                uint16_t raw_new = ptx_lds_u16(smem_p + cr * 2);
+                                if (accum_c) {
+                                    uint16_t raw_old = *reinterpret_cast<const uint16_t*>(gptr + cr * 2);
+                                    float sum = ptx_bf16_u16_to_f32(raw_old) + ptx_bf16_u16_to_f32(raw_new);
+                                    *reinterpret_cast<__nv_bfloat16*>(gptr + cr * 2) = __float2bfloat16(sum);
+                                } else {
+                                    *reinterpret_cast<uint16_t*>(gptr + cr * 2) = raw_new;
+                                }
                             }
                         }
                     }

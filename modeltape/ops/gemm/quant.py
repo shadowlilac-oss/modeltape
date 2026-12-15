@@ -221,7 +221,8 @@ def _quantize_mxfp8_operands(
             c_i32(K), c_i32(M), c_i32(K_pad), c_i32(M_pad),
             c_i32(tm), c_i32(sr_seed), c_i32(1 if use_sr_a else 0),
         ])
-        drv.launch(fn_qa, (M_pad // 128, K_pad // 64, 1), (256, 1, 1), args_a, stream)
+        r_tile_a = 128 if is_sparse else 64
+        drv.launch(fn_qa, (M_pad // 128, K_pad // r_tile_a, 1), (256, 1, 1), args_a, stream)
     else:
         fn_qa = ctx.get_csrc_fn("gemm/quant_mxfp8.cu", "mt_quant_mxfp8_row_sp24" if is_sparse else "mt_quant_mxfp8_row_d32")
         args_a = [c_ptr(a_ptr), c_ptr(a_q_ptr), c_ptr(sfa_ptr)]
@@ -245,8 +246,9 @@ def _quantize_mxfp8_operands(
         )
     else:
         fn_qb = ctx.get_csrc_fn("gemm/quant_mxfp8.cu", "mt_quant_mxfp8_col_d64" if is_sparse else "mt_quant_mxfp8_col_d32")
+        r_tile_b = 128 if is_sparse else 64
         drv.launch(
-            fn_qb, (N_pad // 128, K_pad // 64, 1), (256, 1, 1),
+            fn_qb, (N_pad // 128, K_pad // r_tile_b, 1), (256, 1, 1),
             [
                 c_ptr(b_ptr), c_ptr(b_q_ptr), c_ptr(sfb_ptr),
                 c_i32(K), c_i32(N), c_i32(K_pad), c_i32(N_pad), c_i32(128), c_i32(0), c_i32(0),
