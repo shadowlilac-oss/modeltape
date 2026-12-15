@@ -32,7 +32,7 @@ def _can_fuse_node(nd: Node, anchor_shape: tuple[int, ...], const_ids: set[int])
             continue
         if (iv.shape == (1,) or iv.shape == ()) and iv.id in const_ids:
             continue
-        if nd.op == OpKind.RMSNORM and iv.shape == (d_last,):
+        if nd.op in (OpKind.RMSNORM, OpKind.LAYERNORM) and iv.shape == (d_last,):
             continue
         return False
     return True
@@ -77,8 +77,8 @@ def fuse_elementwise_chains(graph: IRGraph) -> IRGraph:
                 or not _can_fuse_node(cand, anchor_shape, const_ids)
             ):
                 break
-            rmsnorm_count = sum(1 for x in cluster if x.op == OpKind.RMSNORM)
-            if cand.op == OpKind.RMSNORM and rmsnorm_count >= 1:
+            norm_count = sum(1 for x in cluster if x.op in (OpKind.RMSNORM, OpKind.LAYERNORM))
+            if cand.op in (OpKind.RMSNORM, OpKind.LAYERNORM) and norm_count >= 1:
                 break
 
             consumes_cluster = any(iv.id in cluster_val_ids for iv in cand.inputs)
@@ -152,7 +152,8 @@ def fuse_elementwise_chains(graph: IRGraph) -> IRGraph:
                 "out_slot": val_to_slot[final_out.id],
                 "shape": anchor_shape,
                 "out_dtype": final_out.dtype,
-                "has_rmsnorm": any(s.op == OpKind.RMSNORM for s in sub_ops),
+                "has_rmsnorm": any(s.op in (OpKind.RMSNORM, OpKind.LAYERNORM) for s in sub_ops),
+                "has_dropout": any(s.op == OpKind.DROPOUT for s in sub_ops),
                 "op_sig": "+".join(s.op.name.lower() for s in sub_ops),
             },
             stream=nd.stream,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import struct
 from typing import Any
 
 from modeltape.codegen.mem_plan import MemoryPlan
@@ -65,6 +66,8 @@ class Executor:
         self.dist = dist or DistConfig()
         self.use_cudagraph = cudagraph
         self.seed = seed
+        self.training = True
+        self._rng_step = int(seed)
         self._enable_weight_cache = bool(enable_weight_cache)
         self.drv = CudaDriver.get()
 
@@ -272,9 +275,18 @@ class Executor:
             ):
                 self.invalidate_cudagraph()
 
+    def _sync_rng_state(self, bump: bool) -> None:
+        rs = self.ctx.rng_state
+        if rs is None:
+            return
+        if bump and self.training:
+            self._rng_step = (self._rng_step + 1) & 0x7FFFFFFF
+        self.drv.memcpy_h2d(rs.ptr, struct.pack("<2i", self._rng_step, 1 if self.training else 0))
+
     def forward(self, **feed: Any) -> list[GpuTensor]:
         """Run forward pass only (returns output GpuTensors)."""
         self.ensure_compute_weights()
+        self._sync_rng_state(bump=False)
         prof = self._profiler
         if prof is not None and prof.should_profile_current_step():
             prof.begin_step(self.streams[StreamId.COMPUTE], feed)
@@ -294,6 +306,7 @@ class Executor:
     def fwd_bwd(self, **feed: Any) -> list[GpuTensor]:
         """Run full forward + backward pass (automatically CUDA-graphed when enabled!)."""
         self.ensure_compute_weights()
+        self._sync_rng_state(bump=True)
         prof = self._profiler
         if prof is not None and prof.should_profile_current_step():
             prof.begin_step(self.streams[StreamId.COMPUTE], feed)

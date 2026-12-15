@@ -164,6 +164,8 @@ def infer_shapes(graph: IRGraph) -> IRGraph:
             x = ins[0]
             if len(ins) >= 2 and ins[1].shape[-1] != x.shape[-1]:
                 raise ShapeError(f"{nd}: norm weight {ins[1].shape} != x last dim {x.shape[-1]}")
+            if len(ins) >= 3 and ins[2].shape[-1] != x.shape[-1]:
+                raise ShapeError(f"{nd}: norm bias {ins[2].shape} != x last dim {x.shape[-1]}")
             outs[0].shape = x.shape
             outs[0].dtype = x.dtype
 
@@ -258,7 +260,7 @@ def infer_shapes(graph: IRGraph) -> IRGraph:
         elif op in (OpKind.FUSED_GATED_ACT, OpKind.PAIR_GLU):
             outs[0].shape, outs[0].dtype = ins[0].shape, ins[0].dtype
 
-        elif op in (OpKind.REDUCE_SUM, OpKind.REDUCE_MEAN):
+        elif op in (OpKind.REDUCE_SUM, OpKind.REDUCE_MEAN, OpKind.REDUCE_MAX, OpKind.REDUCE_MIN):
             x = ins[0]
             dim = nd.attrs.get("dim", None)
             keepdim = bool(nd.attrs.get("keepdim", False))
@@ -287,7 +289,10 @@ def infer_shapes(graph: IRGraph) -> IRGraph:
             for iv in ins[1:]:
                 sh = _broadcast_shape(sh, iv.shape, nd)
             outs[0].shape = sh
-            outs[0].dtype = "f32" if any(iv.dtype == "f32" for iv in ins) else ins[0].dtype
+            if op == OpKind.WHERE:
+                outs[0].dtype = "f32" if any(iv.dtype == "f32" for iv in ins[1:]) else ins[1].dtype
+            else:
+                outs[0].dtype = "f32" if any(iv.dtype == "f32" for iv in ins) else ins[0].dtype
 
         elif op in (OpKind.ALL_REDUCE, OpKind.ALL_TO_ALL, OpKind.SEND, OpKind.RECV):
             outs[0].shape, outs[0].dtype = ins[0].shape, ins[0].dtype

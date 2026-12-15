@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 
+from modeltape.codegen.elemwise.compile import dropout_base_salt
 from modeltape.codegen.elemwise_cuda import generate_fused_elemwise_bwd, generate_fused_elemwise_fwd
 from modeltape.ir.graph import Node, numel
 from modeltape.ir.ops import OpKind
@@ -99,11 +100,17 @@ def prepare_fused(ctx: ExecContext, node: Node) -> None:
     if op == OpKind.FUSED_ELEMWISE:
         gen = generate_fused_elemwise_fwd(node)
         cubin, _ = ctx.compile_inline_fn(gen.kernel_name, gen.cuda_source, gen.kernel_name)
-        ctx.elemwise_kernels[node.id] = (gen.kernel_name, cubin, gen.is_row_reduce)
+        bs = dropout_base_salt(node.attrs["sub_ops"]) if gen.has_dropout else 0
+        if gen.has_dropout:
+            ctx.get_rng_state()
+        ctx.elemwise_kernels[node.id] = (gen.kernel_name, cubin, gen.is_row_reduce, gen.has_dropout, bs)
     elif op == OpKind.FUSED_ELEMWISE_BWD:
         gen = generate_fused_elemwise_bwd(node)
         cubin, _ = ctx.compile_inline_fn(gen.kernel_name, gen.cuda_source, gen.kernel_name)
-        ctx.elemwise_kernels[node.id] = (gen.kernel_name, cubin, gen.is_row_reduce)
+        bs = dropout_base_salt(node.attrs["sub_ops"]) if gen.has_dropout else 0
+        if gen.has_dropout:
+            ctx.get_rng_state()
+        ctx.elemwise_kernels[node.id] = (gen.kernel_name, cubin, gen.is_row_reduce, gen.has_dropout, bs)
         anchor_shape = node.inputs[0].shape
         d_last = anchor_shape[-1] if anchor_shape else 1
         fwd_ins = node.inputs[1:]
@@ -117,11 +124,14 @@ def launch_fused_elemwise_fwd(
     ctx: ExecContext, node: Node, ins: list[GpuTensor], outs: list[GpuTensor], stream: ctypes.c_void_p
 ) -> None:
     drv = ctx.drv
-    kname, cubin, is_row_reduce = ctx.elemwise_kernels[node.id]
+    kname, cubin, is_row_reduce, has_dropout, base_salt = ctx.elemwise_kernels[node.id]
     fn = drv.get_function(kname, cubin.cubin_bytes, kname)
     out = outs[0]
     D = out.shape[-1] if out.shape else 1
-    args = [c_ptr(t.ptr) for t in ins] + [c_ptr(out.ptr)]
+    args = [c_ptr(t.ptr) for t in ins]
+    if has_dropout:
+        args.extend([c_ptr(ctx.get_rng_state().ptr), c_u32(base_salt)])
+    args.append(c_ptr(out.ptr))
     if is_row_reduce:
         rows = numel(out.shape[:-1])
         args += [c_i64(rows), c_i32(D)]
@@ -136,7 +146,7 @@ def launch_fused_elemwise_bwd(
     ctx: ExecContext, node: Node, ins: list[GpuTensor], outs: list[GpuTensor], stream: ctypes.c_void_p
 ) -> None:
     drv = ctx.drv
-    kname, cubin, is_row_reduce = ctx.elemwise_kernels[node.id]
+    kname, cubin, is_row_reduce, has_dropout, base_salt = ctx.elemwise_kernels[node.id]
     fn = drv.get_function(kname, cubin.cubin_bytes, kname)
     dy = ins[0]
     fwd_ins = ins[1:]
@@ -158,7 +168,10 @@ def launch_fused_elemwise_bwd(
         else:
             out_ptrs.append(out_t.ptr)
 
-    args = [c_ptr(t.ptr) for t in ins] + [c_ptr(p) for p in out_ptrs]
+    args = [c_ptr(t.ptr) for t in ins]
+    if has_dropout:
+        args.extend([c_ptr(ctx.get_rng_state().ptr), c_u32(base_salt)])
+    args += [c_ptr(p) for p in out_ptrs]
     if is_row_reduce:
         rows = numel(anchor_shape[:-1])
         use_smem = 1 if (n_row1d_grads > 0 and n_row1d_grads * D * 4 <= 81920 and (D % 4 == 0)) else 0

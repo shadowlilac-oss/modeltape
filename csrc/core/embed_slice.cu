@@ -208,3 +208,68 @@ extern "C" __global__ void mt_slice_lastdim_scatter(
         for (int c = tid; c < src_D; c += blockDim.x) dp[c] = sp[c];
     }
 }
+
+// ============================================================================
+// Bank-Conflict-Free 32x33 Shared-Memory Tiled Transpose + Arbitrary N-D Transpose
+// ============================================================================
+
+template <typename T>
+__device__ __forceinline__ void transpose_tiled_impl(
+    const T* __restrict__ src, T* __restrict__ dst, int64_t B, int M, int N
+) {
+    __shared__ T tile[32][33];
+    int64_t b = blockIdx.z;
+    if (b >= B) return;
+    int x = blockIdx.x * 32 + threadIdx.x;
+    int y = blockIdx.y * 32 + threadIdx.y;
+    const T* sbase = src + b * static_cast<int64_t>(M) * N;
+    T* dbase = dst + b * static_cast<int64_t>(M) * N;
+
+    #pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+        if (x < N && (y + j) < M) {
+            tile[threadIdx.y + j][threadIdx.x] = sbase[static_cast<int64_t>(y + j) * N + x];
+        }
+    }
+    __syncthreads();
+
+    int ox = blockIdx.y * 32 + threadIdx.x;
+    int oy = blockIdx.x * 32 + threadIdx.y;
+    #pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+        if (ox < M && (oy + j) < N) {
+            dbase[static_cast<int64_t>(oy + j) * M + ox] = tile[threadIdx.x][threadIdx.y + j];
+        }
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ void transpose_nd_impl(
+    const T* __restrict__ src, T* __restrict__ dst,
+    int64_t outer, int64_t A, int64_t mid, int64_t B, int64_t inner
+) {
+    int64_t total = outer * A * mid * B * inner;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int64_t rem = idx;
+    int64_t i_in = rem % inner; rem /= inner;
+    int64_t i_a  = rem % A;     rem /= A;
+    int64_t i_m  = rem % mid;   rem /= mid;
+    int64_t i_b  = rem % B;     rem /= B;
+    int64_t i_o  = rem;
+    int64_t src_idx = ((((i_o * A + i_a) * mid + i_m) * B + i_b) * inner) + i_in;
+    dst[idx] = src[src_idx];
+}
+
+extern "C" __global__ void mt_transpose_tiled_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst, int64_t B, int M, int N) {
+    transpose_tiled_impl(src, dst, B, M, N);
+}
+extern "C" __global__ void mt_transpose_tiled_f32(const float* src, float* dst, int64_t B, int M, int N) {
+    transpose_tiled_impl(src, dst, B, M, N);
+}
+extern "C" __global__ void mt_transpose_nd_bf16(
+    const __nv_bfloat16* src, __nv_bfloat16* dst, int64_t outer, int64_t A, int64_t mid, int64_t B, int64_t inner
+) { transpose_nd_impl(src, dst, outer, A, mid, B, inner); }
+extern "C" __global__ void mt_transpose_nd_f32(
+    const float* src, float* dst, int64_t outer, int64_t A, int64_t mid, int64_t B, int64_t inner
+) { transpose_nd_impl(src, dst, outer, A, mid, B, inner); }

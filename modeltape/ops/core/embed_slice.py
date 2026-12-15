@@ -249,3 +249,45 @@ def launch_slice(
         )
         return
     raise NotImplementedError(f"Unsupported BWD_SLICE {slices} on {orig_shape}")
+
+
+def launch_transpose(
+    ctx: ExecContext, node: Node, ins: list[GpuTensor], outs: list[GpuTensor], stream: ctypes.c_void_p
+) -> None:
+    src, dst = ins[0], outs[0]
+    sh = src.shape
+    ndim = len(sh)
+    d0, d1 = int(node.attrs["dim0"]), int(node.attrs["dim1"])
+    if d0 < 0:
+        d0 += ndim
+    if d1 < 0:
+        d1 += ndim
+    if d0 > d1:
+        d0, d1 = d1, d0
+    if d0 == d1 or sh[d0] == 1 or sh[d1] == 1:
+        if src.ptr != dst.ptr:
+            ctx.drv.memcpy_d2d_async(dst.ptr, src.ptr, dst.nbytes, stream)
+        return
+    suffix = "f32" if src.dtype in ("f32", "i32") else "bf16"
+    if d0 == ndim - 2 and d1 == ndim - 1:
+        B = max(1, numel(sh[:-2]))
+        M, N = sh[-2], sh[-1]
+        fn = ctx.get_csrc_fn(_EMBED_SLICE_SRC, f"mt_transpose_tiled_{suffix}")
+        ctx.drv.launch(
+            fn, (cdiv(N, 32), cdiv(M, 32), B), (32, 8, 1),
+            [c_ptr(src.ptr), c_ptr(dst.ptr), c_i64(B), c_i32(M), c_i32(N)],
+            stream,
+        )
+        return
+    outer = max(1, numel(sh[:d0]))
+    A = sh[d0]
+    mid = max(1, numel(sh[d0 + 1 : d1]))
+    B_dim = sh[d1]
+    inner = max(1, numel(sh[d1 + 1 :]))
+    total = src.numel
+    fn = ctx.get_csrc_fn(_EMBED_SLICE_SRC, f"mt_transpose_nd_{suffix}")
+    ctx.drv.launch(
+        fn, (cdiv(total, 256), 1, 1), (256, 1, 1),
+        [c_ptr(src.ptr), c_ptr(dst.ptr), c_i64(outer), c_i64(A), c_i64(mid), c_i64(B_dim), c_i64(inner)],
+        stream,
+    )

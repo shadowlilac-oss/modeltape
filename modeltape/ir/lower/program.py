@@ -39,6 +39,7 @@ class _Lowerer:
         self.recompute_stack: list[str] = []
         self.stage_stack: list[int] = [0]
         self._recomp_counter = 0
+        self._dropout_salt = 0
 
         if not self.models:
             raise LowerError(f"No 'model' definition found in {prog.filename}")
@@ -50,6 +51,10 @@ class _Lowerer:
             raise LowerError(f"Model {model_name!r} not found (available: {list(self.models)})")
 
         self.graph = IRGraph(name=self.target_model.name)
+
+    def next_dropout_salt(self) -> int:
+        self._dropout_salt += 1
+        return self._dropout_salt
 
     def lower(self) -> IRGraph:
         # 1. Evaluate top-level constants

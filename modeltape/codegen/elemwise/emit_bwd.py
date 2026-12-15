@@ -5,6 +5,7 @@ from __future__ import annotations
 from modeltape.codegen.elemwise.compile import (
     COMMON_EW_HELPERS,
     GeneratedElemwiseKernel,
+    dropout_base_salt,
     make_bwd_kernel_name,
 )
 from modeltape.codegen.elemwise.emit_bwd_row import BwdSpec, emit_row_reduce_bwd
@@ -22,6 +23,7 @@ from modeltape.codegen.elemwise.expr_ir import (
 )
 from modeltape.ir.passes.fuse_elemwise import SubOp
 from modeltape.ir.graph import Node
+from modeltape.ir.ops import OpKind
 
 
 def _emit_flat_bwd(spec: BwdSpec) -> GeneratedElemwiseKernel:
@@ -37,11 +39,12 @@ def _emit_flat_bwd(spec: BwdSpec) -> GeneratedElemwiseKernel:
         f"        float f_g{k}[16];" if spec.in_dtypes[k] == "f32" else f"        u32x8 pk_g{k};"
         for k in spec.full_grads
     )
+    bs = dropout_base_salt(spec.sub_ops)
     eval_body = (
-        [emit_pointwise_fwd(s) for s in spec.sub_ops]
+        [emit_pointwise_fwd(s, bs) for s in spec.sub_ops]
         + spec.g_init_lines
         + [f"g{spec.out_slot} = _dy_v;"]
-        + [ln for s in reversed(spec.sub_ops) for ln in emit_pointwise_bwd(s)]
+        + [ln for s in reversed(spec.sub_ops) for ln in emit_pointwise_bwd(s, bs)]
     )
 
     pair_chunks: list[str] = []
@@ -54,14 +57,16 @@ def _emit_flat_bwd(spec: BwdSpec) -> GeneratedElemwiseKernel:
         for k in spec.full_grads:
             blk.append(f"            float _ga{k}, _gb{k};")
         caps = [(f"g{k}", f"_ga{k}", f"_gb{k}") for k in spec.full_grads]
+        ea = ["float _dy_v = _dya;"] + ([f"int64_t _ew_pos = pos0 + {i0};"] if spec.has_dropout else [])
+        eb = ["float _dy_v = _dyb;"] + ([f"int64_t _ew_pos = pos0 + {i1};"] if spec.has_dropout else [])
         blk.extend(
             emit_two_lane_eval(
                 all_in_idx,
                 eval_body,
                 caps,
                 "            ",
-                extra_a=["float _dy_v = _dya;"],
-                extra_b=["float _dy_v = _dyb;"],
+                extra_a=ea,
+                extra_b=eb,
             )
         )
         for k in spec.full_grads:
@@ -82,8 +87,9 @@ def _emit_flat_bwd(spec: BwdSpec) -> GeneratedElemwiseKernel:
     sc_loads = "\n".join(
         f"            float v{i} = {cuda_load_scalar_expr(i, spec.in_dtypes[i], spec.in_kinds[i])};" for i in all_in_idx
     )
+    sc_pos = ["            int64_t _ew_pos = pos;"] if spec.has_dropout else []
     sc_body = "\n".join(
-        [f"            float _dy_v = {spec.dy_scalar_load};"] + ["            " + ln for ln in eval_body]
+        [f"            float _dy_v = {spec.dy_scalar_load};"] + sc_pos + ["            " + ln for ln in eval_body]
     )
     sc_stores = "\n".join(
         f"            grad_{k}[pos] = g{k};"
@@ -128,14 +134,15 @@ extern "C" __global__ void {spec.kname}({spec.in_params}, {spec.out_params}, int
 {tail_block}
 }}
 """
-    return GeneratedElemwiseKernel(spec.kname, src, is_row_reduce=False)
+    return GeneratedElemwiseKernel(spec.kname, src, is_row_reduce=False, has_dropout=spec.has_dropout)
 
 
 def generate_fused_elemwise_bwd(node: Node) -> GeneratedElemwiseKernel:
     """Emit exact symbolic reverse-mode 256-bit SM121A CUDA backward kernel for FUSED_ELEMWISE_BWD."""
     sub_ops: list[SubOp] = node.attrs["sub_ops"]
     out_slot: int = node.attrs["out_slot"]
-    has_rn: bool = bool(node.attrs.get("has_rmsnorm", False))
+    has_rn: bool = any(s.op in (OpKind.RMSNORM, OpKind.LAYERNORM) for s in sub_ops)
+    has_dropout: bool = any(s.op == OpKind.DROPOUT for s in sub_ops)
     diff_indices: list[int] = list(node.attrs["diff_indices"])
     dy_val = node.inputs[0]
     fwd_ins = node.inputs[1:]
@@ -150,6 +157,7 @@ def generate_fused_elemwise_bwd(node: Node) -> GeneratedElemwiseKernel:
     in_params = ", ".join(
         [f"{cuda_ptr_type(dy_val.dtype, True)} dy"]
         + [f"{cuda_ptr_type(iv.dtype, True)} in{i}" for i, iv in enumerate(fwd_ins)]
+        + (["const uint32_t* __restrict__ rng_state", "uint32_t dropout_base_salt"] if has_dropout else [])
     )
     out_params = ", ".join(
         f"{'float* __restrict__' if in_kinds[k] == 'row1d' else cuda_ptr_type(fwd_ins[k].dtype, False)} grad_{k}"
@@ -163,6 +171,7 @@ def generate_fused_elemwise_bwd(node: Node) -> GeneratedElemwiseKernel:
         sub_ops=sub_ops,
         out_slot=out_slot,
         has_rn=has_rn,
+        has_dropout=has_dropout,
         diff_indices=diff_indices,
         in_kinds=in_kinds,
         in_dtypes=in_dtypes,

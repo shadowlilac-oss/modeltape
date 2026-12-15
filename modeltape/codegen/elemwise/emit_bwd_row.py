@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from modeltape.codegen.elemwise.compile import COMMON_EW_HELPERS, GeneratedElemwiseKernel
+from modeltape.codegen.elemwise.compile import COMMON_EW_HELPERS, GeneratedElemwiseKernel, dropout_base_salt
 from modeltape.codegen.elemwise.expr_ir import (
     cuda_load_scalar_expr,
     dy_unpack,
@@ -31,6 +31,7 @@ class BwdSpec:
     sub_ops: list[SubOp]
     out_slot: int
     has_rn: bool
+    has_dropout: bool
     diff_indices: list[int]
     in_kinds: list[str]
     in_dtypes: list[str]
@@ -49,55 +50,71 @@ class BwdSpec:
 
 def _build_rn_bwd_bodies(
     spec: BwdSpec,
-) -> tuple[float, str, list[str], list[str], list[str]]:
-    """Build (eps, rn_x, pre_fwd_lines, dot_body, full_bwd_body) for row-reduction backward."""
+) -> tuple[bool, float, str, list[str], list[str], list[str]]:
+    """Build (is_ln, eps, rn_x, pre_fwd_lines, dot_body, full_bwd_body) for row-reduction backward."""
+    bs = dropout_base_salt(spec.sub_ops)
     if not spec.has_rn:
         full_bwd_body = (
-            [emit_pointwise_fwd(s) for s in spec.sub_ops]
+            [emit_pointwise_fwd(s, bs) for s in spec.sub_ops]
             + spec.g_init_lines
             + [f"g{spec.out_slot} = _dy_v;"]
-            + [ln for s in reversed(spec.sub_ops) for ln in emit_pointwise_bwd(s)]
+            + [ln for s in reversed(spec.sub_ops) for ln in emit_pointwise_bwd(s, bs)]
         )
-        return 1e-6, "", [], [], full_bwd_body
+        return False, 1e-6, "", [], [], full_bwd_body
 
-    rn_idx = next(i for i, s in enumerate(spec.sub_ops) if s.op == OpKind.RMSNORM)
+    rn_idx = next(i for i, s in enumerate(spec.sub_ops) if s.op in (OpKind.RMSNORM, OpKind.LAYERNORM))
     pre_ops = spec.sub_ops[:rn_idx]
     rn_op = spec.sub_ops[rn_idx]
     post_ops = spec.sub_ops[rn_idx + 1 :]
-    eps = float(rn_op.attrs.get("eps", 1e-6))
+    is_ln = rn_op.op == OpKind.LAYERNORM
+    eps = float(rn_op.attrs.get("eps", 1e-5 if is_ln else 1e-6))
     rn_x = f"v{rn_op.in_slots[0]}"
     rn_w = f"v{rn_op.in_slots[1]}" if len(rn_op.in_slots) > 1 else "1.0f"
+    rn_b = f"v{rn_op.in_slots[2]}" if (is_ln and len(rn_op.in_slots) > 2) else "0.0f"
     rn_out = f"v{rn_op.out_slot}"
-    pre_fwd_lines = [emit_pointwise_fwd(s) for s in pre_ops]
-    post_fwd_lines = [emit_pointwise_fwd(s) for s in post_ops]
-    post_bwd_lines = [ln for s in reversed(post_ops) for ln in emit_pointwise_bwd(s)]
-    pre_bwd_lines = [ln for s in reversed(pre_ops) for ln in emit_pointwise_bwd(s)]
-    rn_w_grad_line = (
-        [f"g{rn_op.in_slots[1]} += g{rn_op.out_slot} * ({rn_x} * rstd);"]
-        if len(rn_op.in_slots) > 1
-        else []
+    pre_fwd_lines = [emit_pointwise_fwd(s, bs) for s in pre_ops]
+    post_fwd_lines = [emit_pointwise_fwd(s, bs) for s in post_ops]
+    post_bwd_lines = [ln for s in reversed(post_ops) for ln in emit_pointwise_bwd(s, bs)]
+    pre_bwd_lines = [ln for s in reversed(pre_ops) for ln in emit_pointwise_bwd(s, bs)]
+    xhat = f"(({rn_x} - mu) * rstd)" if is_ln else f"({rn_x} * rstd)"
+    rn_fwd_line = f"float {rn_out} = {xhat} * {rn_w} + {rn_b};" if is_ln else f"float {rn_out} = {rn_x} * rstd * {rn_w};"
+    rn_w_grad_line = [f"g{rn_op.in_slots[1]} += g{rn_op.out_slot} * {xhat};"] if len(rn_op.in_slots) > 1 else []
+    rn_b_grad_line = [f"g{rn_op.in_slots[2]} += g{rn_op.out_slot};"] if (is_ln and len(rn_op.in_slots) > 2) else []
+    dot_terms = (
+        [
+            f"float _gw_term = g{rn_op.out_slot} * {rn_w};",
+            f"float _dot_term = _gw_term * {xhat};",
+        ]
+        if is_ln
+        else [f"float _dot_term = (g{rn_op.out_slot} * {rn_w}) * ({rn_x} * rstd);"]
     )
     dot_body = (
         pre_fwd_lines
-        + [f"float {rn_out} = {rn_x} * rstd * {rn_w};"]
+        + [rn_fwd_line]
         + post_fwd_lines
         + spec.g_init_lines
         + [f"g{spec.out_slot} = _dy_v;"]
         + post_bwd_lines
-        + [f"float _dot_term = (g{rn_op.out_slot} * {rn_w}) * ({rn_x} * rstd);"]
+        + dot_terms
+    )
+    gx_line = (
+        f"g{rn_op.in_slots[0]} += rstd * (g{rn_op.out_slot} * {rn_w} - mean_gw - {xhat} * mean_dot);"
+        if is_ln
+        else f"g{rn_op.in_slots[0]} += rstd * (g{rn_op.out_slot} * {rn_w} - ({rn_x} * rstd) * mean_dot);"
     )
     full_bwd_body = (
         pre_fwd_lines
-        + [f"float {rn_out} = {rn_x} * rstd * {rn_w};"]
+        + [rn_fwd_line]
         + post_fwd_lines
         + spec.g_init_lines
         + [f"g{spec.out_slot} = _dy_v;"]
         + post_bwd_lines
-        + [f"g{rn_op.in_slots[0]} += rstd * (g{rn_op.out_slot} * {rn_w} - ({rn_x} * rstd) * mean_dot);"]
+        + [gx_line]
         + rn_w_grad_line
+        + rn_b_grad_line
         + pre_bwd_lines
     )
-    return eps, rn_x, pre_fwd_lines, dot_body, full_bwd_body
+    return is_ln, eps, rn_x, pre_fwd_lines, dot_body, full_bwd_body
 
 
 def _emit_1d_vec_accum(k: int, slot_i: int, col_var: str, indent: str) -> str:
@@ -145,14 +162,16 @@ def _emit_bwd_vec_block(
         for k in spec.diff_indices:
             lines.append(f"{indent}    float _ga{k}, _gb{k};")
         caps = [(f"g{k}", f"_ga{k}", f"_gb{k}") for k in spec.diff_indices]
+        ea = ["float _dy_v = _dya;"] + ([f"int64_t _ew_pos = {pos_var} + {i0};"] if spec.has_dropout else [])
+        eb = ["float _dy_v = _dyb;"] + ([f"int64_t _ew_pos = {pos_var} + {i1};"] if spec.has_dropout else [])
         lines.extend(
             emit_two_lane_eval(
                 all_in_idx,
                 full_bwd_body,
                 caps,
                 indent + "    ",
-                extra_a=["float _dy_v = _dya;"],
-                extra_b=["float _dy_v = _dyb;"],
+                extra_a=ea,
+                extra_b=eb,
             )
         )
         for k in spec.full_grads:
@@ -175,6 +194,7 @@ def _emit_bwd_vec_block(
 
 def _emit_row_reg_cache_bwd(
     spec: BwdSpec,
+    is_ln: bool,
     eps: float,
     rn_x: str,
     pre_fwd_lines: list[str],
@@ -192,7 +212,7 @@ def _emit_row_reg_cache_bwd(
         and all(spec.in_dtypes[i] == "bf16" for i in full_ins)
         and all(spec.in_dtypes[i] == "bf16" for i in row1d_ins)
         and len(full_ins) <= 4
-        and len(row1d_ins) <= 2
+        and len(row1d_ins) <= 3
     )
     if not can_bwd_reg_cache:
         return ""
@@ -213,20 +233,35 @@ def _emit_row_reg_cache_bwd(
     ]
 
     if spec.has_rn:
-        sq_pairs = emit_sq_pairs(all_in_idx, spec.in_dtypes, spec.in_kinds, pre_fwd_lines, rn_x, "                ")
-        dot_pairs = emit_dot_pairs(all_in_idx, spec.in_dtypes, spec.in_kinds, spec.dy_dtype, dot_body, "                ")
-        rn_reg_passes = f"""            float sq = 0.0f;
+        sq_pairs = emit_sq_pairs(
+            all_in_idx, spec.in_dtypes, spec.in_kinds, pre_fwd_lines, rn_x, "                ",
+            is_ln=is_ln, has_dropout=spec.has_dropout,
+        )
+        dot_pairs = emit_dot_pairs(
+            all_in_idx, spec.in_dtypes, spec.in_kinds, spec.dy_dtype, dot_body, "                ",
+            is_ln=is_ln, has_dropout=spec.has_dropout,
+        )
+        s1_d = "            float s1 = 0.0f;\n" if is_ln else ""
+        stat_red = (
+            f"            float mu = block_reduce_sum_256(s1) / (float)D;\n"
+            f"            sq = block_reduce_sum_256(sq);\n"
+            f"            float rstd = fast_rsqrt_f32(fmaxf(sq / (float)D - mu * mu, 0.0f) + {f32_lit(eps)});"
+            if is_ln
+            else f"            sq = block_reduce_sum_256(sq);\n            float rstd = fast_rsqrt_f32(sq / (float)D + {f32_lit(eps)});"
+        )
+        dgw_d = "            float dot_gw = 0.0f;\n" if is_ln else ""
+        dgw_r = "            float mean_gw = block_reduce_sum_256(dot_gw) / (float)D;\n" if is_ln else ""
+        rn_reg_passes = f"""{s1_d}            float sq = 0.0f;
             if (tid < n_blk) {{
 {chr(10).join(sq_pairs)}
             }}
-            sq = block_reduce_sum_256(sq);
-            float rstd = fast_rsqrt_f32(sq / (float)D + {f32_lit(eps)});
+{stat_red}
 
-            float dot = 0.0f;
+{dgw_d}            float dot = 0.0f;
             if (tid < n_blk) {{
 {chr(10).join(dot_pairs)}
             }}
-            dot = block_reduce_sum_256(dot);
+{dgw_r}            dot = block_reduce_sum_256(dot);
             float mean_dot = dot / (float)D;
 """
     else:
@@ -260,6 +295,7 @@ def _emit_row_reg_cache_bwd(
 
 def _emit_row_general_rn_passes(
     spec: BwdSpec,
+    is_ln: bool,
     eps: float,
     rn_x: str,
     pre_fwd_lines: list[str],
@@ -273,19 +309,38 @@ def _emit_row_general_rn_passes(
     gen_sq_loads = "\n".join(
         vec_load_decl(i, spec.in_dtypes[i], spec.in_kinds[i], "pos0", "c0", "            ") for i in all_in_idx
     )
-    gen_sq_pairs = emit_sq_pairs(all_in_idx, spec.in_dtypes, spec.in_kinds, pre_fwd_lines, rn_x, "            ")
+    gen_sq_pairs = emit_sq_pairs(
+        all_in_idx, spec.in_dtypes, spec.in_kinds, pre_fwd_lines, rn_x, "            ",
+        is_ln=is_ln, has_dropout=spec.has_dropout,
+    )
 
     gen_dot_loads = "\n".join(
         [dy_vec_decl(spec.dy_dtype, "pos0", "            ")]
         + [vec_load_decl(i, spec.in_dtypes[i], spec.in_kinds[i], "pos0", "c0", "            ") for i in all_in_idx]
     )
-    gen_dot_pairs = emit_dot_pairs(all_in_idx, spec.in_dtypes, spec.in_kinds, spec.dy_dtype, dot_body, "            ")
-
-    sc_pre_lines = "\n".join("            " + ln for ln in pre_fwd_lines)
-    sc_dot_lines = "\n".join(
-        [f"            float _dy_v = {spec.dy_scalar_load};"] + ["            " + ln for ln in dot_body]
+    gen_dot_pairs = emit_dot_pairs(
+        all_in_idx, spec.in_dtypes, spec.in_kinds, spec.dy_dtype, dot_body, "            ",
+        is_ln=is_ln, has_dropout=spec.has_dropout,
     )
-    return f"""        float sq = 0.0f;
+
+    sc_pos = ["            int64_t _ew_pos = pos;"] if spec.has_dropout else []
+    sc_pre_lines = "\n".join(sc_pos + ["            " + ln for ln in pre_fwd_lines])
+    sc_dot_lines = "\n".join(
+        [f"            float _dy_v = {spec.dy_scalar_load};"] + sc_pos + ["            " + ln for ln in dot_body]
+    )
+    s1_d = "        float s1 = 0.0f;\n" if is_ln else ""
+    sc_s1 = f"            s1 += {rn_x};\n" if is_ln else ""
+    stat_red = (
+        f"        float mu = block_reduce_sum_256(s1) / (float)D;\n"
+        f"        sq = block_reduce_sum_256(sq);\n"
+        f"        float rstd = fast_rsqrt_f32(fmaxf(sq / (float)D - mu * mu, 0.0f) + {f32_lit(eps)});"
+        if is_ln
+        else f"        sq = block_reduce_sum_256(sq);\n        float rstd = fast_rsqrt_f32(sq / (float)D + {f32_lit(eps)});"
+    )
+    dgw_d = "        float dot_gw = 0.0f;\n" if is_ln else ""
+    sc_dgw = "            dot_gw += _gw_term;\n" if is_ln else ""
+    dgw_r = "        float mean_gw = block_reduce_sum_256(dot_gw) / (float)D;\n" if is_ln else ""
+    return f"""{s1_d}        float sq = 0.0f;
         for (int blk = tid; blk < n_blk; blk += 256) {{
             int c0 = blk << 4;
             int64_t pos0 = row_off + c0;
@@ -296,12 +351,11 @@ def _emit_row_general_rn_passes(
             int64_t pos = row_off + c;
 {sc_loads_all}
 {sc_pre_lines}
-            sq = __fmaf_rn({rn_x}, {rn_x}, sq);
+{sc_s1}            sq = __fmaf_rn({rn_x}, {rn_x}, sq);
         }}
-        sq = block_reduce_sum_256(sq);
-        float rstd = fast_rsqrt_f32(sq / (float)D + {f32_lit(eps)});
+{stat_red}
 
-        float dot = 0.0f;
+{dgw_d}        float dot = 0.0f;
         for (int blk = tid; blk < n_blk; blk += 256) {{
             int c0 = blk << 4;
             int64_t pos0 = row_off + c0;
@@ -312,16 +366,16 @@ def _emit_row_general_rn_passes(
             int64_t pos = row_off + c;
 {sc_loads_all}
 {sc_dot_lines}
-            dot += _dot_term;
+{sc_dgw}            dot += _dot_term;
         }}
-        dot = block_reduce_sum_256(dot);
+{dgw_r}        dot = block_reduce_sum_256(dot);
         float mean_dot = dot / (float)D;
 """
 
 
 def emit_row_reduce_bwd(spec: BwdSpec) -> GeneratedElemwiseKernel:
     """Persistent CTA row-reduction backward with SMEM + PTX 9.5 TMA UBLKRED / red_global_add_f32x4."""
-    eps, rn_x, pre_fwd_lines, dot_body, full_bwd_body = _build_rn_bwd_bodies(spec)
+    is_ln, eps, rn_x, pre_fwd_lines, dot_body, full_bwd_body = _build_rn_bwd_bodies(spec)
     n_1d = len(spec.row1d_grads)
 
     smem_decl = "    extern __shared__ __align__(16) float s_g1d[];" if n_1d > 0 else ""
@@ -346,7 +400,7 @@ def emit_row_reduce_bwd(spec: BwdSpec) -> GeneratedElemwiseKernel:
     )
 
     reg_cache_bwd_code = _emit_row_reg_cache_bwd(
-        spec, eps, rn_x, pre_fwd_lines, dot_body, full_bwd_body, smem_flush
+        spec, is_ln, eps, rn_x, pre_fwd_lines, dot_body, full_bwd_body, smem_flush
     )
 
     sc_loads_all = "\n".join(
@@ -364,12 +418,13 @@ def emit_row_reduce_bwd(spec: BwdSpec) -> GeneratedElemwiseKernel:
             f"            if (use_smem_dw) s_g1d[{slot_i} * D + c] += g{k}; else atomicAdd(&grad_{k}[c], g{k});"
         )
 
-    gen_rn_passes = _emit_row_general_rn_passes(spec, eps, rn_x, pre_fwd_lines, dot_body, sc_loads_all)
+    gen_rn_passes = _emit_row_general_rn_passes(spec, is_ln, eps, rn_x, pre_fwd_lines, dot_body, sc_loads_all)
     gen_p3_vec = _emit_bwd_vec_block(
         spec, full_bwd_body, "            ", load_all=True, row1d_preloaded=False, col_var="c0", pos_var="pos0"
     )
+    sc_pos = ["            int64_t _ew_pos = pos;"] if spec.has_dropout else []
     sc_p3_lines = "\n".join(
-        [f"            float _dy_v = {spec.dy_scalar_load};"] + ["            " + ln for ln in full_bwd_body]
+        [f"            float _dy_v = {spec.dy_scalar_load};"] + sc_pos + ["            " + ln for ln in full_bwd_body]
     )
 
     src = f"""{COMMON_EW_HELPERS}
@@ -397,4 +452,4 @@ extern "C" __global__ void {spec.kname}({spec.in_params}, {spec.out_params}, int
 {smem_flush}
 }}
 """
-    return GeneratedElemwiseKernel(spec.kname, src, is_row_reduce=True)
+    return GeneratedElemwiseKernel(spec.kname, src, is_row_reduce=True, has_dropout=spec.has_dropout)

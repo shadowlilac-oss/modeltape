@@ -73,7 +73,7 @@ extern "C" __global__ void mt_neg_f32(const float* a, float* o, int64_t N) {
 // Standalone Unary Activations (Forward + Backward, BF16 & FP32)
 // ============================================================================
 
-__device__ __forceinline__ float eval_unary_fwd(float x, int mode, float p) {
+__device__ __forceinline__ float eval_unary_fwd(float x, int mode, float p1, float p2) {
     if (mode == 0) return fast_silu_f32(x);
     if (mode == 1) return fast_gelu_f32(x);
     if (mode == 2) return fmaxf(x, 0.0f);
@@ -83,11 +83,16 @@ __device__ __forceinline__ float eval_unary_fwd(float x, int mode, float p) {
     if (mode == 6) return logf(fmaxf(x, 1e-30f));
     if (mode == 7) return sqrtf(fmaxf(x, 0.0f));
     if (mode == 8) return rsqrtf(fmaxf(x, 1e-30f));
-    if (mode == 9) return (p == 2.0f) ? (x * x) : ((p == 0.5f) ? sqrtf(fmaxf(x, 0.0f)) : powf(x, p));
+    if (mode == 9) return (p1 == 2.0f) ? (x * x) : ((p1 == 0.5f) ? sqrtf(fmaxf(x, 0.0f)) : powf(x, p1));
+    if (mode == 10) return fminf(fmaxf(x, p1), p2);
+    if (mode == 11) return fabsf(x);
+    if (mode == 12) return sinf(x);
+    if (mode == 13) return cosf(x);
+    if (mode == 14) return (x > 20.0f) ? x : log1pf(expf(x));
     return x;
 }
 
-__device__ __forceinline__ float eval_unary_bwd(float g, float x, int mode, float p) {
+__device__ __forceinline__ float eval_unary_bwd(float g, float x, int mode, float p1, float p2) {
     if (mode == 0) {
         float s = fast_sigmoid_f32(x);
         return g * (s * (1.0f + x * (1.0f - s)));
@@ -110,48 +115,103 @@ __device__ __forceinline__ float eval_unary_bwd(float g, float x, int mode, floa
         return -0.5f * g * rs * rs * rs;
     }
     if (mode == 9) {
-        float d = (p == 2.0f) ? (2.0f * x) : ((p == 1.0f) ? 1.0f : (p * powf(x, p - 1.0f)));
+        float d = (p1 == 2.0f) ? (2.0f * x) : ((p1 == 1.0f) ? 1.0f : (p1 * powf(x, p1 - 1.0f)));
         return g * d;
     }
+    if (mode == 10) return (x >= p1 && x <= p2) ? g : 0.0f;
+    if (mode == 11) return (x > 0.0f) ? g : ((x < 0.0f) ? -g : 0.0f);
+    if (mode == 12) return g * cosf(x);
+    if (mode == 13) return -g * sinf(x);
+    if (mode == 14) return g * fast_sigmoid_f32(x);
     return g;
 }
 
 extern "C" __global__ void mt_unary_act_fwd(
-    const __nv_bfloat16* a, __nv_bfloat16* o, int64_t N, int mode, float param
+    const __nv_bfloat16* a, __nv_bfloat16* o, int64_t N, int mode, float p1, float p2
 ) {
-    int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        int64_t idx = i + k;
-        if (idx < N) o[idx] = __float2bfloat16(eval_unary_fwd(__bfloat162float(a[idx]), mode, param));
+    int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 16;
+    if (i >= N) return;
+    if (i + 16 <= N && ((((uintptr_t)(a + i)) & 31u) == 0u) && ((((uintptr_t)(o + i)) & 31u) == 0u)) {
+        u32x8 va = ld_global_256_ef(a + i);
+        u32x8 vo;
+        float x0, x1;
+        #define _UN_F(F) bf16x2_to_f32x2(va.F, x0, x1); vo.F = f32x2_to_bf16x2(eval_unary_fwd(x0, mode, p1, p2), eval_unary_fwd(x1, mode, p1, p2));
+        _UN_F(x0) _UN_F(x1) _UN_F(x2) _UN_F(x3) _UN_F(x4) _UN_F(x5) _UN_F(x6) _UN_F(x7)
+        #undef _UN_F
+        st_global_256_ef(o + i, vo);
+    } else {
+        for (int k = 0; k < 16 && (i + k) < N; ++k) {
+            o[i + k] = __float2bfloat16(eval_unary_fwd(__bfloat162float(a[i + k]), mode, p1, p2));
+        }
     }
 }
 
 extern "C" __global__ void mt_unary_act_bwd(
-    const __nv_bfloat16* dy, const __nv_bfloat16* a, __nv_bfloat16* dx, int64_t N, int mode, float param
+    const __nv_bfloat16* dy, const __nv_bfloat16* a, __nv_bfloat16* dx, int64_t N, int mode, float p1, float p2
 ) {
-    int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
-    #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        int64_t idx = i + k;
-        if (idx < N) {
-            dx[idx] = __float2bfloat16(eval_unary_bwd(__bfloat162float(dy[idx]), __bfloat162float(a[idx]), mode, param));
+    int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 16;
+    if (i >= N) return;
+    if (i + 16 <= N && ((((uintptr_t)(dy + i)) & 31u) == 0u) && ((((uintptr_t)(a + i)) & 31u) == 0u) && ((((uintptr_t)(dx + i)) & 31u) == 0u)) {
+        u32x8 vg = ld_global_256_ef(dy + i);
+        u32x8 va = ld_global_256_ef(a + i);
+        u32x8 vo;
+        float g0, g1, x0, x1;
+        #define _UN_B(F) bf16x2_to_f32x2(vg.F, g0, g1); bf16x2_to_f32x2(va.F, x0, x1); vo.F = f32x2_to_bf16x2(eval_unary_bwd(g0, x0, mode, p1, p2), eval_unary_bwd(g1, x1, mode, p1, p2));
+        _UN_B(x0) _UN_B(x1) _UN_B(x2) _UN_B(x3) _UN_B(x4) _UN_B(x5) _UN_B(x6) _UN_B(x7)
+        #undef _UN_B
+        st_global_256_ef(dx + i, vo);
+    } else {
+        for (int k = 0; k < 16 && (i + k) < N; ++k) {
+            dx[i + k] = __float2bfloat16(eval_unary_bwd(__bfloat162float(dy[i + k]), __bfloat162float(a[i + k]), mode, p1, p2));
         }
     }
 }
 
 extern "C" __global__ void mt_unary_act_fwd_f32(
-    const float* __restrict__ a, float* __restrict__ o, int64_t N, int mode, float param
+    const float* __restrict__ a, float* __restrict__ o, int64_t N, int mode, float p1, float p2
 ) {
-    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < N) o[i] = eval_unary_fwd(a[i], mode, param);
+    int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    if (i >= N) return;
+    if (i + 8 <= N && ((((uintptr_t)(a + i)) & 31u) == 0u) && ((((uintptr_t)(o + i)) & 31u) == 0u)) {
+        u32x8 va = ld_global_256_ef(a + i);
+        u32x8 vo = {
+            __float_as_uint(eval_unary_fwd(__uint_as_float(va.x0), mode, p1, p2)),
+            __float_as_uint(eval_unary_fwd(__uint_as_float(va.x1), mode, p1, p2)),
+            __float_as_uint(eval_unary_fwd(__uint_as_float(va.x2), mode, p1, p2)),
+            __float_as_uint(eval_unary_fwd(__uint_as_float(va.x3), mode, p1, p2)),
+            __float_as_uint(eval_unary_fwd(__uint_as_float(va.x4), mode, p1, p2)),
+            __float_as_uint(eval_unary_fwd(__uint_as_float(va.x5), mode, p1, p2)),
+            __float_as_uint(eval_unary_fwd(__uint_as_float(va.x6), mode, p1, p2)),
+            __float_as_uint(eval_unary_fwd(__uint_as_float(va.x7), mode, p1, p2)),
+        };
+        st_global_256_ef(o + i, vo);
+    } else {
+        for (int k = 0; k < 8 && (i + k) < N; ++k) o[i + k] = eval_unary_fwd(a[i + k], mode, p1, p2);
+    }
 }
 
 extern "C" __global__ void mt_unary_act_bwd_f32(
-    const float* __restrict__ dy, const float* __restrict__ a, float* __restrict__ dx, int64_t N, int mode, float param
+    const float* __restrict__ dy, const float* __restrict__ a, float* __restrict__ dx, int64_t N, int mode, float p1, float p2
 ) {
-    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < N) dx[i] = eval_unary_bwd(dy[i], a[i], mode, param);
+    int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    if (i >= N) return;
+    if (i + 8 <= N && ((((uintptr_t)(dy + i)) & 31u) == 0u) && ((((uintptr_t)(a + i)) & 31u) == 0u) && ((((uintptr_t)(dx + i)) & 31u) == 0u)) {
+        u32x8 vg = ld_global_256_ef(dy + i);
+        u32x8 va = ld_global_256_ef(a + i);
+        u32x8 vo = {
+            __float_as_uint(eval_unary_bwd(__uint_as_float(vg.x0), __uint_as_float(va.x0), mode, p1, p2)),
+            __float_as_uint(eval_unary_bwd(__uint_as_float(vg.x1), __uint_as_float(va.x1), mode, p1, p2)),
+            __float_as_uint(eval_unary_bwd(__uint_as_float(vg.x2), __uint_as_float(va.x2), mode, p1, p2)),
+            __float_as_uint(eval_unary_bwd(__uint_as_float(vg.x3), __uint_as_float(va.x3), mode, p1, p2)),
+            __float_as_uint(eval_unary_bwd(__uint_as_float(vg.x4), __uint_as_float(va.x4), mode, p1, p2)),
+            __float_as_uint(eval_unary_bwd(__uint_as_float(vg.x5), __uint_as_float(va.x5), mode, p1, p2)),
+            __float_as_uint(eval_unary_bwd(__uint_as_float(vg.x6), __uint_as_float(va.x6), mode, p1, p2)),
+            __float_as_uint(eval_unary_bwd(__uint_as_float(vg.x7), __uint_as_float(va.x7), mode, p1, p2)),
+        };
+        st_global_256_ef(dx + i, vo);
+    } else {
+        for (int k = 0; k < 8 && (i + k) < N; ++k) dx[i + k] = eval_unary_bwd(dy[i + k], a[i + k], mode, p1, p2);
+    }
 }
 
 // ============================================================================

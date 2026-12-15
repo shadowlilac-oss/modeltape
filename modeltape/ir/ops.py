@@ -52,6 +52,20 @@ class OpKind(Enum):
     RELU = auto()
     SIGMOID = auto()
     TANH = auto()
+    ABS = auto()
+    SIN = auto()
+    COS = auto()
+    SOFTPLUS = auto()
+    MINIMUM = auto()
+    MAXIMUM = auto()
+    LT = auto()
+    LE = auto()
+    GT = auto()
+    GE = auto()
+    EQ = auto()
+    NE = auto()
+    WHERE = auto()
+    DROPOUT = auto()
     CLAMP = auto()
     CAST = auto()
     RMSNORM = auto()
@@ -61,6 +75,8 @@ class OpKind(Enum):
     LOGSUMEXP = auto()
     REDUCE_SUM = auto()
     REDUCE_MEAN = auto()
+    REDUCE_MAX = auto()
+    REDUCE_MIN = auto()
 
     # --- Auto-Generated Fused Elementwise / Row-Reduce SM121A Subgraphs ---
     FUSED_ELEMWISE = auto()
@@ -120,7 +136,18 @@ class OpKind(Enum):
     BWD_CONCAT = auto()
     BWD_REDUCE_SUM = auto()
     BWD_REDUCE_MEAN = auto()
+    BWD_REDUCE_MAX = auto()
+    BWD_REDUCE_MIN = auto()
 
+
+COMPARISON_OPS: frozenset[OpKind] = frozenset({
+    OpKind.LT,
+    OpKind.LE,
+    OpKind.GT,
+    OpKind.GE,
+    OpKind.EQ,
+    OpKind.NE,
+})
 
 ELEMWISE_POINTWISE_OPS: frozenset[OpKind] = frozenset({
     OpKind.ADD,
@@ -139,12 +166,27 @@ ELEMWISE_POINTWISE_OPS: frozenset[OpKind] = frozenset({
     OpKind.RELU,
     OpKind.SIGMOID,
     OpKind.TANH,
+    OpKind.ABS,
+    OpKind.SIN,
+    OpKind.COS,
+    OpKind.SOFTPLUS,
+    OpKind.MINIMUM,
+    OpKind.MAXIMUM,
+    OpKind.LT,
+    OpKind.LE,
+    OpKind.GT,
+    OpKind.GE,
+    OpKind.EQ,
+    OpKind.NE,
+    OpKind.WHERE,
+    OpKind.DROPOUT,
     OpKind.CLAMP,
     OpKind.CAST,
 })
 
 ELEMWISE_FUSIBLE_OPS: frozenset[OpKind] = ELEMWISE_POINTWISE_OPS | frozenset({
     OpKind.RMSNORM,
+    OpKind.LAYERNORM,
 })
 
 VIEW_OPS: frozenset[OpKind] = frozenset({
@@ -195,6 +237,14 @@ BUILTIN_CALL_MAP: dict[str, OpKind] = {
     "relu": OpKind.RELU,
     "sigmoid": OpKind.SIGMOID,
     "tanh": OpKind.TANH,
+    "abs": OpKind.ABS,
+    "sin": OpKind.SIN,
+    "cos": OpKind.COS,
+    "softplus": OpKind.SOFTPLUS,
+    "minimum": OpKind.MINIMUM,
+    "maximum": OpKind.MAXIMUM,
+    "where": OpKind.WHERE,
+    "dropout": OpKind.DROPOUT,
     "exp": OpKind.EXP,
     "log": OpKind.LOG,
     "sqrt": OpKind.SQRT,
@@ -203,6 +253,8 @@ BUILTIN_CALL_MAP: dict[str, OpKind] = {
     "cast": OpKind.CAST,
     "sum": OpKind.REDUCE_SUM,
     "mean": OpKind.REDUCE_MEAN,
+    "max": OpKind.REDUCE_MAX,
+    "min": OpKind.REDUCE_MIN,
     "split": OpKind.SPLIT,
     "concat": OpKind.CONCAT,
     "cat": OpKind.CONCAT,

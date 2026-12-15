@@ -15,6 +15,7 @@ class GeneratedElemwiseKernel:
     kernel_name: str
     cuda_source: str
     is_row_reduce: bool
+    has_dropout: bool = False
 
 
 COMMON_EW_HELPERS = r"""#include <cuda_bf16.h>
@@ -105,6 +106,26 @@ __device__ __forceinline__ void ew_store_f32_16(float* ptr, const float in[16]) 
     }
 }
 
+__device__ __forceinline__ float ew_dropout_apply(
+    float v, const uint32_t* rng_state, uint32_t salt, int64_t pos, float p, float inv_keep
+) {
+    if (!rng_state[1]) return v;
+    uint64_t upos = static_cast<uint64_t>(pos);
+    uint32_t c0 = static_cast<uint32_t>(upos);
+    uint32_t c1 = salt ^ static_cast<uint32_t>(upos >> 32);
+    uint32_t k0 = rng_state[0] ^ 0x9E3779B9u;
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        uint32_t hi = __umulhi(0xD2511F53u, c0);
+        uint32_t lo = 0xD2511F53u * c0;
+        c0 = hi ^ k0 ^ c1;
+        c1 = lo;
+        k0 += 0x9E3779B9u;
+    }
+    float u = static_cast<float>(c0 >> 8) * (1.0f / 16777216.0f);
+    return (u >= p) ? (v * inv_keep) : 0.0f;
+}
+
 __device__ __forceinline__ void ew_tma_reduce_add_f32_cta(float* g_dst, const float* s_src, uint32_t nbytes) {
     __syncthreads();
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -122,6 +143,24 @@ __device__ __forceinline__ void ew_tma_reduce_add_f32_cta(float* g_dst, const fl
 """
 
 
+def dropout_base_salt(sub_ops: Sequence[SubOp]) -> int:
+    """Base dropout salt passed as a runtime kernel arg so identical layers share 1 cubin."""
+    for s in sub_ops:
+        if "dropout_salt" in s.attrs:
+            return int(s.attrs["dropout_salt"])
+    return 0
+
+
+def _sig_attrs(s: SubOp, base_salt: int) -> list[tuple[str, Any]]:
+    out: list[tuple[str, Any]] = []
+    for k, v in sorted(s.attrs.items()):
+        if k == "dropout_salt":
+            out.append((k, (int(v) - base_salt) & 0xFFFFFFFF))
+        else:
+            out.append((k, v))
+    return out
+
+
 def make_fwd_kernel_name(
     has_rn: bool,
     out_dt: str,
@@ -130,12 +169,13 @@ def make_fwd_kernel_name(
     sub_ops: Sequence[SubOp],
 ) -> str:
     """Deterministic SHA-256 kernel symbol for a FUSED_ELEMWISE forward subgraph."""
+    bs = dropout_base_salt(sub_ops)
     sig_str = (
-        "v2_fwd_"
+        "v4_fwd_"
         + f"{has_rn}_{out_dt}_"
         + "_".join(f"{k}:{v.dtype}" for k, v in zip(in_kinds, inputs))
         + "_"
-        + "_".join(f"{s.op.name}{s.in_slots}{sorted(s.attrs.items())}" for s in sub_ops)
+        + "_".join(f"{s.op.name}{s.in_slots}{_sig_attrs(s, bs)}" for s in sub_ops)
     )
     return f"mt_ew_fwd_{hashlib.sha256(sig_str.encode()).hexdigest()[:10]}"
 
@@ -149,12 +189,13 @@ def make_bwd_kernel_name(
     sub_ops: Sequence[SubOp],
 ) -> str:
     """Deterministic SHA-256 kernel symbol for a FUSED_ELEMWISE_BWD backward subgraph."""
+    bs = dropout_base_salt(sub_ops)
     sig_str = (
-        "v2_bwd_"
+        "v4_bwd_"
         + f"{has_rn}_{dy_dtype}_{list(diff_indices)}_"
         + "_".join(f"{k}:{v.dtype}" for k, v in zip(in_kinds, fwd_ins))
         + "_"
-        + "_".join(f"{s.op.name}{s.in_slots}{sorted(s.attrs.items())}" for s in sub_ops)
+        + "_".join(f"{s.op.name}{s.in_slots}{_sig_attrs(s, bs)}" for s in sub_ops)
     )
     return f"mt_ew_bwd_{hashlib.sha256(sig_str.encode()).hexdigest()[:10]}"
 

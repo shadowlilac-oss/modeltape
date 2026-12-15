@@ -18,8 +18,10 @@ class RmsNormFwdPlan:
     rn_op: SubOp
     post_ops: list[SubOp]
     eps: float
+    is_ln: bool
     rn_x_slot: int
     rn_w_slot: int | None
+    rn_b_slot: int | None
     rn_out_slot: int
     pre_ext_ins: list[int]
     pre_ops_active: list[SubOp]
@@ -53,14 +55,16 @@ def analyze_rmsnorm_fwd(
     in_kinds: Sequence[str],
 ) -> RmsNormFwdPlan:
     """Perform exact liveness analysis across an RMSNorm barrier for 1-pass register caching."""
-    rn_idx = next(i for i, s in enumerate(sub_ops) if s.op == OpKind.RMSNORM)
+    rn_idx = next(i for i, s in enumerate(sub_ops) if s.op in (OpKind.RMSNORM, OpKind.LAYERNORM))
     pre_ops = sub_ops[:rn_idx]
     rn_op = sub_ops[rn_idx]
     post_ops = sub_ops[rn_idx + 1 :]
-    eps = float(rn_op.attrs.get("eps", 1e-6))
+    is_ln = rn_op.op == OpKind.LAYERNORM
+    eps = float(rn_op.attrs.get("eps", 1e-5 if is_ln else 1e-6))
 
     rn_x_slot = rn_op.in_slots[0]
     rn_w_slot = rn_op.in_slots[1] if len(rn_op.in_slots) > 1 else None
+    rn_b_slot = rn_op.in_slots[2] if (is_ln and len(rn_op.in_slots) > 2) else None
     rn_out_slot = rn_op.out_slot
 
     pre_used: set[int] = {rn_x_slot}
@@ -73,6 +77,8 @@ def analyze_rmsnorm_fwd(
     post_needed: set[int] = set()
     if rn_w_slot is not None:
         post_needed.add(rn_w_slot)
+    if rn_b_slot is not None:
+        post_needed.add(rn_b_slot)
     for s in post_ops:
         post_needed.update(s.in_slots)
     # Any pre_op that wasn't needed for rn_x is deferred into post_ops!
@@ -97,8 +103,10 @@ def analyze_rmsnorm_fwd(
         rn_op=rn_op,
         post_ops=post_ops,
         eps=eps,
+        is_ln=is_ln,
         rn_x_slot=rn_x_slot,
         rn_w_slot=rn_w_slot,
+        rn_b_slot=rn_b_slot,
         rn_out_slot=rn_out_slot,
         pre_ext_ins=pre_ext_ins,
         pre_ops_active=pre_ops_active,
@@ -116,7 +124,7 @@ def f32_lit(v: float) -> str:
     return f"{s}f" if ("." in s or "e" in s or "E" in s) else f"{s}.0f"
 
 
-def emit_pointwise_fwd(s: SubOp) -> str:
+def emit_pointwise_fwd(s: SubOp, dropout_base_salt: int = 0) -> str:
     """Emit a single forward scalar CUDA C expression for a pointwise SubOp."""
     o = f"v{s.out_slot}"
     ins = [f"v{i}" for i in s.in_slots]
@@ -147,6 +155,25 @@ def emit_pointwise_fwd(s: SubOp) -> str:
         case OpKind.RELU:    return f"float {o} = fmaxf({ins[0]}, 0.0f);"
         case OpKind.SIGMOID: return f"float {o} = fast_sigmoid_f32({ins[0]});"
         case OpKind.TANH:    return f"float {o} = fast_tanh_f32({ins[0]});"
+        case OpKind.ABS:     return f"float {o} = fabsf({ins[0]});"
+        case OpKind.SIN:     return f"float {o} = sinf({ins[0]});"
+        case OpKind.COS:     return f"float {o} = cosf({ins[0]});"
+        case OpKind.SOFTPLUS: return f"float {o} = ({ins[0]} > 20.0f) ? {ins[0]} : log1pf(expf({ins[0]}));"
+        case OpKind.MINIMUM: return f"float {o} = fminf({ins[0]}, {ins[1]});"
+        case OpKind.MAXIMUM: return f"float {o} = fmaxf({ins[0]}, {ins[1]});"
+        case OpKind.LT:      return f"float {o} = ({ins[0]} < {ins[1]}) ? 1.0f : 0.0f;"
+        case OpKind.LE:      return f"float {o} = ({ins[0]} <= {ins[1]}) ? 1.0f : 0.0f;"
+        case OpKind.GT:      return f"float {o} = ({ins[0]} > {ins[1]}) ? 1.0f : 0.0f;"
+        case OpKind.GE:      return f"float {o} = ({ins[0]} >= {ins[1]}) ? 1.0f : 0.0f;"
+        case OpKind.EQ:      return f"float {o} = ({ins[0]} == {ins[1]}) ? 1.0f : 0.0f;"
+        case OpKind.NE:      return f"float {o} = ({ins[0]} != {ins[1]}) ? 1.0f : 0.0f;"
+        case OpKind.WHERE:   return f"float {o} = ({ins[0]} != 0.0f) ? {ins[1]} : {ins[2]};"
+        case OpKind.DROPOUT:
+            p = float(s.attrs.get("p", 0.1))
+            inv_k = 1.0 / (1.0 - p)
+            rel = (int(s.attrs.get("dropout_salt", 1)) - dropout_base_salt) & 0xFFFFFFFF
+            s_expr = "dropout_base_salt" if rel == 0 else f"(dropout_base_salt + {rel}u)"
+            return f"float {o} = ew_dropout_apply({ins[0]}, rng_state, {s_expr}, _ew_pos, {f32_lit(p)}, {f32_lit(inv_k)});"
         case OpKind.CLAMP:
             lo = float(s.attrs.get("min", -1e9))
             hi = float(s.attrs.get("max", 1e9))
@@ -156,7 +183,7 @@ def emit_pointwise_fwd(s: SubOp) -> str:
             raise ValueError(f"Unsupported pointwise op in codegen: {s.op}")
 
 
-def emit_pointwise_bwd(s: SubOp) -> list[str]:
+def emit_pointwise_bwd(s: SubOp, dropout_base_salt: int = 0) -> list[str]:
     """Emit reverse-mode cotangent updates in CUDA C for a pointwise SubOp."""
     g = f"g{s.out_slot}"
     ins = [f"v{i}" for i in s.in_slots]
@@ -211,6 +238,37 @@ def emit_pointwise_bwd(s: SubOp) -> list[str]:
             return [f"{gs[0]} += {g} * v{s.out_slot} * (1.0f - v{s.out_slot});"]
         case OpKind.TANH:
             return [f"{gs[0]} += {g} * (1.0f - v{s.out_slot} * v{s.out_slot});"]
+        case OpKind.ABS:
+            return [f"{gs[0]} += ({ins[0]} > 0.0f) ? {g} : (({ins[0]} < 0.0f) ? -{g} : 0.0f);"]
+        case OpKind.SIN:
+            return [f"{gs[0]} += {g} * cosf({ins[0]});"]
+        case OpKind.COS:
+            return [f"{gs[0]} -= {g} * sinf({ins[0]});"]
+        case OpKind.SOFTPLUS:
+            return [f"{gs[0]} += {g} * fast_sigmoid_f32({ins[0]});"]
+        case OpKind.MINIMUM:
+            return [
+                f"{gs[0]} += ({ins[0]} < {ins[1]}) ? {g} : (({ins[0]} == {ins[1]}) ? (0.5f * {g}) : 0.0f);",
+                f"{gs[1]} += ({ins[1]} < {ins[0]}) ? {g} : (({ins[0]} == {ins[1]}) ? (0.5f * {g}) : 0.0f);",
+            ]
+        case OpKind.MAXIMUM:
+            return [
+                f"{gs[0]} += ({ins[0]} > {ins[1]}) ? {g} : (({ins[0]} == {ins[1]}) ? (0.5f * {g}) : 0.0f);",
+                f"{gs[1]} += ({ins[1]} > {ins[0]}) ? {g} : (({ins[0]} == {ins[1]}) ? (0.5f * {g}) : 0.0f);",
+            ]
+        case OpKind.LT | OpKind.LE | OpKind.GT | OpKind.GE | OpKind.EQ | OpKind.NE:
+            return []
+        case OpKind.WHERE:
+            return [
+                f"{gs[1]} += ({ins[0]} != 0.0f) ? {g} : 0.0f;",
+                f"{gs[2]} += ({ins[0]} != 0.0f) ? 0.0f : {g};",
+            ]
+        case OpKind.DROPOUT:
+            p = float(s.attrs.get("p", 0.1))
+            inv_k = 1.0 / (1.0 - p)
+            rel = (int(s.attrs.get("dropout_salt", 1)) - dropout_base_salt) & 0xFFFFFFFF
+            s_expr = "dropout_base_salt" if rel == 0 else f"(dropout_base_salt + {rel}u)"
+            return [f"{gs[0]} += ew_dropout_apply({g}, rng_state, {s_expr}, _ew_pos, {f32_lit(p)}, {f32_lit(inv_k)});"]
         case OpKind.CLAMP:
             lo = float(s.attrs.get("min", -1e9))
             hi = float(s.attrs.get("max", 1e9))
@@ -309,8 +367,10 @@ def emit_sq_pairs(
     body_lines: list[str],
     rn_x_expr: str,
     indent: str,
+    is_ln: bool = False,
+    has_dropout: bool = False,
 ) -> list[str]:
-    """Emit 8-pair sum-of-squares accumulation loop over 16 lanes."""
+    """Emit 8-pair sum-of-squares (and optional sum for LayerNorm) loop over 16 lanes."""
     inner = indent + "    "
     pairs: list[str] = []
     for p in range(8):
@@ -319,7 +379,11 @@ def emit_sq_pairs(
         blk = [f"{indent}{{"]
         blk.extend(unpack_pair_lines(indices, in_dtypes, in_kinds, fld, i0, i1, inner))
         blk.append(f"{inner}float _r0, _r1;")
-        blk.extend(emit_two_lane_eval(indices, body_lines, [(rn_x_expr, "_r0", "_r1")], inner))
+        ea = [f"int64_t _ew_pos = pos0 + {i0};"] if has_dropout else None
+        eb = [f"int64_t _ew_pos = pos0 + {i1};"] if has_dropout else None
+        blk.extend(emit_two_lane_eval(indices, body_lines, [(rn_x_expr, "_r0", "_r1")], inner, extra_a=ea, extra_b=eb))
+        if is_ln:
+            blk.append(f"{inner}s1 += _r0 + _r1;")
         blk.append(f"{inner}sq = __fmaf_rn(_r0, _r0, __fmaf_rn(_r1, _r1, sq));")
         blk.append(f"{indent}}}")
         pairs.append("\n".join(blk))
@@ -333,8 +397,10 @@ def emit_dot_pairs(
     dy_dtype: str,
     dot_body: list[str],
     indent: str,
+    is_ln: bool = False,
+    has_dropout: bool = False,
 ) -> list[str]:
-    """Emit 8-pair RMSNorm backward dot-product accumulation loop over 16 lanes."""
+    """Emit 8-pair RMSNorm/LayerNorm backward dot-product accumulation loop over 16 lanes."""
     inner = indent + "    "
     pairs: list[str] = []
     for p in range(8):
@@ -343,18 +409,17 @@ def emit_dot_pairs(
         blk = [f"{indent}{{"]
         blk.append(dy_unpack(dy_dtype, fld, i0, i1, inner))
         blk.extend(unpack_pair_lines(indices, in_dtypes, in_kinds, fld, i0, i1, inner))
-        blk.append(f"{inner}float _d0, _d1;")
-        blk.extend(
-            emit_two_lane_eval(
-                indices,
-                dot_body,
-                [("_dot_term", "_d0", "_d1")],
-                inner,
-                extra_a=["float _dy_v = _dya;"],
-                extra_b=["float _dy_v = _dyb;"],
-            )
-        )
-        blk.append(f"{inner}dot += _d0 + _d1;")
+        ea = ["float _dy_v = _dya;"] + ([f"int64_t _ew_pos = pos0 + {i0};"] if has_dropout else [])
+        eb = ["float _dy_v = _dyb;"] + ([f"int64_t _ew_pos = pos0 + {i1};"] if has_dropout else [])
+        if is_ln:
+            blk.append(f"{inner}float _d0, _d1, _e0, _e1;")
+            caps = [("_dot_term", "_d0", "_d1"), ("_gw_term", "_e0", "_e1")]
+            blk.extend(emit_two_lane_eval(indices, dot_body, caps, inner, extra_a=ea, extra_b=eb))
+            blk.append(f"{inner}dot += _d0 + _d1; dot_gw += _e0 + _e1;")
+        else:
+            blk.append(f"{inner}float _d0, _d1;")
+            blk.extend(emit_two_lane_eval(indices, dot_body, [("_dot_term", "_d0", "_d1")], inner, extra_a=ea, extra_b=eb))
+            blk.append(f"{inner}dot += _d0 + _d1;")
         blk.append(f"{indent}}}")
         pairs.append("\n".join(blk))
     return pairs

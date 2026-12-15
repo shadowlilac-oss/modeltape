@@ -55,7 +55,13 @@ class ExecContext:
     cubins: dict[str, CompiledCubin] = field(default_factory=dict)
     aux: dict[tuple[int, str], GpuTensor] = field(default_factory=dict)
     scratch: dict[tuple[int, str], GpuTensor] = field(default_factory=dict)
-    elemwise_kernels: dict[int, tuple[str, CompiledCubin, bool]] = field(default_factory=dict)
+    elemwise_kernels: dict[int, tuple[str, CompiledCubin, bool, bool, int]] = field(default_factory=dict)
+    rng_state: GpuTensor | None = None
+
+    def get_rng_state(self) -> GpuTensor:
+        if self.rng_state is None:
+            self.rng_state = GpuTensor.alloc((2,), "i32", name="_rng_state", zero=True)
+        return self.rng_state
 
     def get_csrc_fn(self, rel_path: str, func_name: str) -> ctypes.c_void_p:
         cubin = self.cubins.get(rel_path)
@@ -128,5 +134,8 @@ class ExecContext:
             t.free()
         for t in self.scratch.values():
             t.free()
+        if self.rng_state is not None:
+            self.rng_state.free()
+            self.rng_state = None
         self.aux.clear()
         self.scratch.clear()

@@ -90,10 +90,22 @@ def _emit_scalar_tensor_binop(lowerer: Any, op: str, lv: Any, rv: Any) -> Any:
                 OpKind.ADD, (lv, c), [("add", (), lv.dtype)],
                 recompute_group=recomp, stage=stage,
             ).outputs[0]
+        if op in ("<", "<=", ">", ">=", "==", "!="):
+            c = lowerer.graph.emit(
+                OpKind.CONSTANT, (), [("const", (), lv.dtype)],
+                attrs={"value": rv_f}, recompute_group=recomp, stage=stage,
+            ).outputs[0]
+            return emit_binop(lowerer, op, lv, c)
         return _UNHANDLED
 
     if not isinstance(lv, Value) and isinstance(rv, Value):
         lv_f = float(lv)
+        if op in ("<", "<=", ">", ">=", "==", "!="):
+            c = lowerer.graph.emit(
+                OpKind.CONSTANT, (), [("const", (), rv.dtype)],
+                attrs={"value": lv_f}, recompute_group=recomp, stage=stage,
+            ).outputs[0]
+            return emit_binop(lowerer, op, c, rv)
         if op == "*":
             if lv_f == 1.0:
                 return rv
@@ -138,7 +150,11 @@ def emit_binop(lowerer: Any, op: str, lv: Any, rv: Any) -> Any:
 
     # Tensor-tensor binary ops (auto-promote mixed bf16/f32 via explicit CAST so kernels never mix dtypes!)
     assert isinstance(lv, Value) and isinstance(rv, Value)
-    tmap = {"+": OpKind.ADD, "-": OpKind.SUB, "*": OpKind.MUL, "/": OpKind.DIV}
+    tmap = {
+        "+": OpKind.ADD, "-": OpKind.SUB, "*": OpKind.MUL, "/": OpKind.DIV,
+        "<": OpKind.LT, "<=": OpKind.LE, ">": OpKind.GT, ">=": OpKind.GE,
+        "==": OpKind.EQ, "!=": OpKind.NE,
+    }
     if op not in tmap:
         raise LowerError(f"Unsupported tensor binary op {op!r}")
     out_dt = "f32" if ("f32" in (lv.dtype, rv.dtype)) else lv.dtype

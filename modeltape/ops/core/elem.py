@@ -7,11 +7,12 @@ import ctypes
 from modeltape.ir.graph import Node, numel
 from modeltape.ir.ops import OpKind
 from modeltape.ops._ctx import ExecContext, cdiv
-from modeltape.runtime.cuda_driver import c_f32, c_i32, c_i64, c_ptr
+from modeltape.runtime.cuda_driver import c_f32, c_i32, c_i64, c_ptr, c_u32
 from modeltape.runtime.tensor import GpuTensor
 
 _BASIC_SRC = "core/basic_ops.cu"
 _UNARY_SRC = "core/elem_unary.cu"
+_EXTRA_SRC = "core/elem_extra.cu"
 
 ACT_MODES = {
     OpKind.SILU: 0,
@@ -24,6 +25,11 @@ ACT_MODES = {
     OpKind.SQRT: 7,
     OpKind.RSQRT: 8,
     OpKind.POW: 9,
+    OpKind.CLAMP: 10,
+    OpKind.ABS: 11,
+    OpKind.SIN: 12,
+    OpKind.COS: 13,
+    OpKind.SOFTPLUS: 14,
 }
 _ACT_NAME_MODES = {k.name: v for k, v in ACT_MODES.items()}
 BINOP_MODES = {
@@ -31,6 +37,16 @@ BINOP_MODES = {
     OpKind.SUB: 1,
     OpKind.MUL: 2,
     OpKind.DIV: 3,
+}
+CMP_MINMAX_MODES = {
+    OpKind.MINIMUM: 0,
+    OpKind.MAXIMUM: 1,
+    OpKind.LT: 2,
+    OpKind.LE: 3,
+    OpKind.GT: 4,
+    OpKind.GE: 5,
+    OpKind.EQ: 6,
+    OpKind.NE: 7,
 }
 
 
@@ -151,20 +167,72 @@ def launch_scale_neg_unary(
         fn = ctx.get_csrc_fn(_UNARY_SRC, f"mt_neg_{suffix}")
         ctx.drv.launch(fn, (_vec_blocks(n, out.dtype), 1, 1), (256, 1, 1), [c_ptr(x.ptr), c_ptr(out.ptr), c_i64(n)], stream)
     elif op in ACT_MODES:
-        param = float(node.attrs.get("exp", 2.0)) if op == OpKind.POW else 0.0
-        if out.dtype == "f32":
-            fn = ctx.get_csrc_fn(_UNARY_SRC, "mt_unary_act_fwd_f32")
-            blocks = cdiv(n, 256)
+        if op == OpKind.POW:
+            p1, p2 = float(node.attrs.get("exp", 2.0)), 0.0
+        elif op == OpKind.CLAMP:
+            p1, p2 = float(node.attrs.get("min", -1e9)), float(node.attrs.get("max", 1e9))
         else:
-            fn = ctx.get_csrc_fn(_UNARY_SRC, "mt_unary_act_fwd")
-            blocks = cdiv(n, 1024)
+            p1, p2 = 0.0, 0.0
+        fn = ctx.get_csrc_fn(_UNARY_SRC, "mt_unary_act_fwd_f32" if out.dtype == "f32" else "mt_unary_act_fwd")
         ctx.drv.launch(
-            fn, (blocks, 1, 1), (256, 1, 1),
-            [c_ptr(x.ptr), c_ptr(out.ptr), c_i64(n), c_i32(ACT_MODES[op]), c_f32(param)],
+            fn, (_vec_blocks(n, out.dtype), 1, 1), (256, 1, 1),
+            [c_ptr(x.ptr), c_ptr(out.ptr), c_i64(n), c_i32(ACT_MODES[op]), c_f32(p1), c_f32(p2)],
             stream,
         )
     else:
         raise NotImplementedError(f"launch_scale_neg_unary cannot handle {op}")
+
+
+def launch_extra_elem(
+    ctx: ExecContext, node: Node, ins: list[GpuTensor], outs: list[GpuTensor], stream: ctypes.c_void_p
+) -> None:
+    op = node.op
+    out = outs[0]
+    n = out.numel
+    suffix = "f32" if out.dtype == "f32" else "bf16"
+    if op in CMP_MINMAX_MODES:
+        a, b = ins[0], ins[1]
+        a_div, a_mod = _bcast_div_mod(a.shape, out.shape)
+        b_div, b_mod = _bcast_div_mod(b.shape, out.shape)
+        fn = ctx.get_csrc_fn(_EXTRA_SRC, f"mt_cmp_minmax_fwd_{suffix}")
+        ctx.drv.launch(
+            fn, (_vec_blocks(n, out.dtype), 1, 1), (256, 1, 1),
+            [
+                c_ptr(a.ptr), c_ptr(b.ptr), c_ptr(out.ptr), c_i64(n),
+                c_i64(a_div), c_i64(a_mod), c_i64(b_div), c_i64(b_mod), c_i32(CMP_MINMAX_MODES[op]),
+            ],
+            stream,
+        )
+        return
+    if op == OpKind.WHERE:
+        cond, a, b = ins[0], ins[1], ins[2]
+        c_div, c_mod = _bcast_div_mod(cond.shape, out.shape)
+        a_div, a_mod = _bcast_div_mod(a.shape, out.shape)
+        b_div, b_mod = _bcast_div_mod(b.shape, out.shape)
+        fn = ctx.get_csrc_fn(_EXTRA_SRC, f"mt_where_fwd_{suffix}")
+        ctx.drv.launch(
+            fn, (_vec_blocks(n, out.dtype), 1, 1), (256, 1, 1),
+            [
+                c_ptr(cond.ptr), c_i32(1 if cond.dtype == "f32" else 0),
+                c_ptr(a.ptr), c_ptr(b.ptr), c_ptr(out.ptr), c_i64(n),
+                c_i64(c_div), c_i64(c_mod), c_i64(a_div), c_i64(a_mod), c_i64(b_div), c_i64(b_mod),
+            ],
+            stream,
+        )
+        return
+    if op == OpKind.DROPOUT:
+        p = float(node.attrs.get("p", 0.1))
+        inv_keep = 1.0 / (1.0 - p)
+        salt = int(node.attrs.get("dropout_salt", 1))
+        rng = ctx.get_rng_state()
+        fn = ctx.get_csrc_fn(_EXTRA_SRC, f"mt_dropout_fwd_{suffix}")
+        ctx.drv.launch(
+            fn, (_vec_blocks(n, out.dtype), 1, 1), (256, 1, 1),
+            [c_ptr(ins[0].ptr), c_ptr(out.ptr), c_ptr(rng.ptr), c_u32(salt), c_f32(p), c_f32(inv_keep), c_i64(n)],
+            stream,
+        )
+        return
+    raise NotImplementedError(f"launch_extra_elem cannot handle {op}")
 
 
 def launch_bwd_elementwise(
@@ -224,17 +292,69 @@ def launch_bwd_elementwise(
         )
         return
 
-    if fwd_name in _ACT_NAME_MODES:
-        param = float(node.attrs.get("exp", 2.0)) if fwd_name == "POW" else 0.0
-        if dy.dtype == "f32":
-            fn = ctx.get_csrc_fn(_UNARY_SRC, "mt_unary_act_bwd_f32")
-            blocks = cdiv(n, 256)
-        else:
-            fn = ctx.get_csrc_fn(_UNARY_SRC, "mt_unary_act_bwd")
-            blocks = cdiv(n, 1024)
+    if fwd_name in ("MINIMUM", "MAXIMUM"):
+        a, b = fwd_ins[0], fwd_ins[1]
+        da, db = grad_map.get(0), grad_map.get(1)
+        suffix = "f32" if dy.dtype == "f32" else "bf16"
+        a_div, a_mod = _bcast_div_mod(a.shape, dy.shape)
+        b_div, b_mod = _bcast_div_mod(b.shape, dy.shape)
+        fn = ctx.get_csrc_fn(_EXTRA_SRC, f"mt_minmax_bwd_{suffix}")
         drv.launch(
-            fn, (blocks, 1, 1), (256, 1, 1),
-            [c_ptr(dy.ptr), c_ptr(fwd_ins[0].ptr), c_ptr(outs[0].ptr), c_i64(n), c_i32(_ACT_NAME_MODES[fwd_name]), c_f32(param)],
+            fn, (_vec_blocks(n, dy.dtype), 1, 1), (256, 1, 1),
+            [
+                c_ptr(dy.ptr), c_ptr(a.ptr), c_ptr(b.ptr),
+                c_ptr(da.ptr if da is not None else 0),
+                c_ptr(db.ptr if db is not None else 0),
+                c_i64(n), c_i64(a_div), c_i64(a_mod), c_i64(b_div), c_i64(b_mod),
+                c_i32(1 if fwd_name == "MAXIMUM" else 0),
+            ],
+            stream,
+        )
+        return
+
+    if fwd_name == "WHERE":
+        cond = fwd_ins[0]
+        da, db = grad_map.get(1), grad_map.get(2)
+        suffix = "f32" if dy.dtype == "f32" else "bf16"
+        c_div, c_mod = _bcast_div_mod(cond.shape, dy.shape)
+        fn = ctx.get_csrc_fn(_EXTRA_SRC, f"mt_where_bwd_{suffix}")
+        drv.launch(
+            fn, (_vec_blocks(n, dy.dtype), 1, 1), (256, 1, 1),
+            [
+                c_ptr(dy.ptr), c_ptr(cond.ptr), c_i32(1 if cond.dtype == "f32" else 0),
+                c_ptr(da.ptr if da is not None else 0),
+                c_ptr(db.ptr if db is not None else 0),
+                c_i64(n), c_i64(c_div), c_i64(c_mod),
+            ],
+            stream,
+        )
+        return
+
+    if fwd_name == "DROPOUT":
+        p = float(node.attrs.get("p", 0.1))
+        inv_keep = 1.0 / (1.0 - p)
+        salt = int(node.attrs.get("dropout_salt", 1))
+        rng = ctx.get_rng_state()
+        suffix = "f32" if dy.dtype == "f32" else "bf16"
+        fn = ctx.get_csrc_fn(_EXTRA_SRC, f"mt_dropout_bwd_{suffix}")
+        drv.launch(
+            fn, (_vec_blocks(n, dy.dtype), 1, 1), (256, 1, 1),
+            [c_ptr(dy.ptr), c_ptr(outs[0].ptr), c_ptr(rng.ptr), c_u32(salt), c_f32(p), c_f32(inv_keep), c_i64(n)],
+            stream,
+        )
+        return
+
+    if fwd_name in _ACT_NAME_MODES:
+        if fwd_name == "POW":
+            p1, p2 = float(node.attrs.get("exp", 2.0)), 0.0
+        elif fwd_name == "CLAMP":
+            p1, p2 = float(node.attrs.get("min", -1e9)), float(node.attrs.get("max", 1e9))
+        else:
+            p1, p2 = 0.0, 0.0
+        fn = ctx.get_csrc_fn(_UNARY_SRC, "mt_unary_act_bwd_f32" if dy.dtype == "f32" else "mt_unary_act_bwd")
+        drv.launch(
+            fn, (_vec_blocks(n, dy.dtype), 1, 1), (256, 1, 1),
+            [c_ptr(dy.ptr), c_ptr(fwd_ins[0].ptr), c_ptr(outs[0].ptr), c_i64(n), c_i32(_ACT_NAME_MODES[fwd_name]), c_f32(p1), c_f32(p2)],
             stream,
         )
         return
