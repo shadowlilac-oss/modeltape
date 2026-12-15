@@ -7,25 +7,29 @@ non-grad `model.buffers()` (e.g. MoE `b_rtr`), and full `QAdafactor` / `QSOAP` i
 from __future__ import annotations
 
 import copy
+import os
+import shutil
 import struct
+import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 from modeltape.runtime.cuda_driver import CudaDriver
-from modeltape.runtime.safetensors_io import MT_TO_ST_DTYPE, SafeTensors
+from modeltape.runtime.safetensors_io import MT_TO_ST_DTYPE, SafeTensors, ShardedSafeTensorsWriter
 from modeltape.runtime.tensor import GpuTensor
 from modeltape.train.checkpoint.format import (
     CKPT_FORMAT_VERSION,
-    CheckpointSnapshot,
-    TensorBlob,
+    StagedCheckpoint,
     capture_rng_state,
     from_json_safe,
     to_json_safe,
 )
 
 _RAW_DTYPES = ("bf16", "f32", "f16", "i32", "i64", "u8")
+_PACKED_MASTER_DTYPES = ("fp4", "mxfp4", "fp6", "fp8", "mxfp8")
+_STREAM_CHUNK_BYTES = 16 * 1024 * 1024  # Single 16 MiB reusable D2H staging buffer (zero unified-RAM blowup)
 _OPT_TENSOR_FIELDS: tuple[str, ...] = (
     "m_data", "m_scale",
     "v_row", "v_col", "v_row_mean",
@@ -45,10 +49,40 @@ _OPT_HPARAM_ATTRS: tuple[str, ...] = (
 )
 
 
-def _capture_model_section(
-    model: Any, drv: CudaDriver
-) -> tuple[list[TensorBlob], dict[str, Any], dict[int, str]]:
-    blobs: list[TensorBlob] = []
+def _iter_gpu_into_scratch(
+    drv: CudaDriver, ptr: int, nbytes: int, scratch: bytearray
+) -> Iterator[memoryview]:
+    """Stream GPU bytes in fixed-size chunks reusing a single host `bytearray` (O(1) host RAM)."""
+    if nbytes <= 0:
+        return
+    cap = len(scratch)
+    mv = memoryview(scratch)
+    off = 0
+    while off < nbytes:
+        n = min(cap, nbytes - off)
+        drv.memcpy_d2h_into(ptr + off, scratch, n)
+        yield mv[:n]
+        off += n
+
+
+def _stream_gpu_tensor(
+    writer: ShardedSafeTensorsWriter,
+    key: str,
+    st_dtype: str,
+    shape: tuple[int, ...],
+    gt: GpuTensor,
+    drv: CudaDriver,
+    scratch: bytearray,
+) -> None:
+    writer.write_chunks(key, st_dtype, shape, gt.nbytes, _iter_gpu_into_scratch(drv, gt.ptr, gt.nbytes, scratch))
+
+
+def _stream_model_section(
+    model: Any,
+    drv: CudaDriver,
+    writer: ShardedSafeTensorsWriter,
+    scratch: bytearray,
+) -> tuple[dict[str, Any], dict[int, str]]:
     manifest: dict[str, Any] = {}
     id_to_pname: dict[int, str] = {}
 
@@ -57,11 +91,12 @@ def _capture_model_section(
         t: GpuTensor = model.executor.params[pname]
         id_to_pname[id(t)] = pname
 
+        master_dt = str(t.master_dtype or t.dtype)
         entry: dict[str, Any] = {
             "shape": list(t.shape),
             "ir_dtype": p_ir.dtype,
             "dtype": t.dtype,
-            "master_dtype": t.master_dtype or t.dtype,
+            "master_dtype": master_dt,
             "requires_grad": bool(p_ir.requires_grad),
             "is_buffer": not p_ir.requires_grad,
             "tensor_scale": float(t.tensor_scale),
@@ -79,9 +114,9 @@ def _capture_model_section(
             qd_key = f"{pname}.__qdata"
             qs_key = f"{pname}.__qscale"
             ts_key = f"{pname}.__tscale"
-            blobs.append(TensorBlob(qd_key, "U8", t.q_data.shape, drv.memcpy_d2h(t.q_data.ptr, t.q_data.nbytes)))
-            blobs.append(TensorBlob(qs_key, "U8", t.q_scale.shape, drv.memcpy_d2h(t.q_scale.ptr, t.q_scale.nbytes)))
-            blobs.append(TensorBlob(ts_key, "F32", (1,), struct.pack("<f", float(t.tensor_scale))))
+            _stream_gpu_tensor(writer, qd_key, "U8", t.q_data.shape, t.q_data, drv, scratch)
+            _stream_gpu_tensor(writer, qs_key, "U8", t.q_scale.shape, t.q_scale, drv, scratch)
+            writer.write_bytes(ts_key, "F32", (1,), struct.pack("<f", float(t.tensor_scale)))
             entry.update({
                 "qdata_key": qd_key,
                 "qscale_key": qs_key,
@@ -91,9 +126,16 @@ def _capture_model_section(
                 "has_packed": True,
             })
 
-        has_raw = bool(t.ptr) and (t.dtype in _RAW_DTYPES) and (not has_packed or t.ptr != t.q_data.ptr)  # type: ignore[union-attr]
+        # Skip redundant BF16 compute mirror when a packed quantized master already owns the canonical weight
+        skip_raw_mirror = has_packed and (t.dtype == "bf16") and (master_dt in _PACKED_MASTER_DTYPES)
+        has_raw = (
+            (not skip_raw_mirror)
+            and bool(t.ptr)
+            and (t.dtype in _RAW_DTYPES)
+            and (not has_packed or t.ptr != t.q_data.ptr)  # type: ignore[union-attr]
+        )
         if has_raw:
-            blobs.append(TensorBlob(pname, MT_TO_ST_DTYPE[t.dtype], t.shape, drv.memcpy_d2h(t.ptr, t.nbytes)))
+            _stream_gpu_tensor(writer, pname, MT_TO_ST_DTYPE[t.dtype], t.shape, t, drv, scratch)
             entry["raw_key"] = pname
             entry["has_raw"] = True
         else:
@@ -101,20 +143,24 @@ def _capture_model_section(
         entry["storage"] = "packed" if (has_packed and not has_raw) else ("packed+raw" if has_packed else "raw")
         manifest[pname] = entry
 
-    return blobs, manifest, id_to_pname
+    return manifest, id_to_pname
 
 
-def _capture_optimizer_section(
-    optimizer: Any, id_to_pname: dict[int, str], drv: CudaDriver
-) -> tuple[list[TensorBlob], dict[str, Any] | None]:
+def _stream_optimizer_section(
+    optimizer: Any,
+    id_to_pname: dict[int, str],
+    drv: CudaDriver,
+    writer: ShardedSafeTensorsWriter,
+    scratch: bytearray,
+) -> dict[str, Any] | None:
     if optimizer is None:
-        return [], None
+        return None
 
     opt_state_map = getattr(optimizer, "_state", None)
     if not isinstance(opt_state_map, dict):
         if hasattr(optimizer, "state_dict") and callable(optimizer.state_dict):
-            return [], {"kind": "generic", "state_dict": to_json_safe(optimizer.state_dict())}
-        return [], None
+            return {"kind": "generic", "state_dict": to_json_safe(optimizer.state_dict())}
+        return None
 
     hparams: dict[str, Any] = {
         "type": type(optimizer).__name__,
@@ -126,7 +172,6 @@ def _capture_optimizer_section(
         if hasattr(optimizer, attr):
             hparams[attr] = to_json_safe(getattr(optimizer, attr))
 
-    blobs: list[TensorBlob] = []
     param_entries: dict[str, Any] = {}
     for p_idx, p in enumerate(optimizer.params):
         st = opt_state_map.get(id(p))
@@ -148,15 +193,15 @@ def _capture_optimizer_section(
             if st_dt is None:
                 raise ValueError(f"Unsupported optimizer tensor dtype {gt.dtype!r} for {pname}.{tf}")
             key = f"{pname}.{tf}"
-            blobs.append(TensorBlob(key, st_dt, gt.shape, drv.memcpy_d2h(gt.ptr, gt.nbytes)))
+            _stream_gpu_tensor(writer, key, st_dt, gt.shape, gt, drv, scratch)
             tensors_meta[tf] = {"key": key, "dtype": gt.dtype, "shape": list(gt.shape)}
 
         param_entries[pname] = {"scalars": scalars, "tensors": tensors_meta}
 
-    return blobs, {"kind": "gpu_state", "hparams": hparams, "params": param_entries}
+    return {"kind": "gpu_state", "hparams": hparams, "params": param_entries}
 
 
-def snapshot_training_state(
+def stage_training_state(
     ckpt_dir: str | Path,
     *,
     model: Any,
@@ -167,51 +212,84 @@ def snapshot_training_state(
     rng: Any = None,
     extra: Mapping[str, Any] | None = None,
     max_shard_bytes: int = 5 * 1024 * 1024 * 1024,
-) -> CheckpointSnapshot:
-    """Capture a coherent, immutable host snapshot of all GPU & Python training state."""
+) -> StagedCheckpoint:
+    """Stream all live GPU model & optimizer tensors directly to NVMe `.body` shards (<= 16 MiB host RAM)."""
     if model.executor is None:
         raise RuntimeError("Cannot checkpoint a compile_only Model")
 
-    drv = CudaDriver.get()
-    drv.ctx_sync()
+    dst_dir = Path(ckpt_dir)
+    dst_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = dst_dir.parent / f".{dst_dir.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
 
-    model_blobs, model_manifest, id_to_pname = _capture_model_section(model, drv)
-    optim_blobs, optim_manifest = _capture_optimizer_section(optimizer, id_to_pname, drv)
+    shard_lim = max(1, int(max_shard_bytes))
+    model_writer: ShardedSafeTensorsWriter | None = None
+    optim_writer: ShardedSafeTensorsWriter | None = None
 
-    sched_manifest: Any = None
-    if scheduler is not None:
-        if isinstance(scheduler, Mapping):
-            sched_manifest = {
-                "kind": "dict",
-                "items": {str(k): to_json_safe(v.state_dict()) for k, v in scheduler.items()},
-            }
-        else:
-            sched_manifest = {"kind": "single", "state_dict": to_json_safe(scheduler.state_dict())}
+    try:
+        drv = CudaDriver.get()
+        drv.ctx_sync()
+        scratch = bytearray(_STREAM_CHUNK_BYTES)
 
-    dl_state: Any = None
-    if dataloader is not None and hasattr(dataloader, "state_dict"):
-        dl_state = to_json_safe(copy.deepcopy(dataloader.state_dict()))
+        model_writer = ShardedSafeTensorsWriter(
+            tmp_dir / "model",
+            max_shard_bytes=shard_lim,
+            metadata={"format": "modeltape_checkpoint", "section": "model"},
+        )
+        model_manifest, id_to_pname = _stream_model_section(model, drv, model_writer, scratch)
+        model_writer._close_current_fd()
 
-    eff_step = int(step) if step is not None else int(getattr(optimizer, "step_count", 0))
-    train_state: dict[str, Any] = {
-        "format_version": CKPT_FORMAT_VERSION,
-        "saved_at_wall_time": time.time(),
-        "step": eff_step,
-        "model_params": model_manifest,
-        "optimizer": optim_manifest,
-        "scheduler": sched_manifest,
-        "dataloader": dl_state,
-        "rng": capture_rng_state(rng=rng),
-        "extra": to_json_safe(dict(extra)) if extra else {},
-    }
+        optim_writer = ShardedSafeTensorsWriter(
+            tmp_dir / "optimizer",
+            max_shard_bytes=shard_lim,
+            metadata={"format": "modeltape_checkpoint", "section": "optimizer"},
+        )
+        optim_manifest = _stream_optimizer_section(optimizer, id_to_pname, drv, optim_writer, scratch)
+        optim_writer._close_current_fd()
+        del scratch
 
-    return CheckpointSnapshot(
-        ckpt_dir=Path(ckpt_dir),
-        model_blobs=model_blobs,
-        optim_blobs=optim_blobs,
-        train_state=train_state,
-        max_shard_bytes=max(1, int(max_shard_bytes)),
-    )
+        sched_manifest: Any = None
+        if scheduler is not None:
+            if isinstance(scheduler, Mapping):
+                sched_manifest = {
+                    "kind": "dict",
+                    "items": {str(k): to_json_safe(v.state_dict()) for k, v in scheduler.items()},
+                }
+            else:
+                sched_manifest = {"kind": "single", "state_dict": to_json_safe(scheduler.state_dict())}
+
+        dl_state: Any = None
+        if dataloader is not None and hasattr(dataloader, "state_dict"):
+            dl_state = to_json_safe(copy.deepcopy(dataloader.state_dict()))
+
+        eff_step = int(step) if step is not None else int(getattr(optimizer, "step_count", 0))
+        train_state: dict[str, Any] = {
+            "format_version": CKPT_FORMAT_VERSION,
+            "saved_at_wall_time": time.time(),
+            "step": eff_step,
+            "model_params": model_manifest,
+            "optimizer": optim_manifest,
+            "scheduler": sched_manifest,
+            "dataloader": dl_state,
+            "rng": capture_rng_state(rng=rng),
+            "extra": to_json_safe(dict(extra)) if extra else {},
+        }
+        return StagedCheckpoint(
+            ckpt_dir=dst_dir,
+            tmp_dir=tmp_dir,
+            model_writer=model_writer,
+            optim_writer=optim_writer,
+            train_state=train_state,
+        )
+    except Exception:
+        if model_writer is not None:
+            model_writer.abort()
+        if optim_writer is not None:
+            optim_writer.abort()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
 
 
 def _copy_slice_into_gpu(sl: Any, dst: GpuTensor, drv: CudaDriver) -> None:
@@ -294,6 +372,13 @@ def restore_model_state(
                     dst.ptr = dst.q_data.ptr
                     dst.owns_memory = False
                     dst.dtype = dst.master_dtype
+                    if dst.master_dtype in _PACKED_MASTER_DTYPES and p_ir.dtype == "bf16":
+                        from modeltape.runtime.weight_loader import dequant_param_to_bf16_gpu
+
+                        stream = model.executor.streams[next(iter(model.executor.streams))]
+                        dequant_param_to_bf16_gpu(
+                            drv, dst, stream, strict_spills=model.executor.ctx.strict_spills
+                        )
                     ptrs_changed = True
 
             if has_raw:

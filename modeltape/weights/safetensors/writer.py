@@ -50,10 +50,25 @@ class ShardedSafeTensorsWriter:
         self._shards: list[_PendingShard] = []
         self._cur_fd: int = -1
         self._cur_shard: _PendingShard | None = None
+        self._dirty_bytes: int = 0
+        self._evict_mark: int = 0
         self._written_keys: set[str] = set()
         self.total_bytes: int = 0
         self.written_files: list[Path] = []
         self._finalized = False
+
+    @staticmethod
+    def _flush_and_evict(fd: int, start: int, length: int) -> None:
+        if fd < 0 or length <= 0:
+            return
+        try:
+            if hasattr(os, "fdatasync"):
+                os.fdatasync(fd)
+            else:
+                os.fsync(fd)
+        except OSError:
+            pass
+        evict_page_cache(fd, None, start, length)
 
     def _open_new_shard(self) -> None:
         self._close_current_fd()
@@ -64,17 +79,21 @@ class ShardedSafeTensorsWriter:
             flags |= os.O_BINARY  # type: ignore[attr-defined]
         self._cur_fd = os.open(str(body_path), flags, 0o644)
         self._cur_shard = _PendingShard(idx=idx, body_path=body_path, entries={}, body_bytes=0)
+        self._dirty_bytes = 0
+        self._evict_mark = 0
         self._shards.append(self._cur_shard)
 
     def _close_current_fd(self) -> None:
         if self._cur_fd >= 0:
             try:
                 if self._cur_shard is not None and self._cur_shard.body_bytes > 0:
-                    evict_page_cache(self._cur_fd, None, 0, self._cur_shard.body_bytes)
+                    self._flush_and_evict(self._cur_fd, 0, self._cur_shard.body_bytes)
                 os.close(self._cur_fd)
             except Exception:
                 pass
             self._cur_fd = -1
+            self._dirty_bytes = 0
+            self._evict_mark = 0
 
     def _ensure_shard_for(self, nbytes: int) -> _PendingShard:
         if self._cur_shard is None:
@@ -94,7 +113,7 @@ class ShardedSafeTensorsWriter:
         st_dtype: str,
         shape: tuple[int, ...],
         nbytes: int,
-        chunks: Iterable[bytes],
+        chunks: Iterable[bytes | bytearray | memoryview],
     ) -> None:
         if key in self._written_keys:
             raise ValueError(f"Duplicate safetensors export key {key!r}")
@@ -114,7 +133,13 @@ class ShardedSafeTensorsWriter:
                 if w <= 0:
                     raise OSError("Short write in ShardedSafeTensorsWriter")
                 pos += w
-            written_total += len(chunk)
+            written_total += len(mv)
+            self._dirty_bytes += len(mv)
+            if self._dirty_bytes >= 256 * 1024 * 1024:
+                cur_end = start + written_total
+                self._flush_and_evict(self._cur_fd, self._evict_mark, cur_end - self._evict_mark)
+                self._evict_mark = cur_end
+                self._dirty_bytes = 0
         if written_total != nbytes:
             raise ValueError(f"Export byte count mismatch for {key!r}: wrote {written_total}, expected {nbytes}")
         if written_total > 0:
@@ -170,21 +195,28 @@ class ShardedSafeTensorsWriter:
                         in_fd = in_f.fileno()
                         out_fd = out_f.fileno()
                         sent = 0
+                        dirty_out = 0
+                        evict_out = 0
                         while sent < sh.body_bytes:
                             step = min(16 * 1024 * 1024, sh.body_bytes - sent)
                             n = os.sendfile(out_fd, in_fd, sent, step)
                             if n <= 0:
                                 break
                             evict_page_cache(in_fd, None, sent, n)
-                            evict_page_cache(out_fd, None, 8 + len(hdr_bytes) + sent, n)
                             sent += n
+                            dirty_out += n
+                            if dirty_out >= 256 * 1024 * 1024:
+                                cur_off = 8 + len(hdr_bytes) + sent
+                                self._flush_and_evict(out_fd, evict_out, cur_off - evict_out)
+                                evict_out = cur_off
+                                dirty_out = 0
                         if sent < sh.body_bytes:
                             in_f.seek(sent)
                             shutil.copyfileobj(in_f, out_f, length=16 * 1024 * 1024)
                     else:
                         shutil.copyfileobj(in_f, out_f, length=16 * 1024 * 1024)
                 out_f.flush()
-                evict_page_cache(out_f.fileno(), None, 0, 8 + len(hdr_bytes) + sh.body_bytes)
+                self._flush_and_evict(out_f.fileno(), 0, 8 + len(hdr_bytes) + sh.body_bytes)
 
             os.replace(str(tmp_final), str(final_path))
             try:

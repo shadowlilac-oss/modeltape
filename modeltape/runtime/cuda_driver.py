@@ -127,6 +127,12 @@ class CudaDriver:
         self._check(self.lib.cuMemcpyDtoH_v2(ctypes.byref(buf), src_ptr, nbytes), "cuMemcpyDtoH")
         return buf.raw
 
+    def memcpy_d2h_into(self, src_ptr: int, dst_buf: bytearray, nbytes: int) -> None:
+        if nbytes <= 0:
+            return
+        c_buf = (ctypes.c_char * nbytes).from_buffer(dst_buf)
+        self._check(self.lib.cuMemcpyDtoH_v2(ctypes.byref(c_buf), src_ptr, nbytes), "cuMemcpyDtoH")
+
     def memcpy_d2d_async(self, dst_ptr: int, src_ptr: int, nbytes: int, stream: ctypes.c_void_p) -> None:
         if nbytes <= 0 or dst_ptr == src_ptr:
             return
