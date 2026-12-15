@@ -129,15 +129,19 @@ def fuse_macro_patterns(graph: IRGraph, *, enable_hire_ce: bool = True) -> IRGra
                 if (
                     pq and pk
                     and pq.op == OpKind.RMSNORM and pk.op == OpKind.RMSNORM
+                    and pq.attrs.get("w_offset", 0.0) == pk.attrs.get("w_offset", 0.0)
                     and len(cons.get(qn.id, [])) == 1 and len(cons.get(kn.id, [])) == 1
                     and pq.recompute_group == nd.recompute_group and pk.recompute_group == nd.recompute_group
                 ):
+                    qkr_attrs = {**nd.attrs, "eps": pq.attrs.get("eps", 1e-6)}
+                    if "w_offset" in pq.attrs:
+                        qkr_attrs["w_offset"] = pq.attrs["w_offset"]
                     fused = Node(
                         id=nd.id,
                         op=OpKind.QK_NORM_ROPE,
                         inputs=(pq.inputs[0], pk.inputs[0], pq.inputs[1], pk.inputs[1], pos),
                         outputs=nd.outputs,
-                        attrs={**nd.attrs, "eps": pq.attrs.get("eps", 1e-6)},
+                        attrs=qkr_attrs,
                         stream=nd.stream,
                         recompute_group=nd.recompute_group,
                         stage=nd.stage,
