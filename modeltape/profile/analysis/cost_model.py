@@ -138,7 +138,8 @@ def _op_category(op: OpKind) -> str:
         return "Norm / RoPE"
     if op in (
         OpKind.EMBED, OpKind.BWD_EMBED, OpKind.ENGRAM, OpKind.BWD_ENGRAM,
-        OpKind.PLE, OpKind.BWD_PLE, OpKind.MHC, OpKind.BWD_MHC, OpKind.ATTN_RES, OpKind.BWD_ATTN_RES,
+        OpKind.PLE, OpKind.BWD_PLE, OpKind.MHC, OpKind.BWD_MHC,
+        OpKind.ATTN_RES, OpKind.BWD_ATTN_RES, OpKind.DCA_MIX, OpKind.BWD_DCA_MIX,
     ):
         return "Memory / Embed"
     if op in COLLECTIVE_OPS:

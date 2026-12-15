@@ -220,7 +220,12 @@ def eval_expr(lowerer: Any, expr: Expr, env: dict[str, Any]) -> Any:
     if isinstance(expr, Index):
         obj = eval_expr(lowerer, expr.obj, env)
         if isinstance(obj, (list, tuple)):
-            idx = int(lowerer.eval_const(expr.indices[0], env))
+            ix0 = expr.indices[0]
+            if isinstance(ix0, SliceExpr):
+                s0 = None if ix0.start is None else int(lowerer.eval_const(ix0.start, env))
+                s1 = None if ix0.stop is None else int(lowerer.eval_const(ix0.stop, env))
+                return obj[s0:s1]
+            idx = int(lowerer.eval_const(ix0, env))
             return obj[idx]
         if isinstance(obj, Value):
             slices = []

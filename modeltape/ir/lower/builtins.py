@@ -100,6 +100,28 @@ def _emit_multi_output_builtin(
         ]
         return lowerer.graph.emit(op, in_vals, out_specs, attrs, recompute_group=recomp, stage=stage).outputs
 
+    if op == OpKind.DCA_MIX:
+        K = int(attrs.get("_list_arg_0", 1))
+        if len(in_vals) != K + 2:
+            raise LowerError(f"dca_mix(hist, w, b) expects K={K} history tensors + (w, b), got {len(in_vals)} tensors")
+        w_val, b_val = in_vals[K], in_vals[K + 1]
+        if len(w_val.shape) == 2:
+            M = int(w_val.shape[0])
+        elif len(b_val.shape) == 2:
+            M = int(b_val.shape[0])
+        elif attrs.get("_dca_name") == "dca_mix3":
+            M = 3
+        else:
+            M = 1
+        attrs["dca_k"] = K
+        attrs["dca_heads"] = M
+        attrs["dca_head_counts"] = [M]
+        dt = in_vals[0].dtype
+        if M > 1 or attrs.get("_dca_name") == "dca_mix3":
+            out_specs = [(f"dca_{m}", (), dt) for m in range(M)]
+            return lowerer.graph.emit(op, in_vals, out_specs, attrs, recompute_group=recomp, stage=stage).outputs
+        return None
+
     return None
 
 
@@ -113,6 +135,8 @@ def emit_builtin(
     """Lower a built-in .tape op call into one SSA IR Node."""
     op = BUILTIN_CALL_MAP[name]
     in_vals, attrs, pos_eval, kw_tensor_keys = _split_builtin_args(lowerer, args, kwargs, env)
+    if op == OpKind.DCA_MIX:
+        attrs["_dca_name"] = name
 
     multi = _emit_multi_output_builtin(lowerer, op, in_vals, attrs)
     if multi is not None:

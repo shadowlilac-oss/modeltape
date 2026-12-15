@@ -77,6 +77,7 @@ _CE_OPS = {OpKind.CE, OpKind.BWD_CE, OpKind.HIRE_CE, OpKind.BWD_HIRE_CE}
 _MEM_OPS = {
     OpKind.MHC, OpKind.BWD_MHC,
     OpKind.ATTN_RES, OpKind.BWD_ATTN_RES,
+    OpKind.DCA_MIX, OpKind.BWD_DCA_MIX,
     OpKind.PLE, OpKind.BWD_PLE,
     OpKind.ENGRAM, OpKind.BWD_ENGRAM,
 }
