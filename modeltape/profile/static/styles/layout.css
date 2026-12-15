@@ -257,12 +257,12 @@
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 12px 16px 24px;
+  padding: 18px 24px 36px;
   background: var(--mat-sys-background);
 }
 
 .main-view.full-bleed {
-  padding: 10px 14px 14px;
+  padding: 14px 18px 18px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -273,31 +273,31 @@
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 10px;
-  min-height: 28px;
+  gap: 10px;
+  margin-bottom: 16px;
+  min-height: 30px;
 }
 
 .view-title {
   font-family: var(--font-brand);
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
   margin: 0;
   color: var(--mat-sys-on-surface);
 }
 
 .view-meta {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--mat-sys-on-surface-variant);
-  margin-left: 8px;
+  margin-left: 10px;
   font-weight: 400;
 }
 
 .panel {
   background: var(--mat-sys-surface);
   border: 1px solid var(--mat-sys-outline-variant);
-  border-radius: 4px;
-  padding: 10px 12px;
+  border-radius: 6px;
+  padding: 16px 18px;
   min-width: 0;
 }
 
@@ -305,19 +305,19 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 8px;
+  gap: 10px;
+  margin-bottom: 12px;
 }
 
 .panel-title {
   font-family: var(--font-brand);
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 600;
   color: var(--mat-sys-on-surface);
   margin: 0;
 }
 
 .panel-meta {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--mat-sys-on-surface-variant);
 }

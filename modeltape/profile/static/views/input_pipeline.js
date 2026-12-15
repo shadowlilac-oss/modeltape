@@ -15,98 +15,94 @@ export function renderInputPipeline(container, data) {
 
   container.classList.remove('full-bleed');
   container.innerHTML = `
-    <div class="view-bar">
-      <div>
-        <span class="view-title">Input Pipeline</span>
-        <span class="view-meta mono">${escHtml(data.source_kind || 'dataset')} &middot; ${graceWorkers} threads</span>
-      </div>
-    </div>
-
-    <section class="metric-strip metric-strip-4">
-      <div class="metric-cell">
-        <div class="metric-k">Packing</div>
-        <div class="metric-v">${packPct.toFixed(2)}<span class="unit">%</span></div>
-        <div class="metric-sub">loss density ${lossPct.toFixed(1)}% · ${Number(data.avg_docs_per_batch || 1).toFixed(1)} docs/step</div>
-      </div>
-      <div class="metric-cell">
-        <div class="metric-k">Tokenize</div>
-        <div class="metric-v">${tokRate > 0 ? fmtNum(tokRate) : 'pre-tok'} <span class="unit">${tokRate > 0 ? 'tok/s' : ''}</span></div>
-        <div class="metric-sub">${data.rust_tokenizer ? 'rust fast' : 'stream'} · ${graceWorkers} threads</div>
-      </div>
-      <div class="metric-cell">
-        <div class="metric-k">Prefetch Ring</div>
-        <div class="metric-v">${ringDepth} <span class="unit">/ ${ringSlots} slots</span></div>
-        <div class="metric-sub">pinned ${data.pinned_memory ? 'on' : 'off'} · fadvise ${fmtBytes(data.fadvise_bytes_evicted || 0)}</div>
-      </div>
-      <div class="metric-cell">
-        <div class="metric-k">Host Wait</div>
-        <div class="metric-v">${fmtMs(waitMs)}</div>
-        <div class="metric-sub">${stallPct.toFixed(2)}% of step</div>
-      </div>
-    </section>
-
-    <div class="overview-grid">
-      <div class="col-stack">
-        <section class="panel">
-          <div class="panel-header"><h2 class="panel-title">Pipeline Config</h2></div>
-          <table class="kv-table">
-            <tr><td>Source</td><td class="mono">${escHtml(data.source_kind || 'synthetic')}</td></tr>
-            <tr><td>Tokenizer</td><td class="mono">${data.rust_tokenizer ? 'rust encode_batch_fast' : 'pre-tokenized / py'}</td></tr>
-            <tr><td>Workers</td><td class="mono">${graceWorkers}</td></tr>
-            <tr><td>Ring Slots / Prefetch</td><td class="mono">${ringSlots} / ${ringDepth}</td></tr>
-            <tr><td>Max Docs / Batch</td><td class="mono">${data.max_docs || 128}</td></tr>
-            <tr><td>Pinned Memory</td><td class="mono">${data.pinned_memory ? 'yes' : 'no'}</td></tr>
-            <tr><td>FADV Evicted</td><td class="mono">${fmtBytes(data.fadvise_bytes_evicted || 0)} (${data.fadvise_calls || 0})</td></tr>
-          </table>
-        </section>
+    <div class="section-stack">
+      <div class="view-bar" style="margin-bottom:0">
+        <div>
+          <span class="view-title">Input Pipeline</span>
+          <span class="view-meta mono">${escHtml(data.source_kind || 'dataset')} &middot; ${graceWorkers} threads</span>
+        </div>
       </div>
 
-      <div class="col-stack">
-        <section class="panel">
-          <div class="panel-header"><h2 class="panel-title">GPU Active vs Host Wait</h2></div>
-          <div id="ip-stall-chart" style="width:100%;"></div>
-        </section>
+      <section class="metric-strip metric-strip-4" style="margin-bottom:0">
+        <div class="metric-cell">
+          <div class="metric-k">Packing</div>
+          <div class="metric-v">${packPct.toFixed(2)}<span class="unit">%</span></div>
+          <div class="metric-sub">loss density ${lossPct.toFixed(1)}% · ${Number(data.avg_docs_per_batch || 1).toFixed(1)} docs/step</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-k">Tokenize</div>
+          <div class="metric-v">${tokRate > 0 ? fmtNum(tokRate) : 'pre-tok'} <span class="unit">${tokRate > 0 ? 'tok/s' : ''}</span></div>
+          <div class="metric-sub">${data.rust_tokenizer ? 'rust fast' : 'stream'} · ${graceWorkers} threads</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-k">Prefetch Ring</div>
+          <div class="metric-v">${ringDepth} <span class="unit">/ ${ringSlots} slots</span></div>
+          <div class="metric-sub">pinned ${data.pinned_memory ? 'on' : 'off'} · fadvise ${fmtBytes(data.fadvise_bytes_evicted || 0)}</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-k">Host Wait</div>
+          <div class="metric-v">${fmtMs(waitMs)}</div>
+          <div class="metric-sub">${stallPct.toFixed(2)}% of step</div>
+        </div>
+      </section>
 
-        <section class="panel">
-          <div class="panel-header"><h2 class="panel-title">Per-Step Packing</h2></div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
+      <section class="panel">
+        <div class="panel-header"><h2 class="panel-title">GPU Active vs Host Wait</h2></div>
+        <div id="ip-stall-chart" style="width:100%;"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header"><h2 class="panel-title">Per-Step Packing</h2></div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Step</th>
+                <th class="num">Docs</th>
+                <th class="num">Real / Cap Tokens</th>
+                <th class="num">Pack %</th>
+                <th class="num">Loss %</th>
+                <th class="num">Wait</th>
+                <th class="num">Stall %</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${perStep
+                .map(
+                  (s) => `
                 <tr>
-                  <th>Step</th>
-                  <th class="num">Docs</th>
-                  <th class="num">Real / Cap Tokens</th>
-                  <th class="num">Pack %</th>
-                  <th class="num">Loss %</th>
-                  <th class="num">Wait</th>
-                  <th class="num">Stall %</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${perStep
-                  .map(
-                    (s) => `
-                  <tr>
-                    <td class="mono">#${s.step_idx}</td>
-                    <td class="num mono">${s.num_docs}</td>
-                    <td class="num mono">${fmtNum(s.tokens_real)} / ${fmtNum(s.tokens_total)}</td>
-                    <td class="num">
-                      <span class="pct-cell">
-                        <span class="pct-track"><span class="pct-fill" style="width:${s.packing_util_pct}%;background:#188038"></span></span>
-                        <span class="mono">${s.packing_util_pct.toFixed(1)}%</span>
-                      </span>
-                    </td>
-                    <td class="num mono">${s.loss_density_pct.toFixed(1)}%</td>
-                    <td class="num mono">${fmtMs(s.wait_ms)}</td>
-                    <td class="num mono">${s.stall_pct.toFixed(2)}%</td>
-                  </tr>`
-                  )
-                  .join('')}
-              </tbody>
-            </table>
-          </div>
-        </section>
-      </div>
+                  <td class="mono">#${s.step_idx}</td>
+                  <td class="num mono">${s.num_docs}</td>
+                  <td class="num mono">${fmtNum(s.tokens_real)} / ${fmtNum(s.tokens_total)}</td>
+                  <td class="num">
+                    <span class="pct-cell">
+                      <span class="pct-track"><span class="pct-fill" style="width:${s.packing_util_pct}%;background:#188038"></span></span>
+                      <span class="mono">${s.packing_util_pct.toFixed(1)}%</span>
+                    </span>
+                  </td>
+                  <td class="num mono">${s.loss_density_pct.toFixed(1)}%</td>
+                  <td class="num mono">${fmtMs(s.wait_ms)}</td>
+                  <td class="num mono">${s.stall_pct.toFixed(2)}%</td>
+                </tr>`
+                )
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header"><h2 class="panel-title">Pipeline Config</h2></div>
+        <table class="kv-table">
+          <tr><td>Source</td><td class="mono">${escHtml(data.source_kind || 'synthetic')}</td></tr>
+          <tr><td>Tokenizer</td><td class="mono">${data.rust_tokenizer ? 'rust encode_batch_fast' : 'pre-tokenized / py'}</td></tr>
+          <tr><td>Workers</td><td class="mono">${graceWorkers}</td></tr>
+          <tr><td>Ring Slots / Prefetch</td><td class="mono">${ringSlots} / ${ringDepth}</td></tr>
+          <tr><td>Max Docs / Batch</td><td class="mono">${data.max_docs || 128}</td></tr>
+          <tr><td>Pinned Memory</td><td class="mono">${data.pinned_memory ? 'yes' : 'no'}</td></tr>
+          <tr><td>FADV Evicted</td><td class="mono">${fmtBytes(data.fadvise_bytes_evicted || 0)} (${data.fadvise_calls || 0})</td></tr>
+        </table>
+      </section>
     </div>
   `;
 
