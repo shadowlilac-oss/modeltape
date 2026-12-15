@@ -361,13 +361,13 @@ class TestProfilerAndUI(unittest.TestCase):
             t.start()
             try:
                 for tool, expected_text in [
-                    ("overview", "Performance Overview"),
-                    ("op_profile", "Op Profile"),
-                    ("roofline", "GB10 SM121A Roofline Model"),
+                    ("overview", "Step-Time Breakdown"),
+                    ("op_profile", "Scope Hierarchy"),
+                    ("roofline", "Roofline"),
                     ("trace", "Trace Viewer"),
-                    ("memory", "Memory Viewer"),
-                    ("graph", "Model Graph Explorer"),
-                    ("input_pipeline", "Input Pipeline Analyzer"),
+                    ("memory", "Memory Usage"),
+                    ("graph", "Model Graph"),
+                    ("input_pipeline", "Input Pipeline"),
                 ]:
                     url = f"http://127.0.0.1:{port}/?run=llama3_ui&tool={tool}"
                     proc = subprocess.run(

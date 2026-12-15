@@ -1,4 +1,4 @@
-/* Tab 2: Op Profile / Kernel Stats — Collapsible .tape Hierarchy Tree + Sortable Kernel Table + Detail Inspector */
+/* Op Profile: collapsible .tape hierarchy tree, sortable kernel table, and inspector */
 
 import {
   boundBadgeHtml,
@@ -17,8 +17,8 @@ export function renderOpProfile(container, data) {
   const totalMs = data.total_gpu_ms || 0;
 
   const state = {
-    view: 'split', // 'split' | 'tree' | 'table'
-    phase: 'all',  // 'all' | 'fwd' | 'recompute' | 'bwd'
+    view: 'split',
+    phase: 'all',
     search: '',
     scopeFilter: null,
     sortKey: 'time_ms',
@@ -27,7 +27,6 @@ export function renderOpProfile(container, data) {
     selectedOp: flatOps[0] || null,
   };
 
-  // Default expand top 2 levels of tree so user immediately sees layers.0 -> attn / ffn or prelude / core / coda!
   if (treeRoot) {
     state.expanded.add(treeRoot.id);
     (treeRoot.children || []).slice(0, 6).forEach((ch) => state.expanded.add(ch.id));
@@ -35,42 +34,33 @@ export function renderOpProfile(container, data) {
 
   container.classList.remove('full-bleed');
   container.innerHTML = `
-    <div class="page-header">
+    <div class="view-bar">
       <div>
-        <h1 class="page-title">Op Profile &amp; SM121A Kernel Stats</h1>
-        <p class="page-subtitle">Collapsible .tape block hierarchy &amp; per-kernel TFLOPS, GB/s, registers, 0-spill gate, SMEM &amp; boundness</p>
+        <span class="view-title">Op Profile</span>
+        <span class="view-meta mono">${fmtMs(totalMs)} &middot; ${flatOps.length} ops</span>
       </div>
       <div class="toolbar-group">
-        <span class="chip chip-hw mono">Total GPU: ${fmtMs(totalMs)}</span>
-        <span class="chip chip-mode mono">${flatOps.length} kernels</span>
-      </div>
-    </div>
-
-    <div class="toolbar-row">
-      <div class="toolbar-group">
-        <div class="pill-group" id="op-phase-pills">
-          <button class="pill-btn active" data-phase="all">All Phases</button>
-          <button class="pill-btn" data-phase="fwd">Forward</button>
-          <button class="pill-btn" data-phase="recompute">@recompute</button>
-          <button class="pill-btn" data-phase="bwd">Backward</button>
+        <div class="seg-group" id="op-phase-pills">
+          <button class="seg-btn active" data-phase="all">All</button>
+          <button class="seg-btn" data-phase="fwd">Fwd</button>
+          <button class="seg-btn" data-phase="recompute">@rc</button>
+          <button class="seg-btn" data-phase="bwd">Bwd</button>
         </div>
-        <div class="pill-group" id="op-view-pills">
-          <button class="pill-btn active" data-view="split">Hierarchy + Table</button>
-          <button class="pill-btn" data-view="tree">Tree Only</button>
-          <button class="pill-btn" data-view="table">Table Only</button>
+        <div class="seg-group" id="op-view-pills">
+          <button class="seg-btn active" data-view="split">Split</button>
+          <button class="seg-btn" data-view="tree">Tree</button>
+          <button class="seg-btn" data-view="table">Table</button>
         </div>
-      </div>
-      <div class="toolbar-group">
-        <input type="search" id="op-search" class="search-input" placeholder="Filter op, scope, kernel…">
-        <button class="btn" id="btn-tree-expand">Expand All</button>
+        <input type="search" id="op-search" class="search-input" placeholder="Filter op / scope / kernel">
+        <button class="btn" id="btn-tree-expand">Expand</button>
         <button class="btn" id="btn-tree-collapse">Collapse</button>
-        <button class="btn" id="btn-clear-scope" hidden>Clear Scope Filter</button>
+        <button class="btn" id="btn-clear-scope" hidden>Clear scope</button>
       </div>
     </div>
 
     <div class="split-with-inspector">
       <div class="col-stack" id="op-main-col"></div>
-      <aside class="card inspector-card" id="op-inspector"></aside>
+      <aside class="panel inspector-panel" id="op-inspector"></aside>
     </div>
   `;
 
@@ -111,11 +101,11 @@ export function renderOpProfile(container, data) {
     const isSel = state.scopeFilter === node.id;
     let html = `
       <div class="tree-row ${isSel ? 'selected' : ''}" data-tree-id="${escHtml(node.id)}" data-has-ch="${hasChildren ? '1' : '0'}">
-        <div class="tree-name-cell" style="padding-left:${depth * 18}px">
+        <div class="tree-name-cell" style="padding-left:${depth * 16}px">
           <span class="tree-caret">${hasChildren ? (isExp ? '&#9662;' : '&#9656;') : '&bull;'}</span>
           <span class="tree-label">${escHtml(node.name)}</span>
-          <span class="tree-count mono">(${node.op_count} ops)</span>
-          ${node.recompute_ms > 0 ? `<span class="badge badge-recompute">@rc</span>` : ''}
+          <span class="tree-count mono">(${node.op_count})</span>
+          ${node.recompute_ms > 0 ? `<span class="tag-warn">@rc</span>` : ''}
         </div>
         <div class="pct-cell">
           <span class="pct-track"><span class="pct-fill" style="width:${Math.min(100, node.pct_time)}%"></span></span>
@@ -137,46 +127,42 @@ export function renderOpProfile(container, data) {
   function renderInspector() {
     const op = state.selectedOp;
     if (!op) {
-      inspector.innerHTML = `<div class="empty-state" style="min-height:160px">Click any op row to inspect kernel details</div>`;
+      inspector.innerHTML = `<div class="empty-state" style="min-height:120px">No op selected</div>`;
       return;
     }
     inspector.innerHTML = `
-      <div class="card-header" style="margin-bottom:8px">
-        <h3 class="card-title" style="word-break:break-word">${escHtml(op.name)}</h3>
+      <div class="panel-header" style="margin-bottom:4px">
+        <h3 class="panel-title" style="word-break:break-word">${escHtml(op.name)}</h3>
         ${phaseBadgeHtml(op.phase)}
       </div>
-      <div class="mono" style="font-size:11px;color:var(--mat-sys-on-surface-variant);margin-bottom:10px;word-break:break-all">${escHtml(op.scope)}</div>
-      <div class="toolbar-group" style="margin-bottom:12px">
-        ${precisionBadgeHtml(op.precision)}
-        ${spillBadgeHtml(op.spills)}
-        ${boundBadgeHtml(op.boundness)}
-      </div>
+      <div class="mono" style="font-size:11px;color:var(--mat-sys-on-surface-variant);margin-bottom:8px;word-break:break-all">${escHtml(op.scope)}</div>
       <table class="kv-table">
-        <tr><td>Kernel Symbol</td><td class="mono" style="font-size:11px">${escHtml(op.kernel)}</td></tr>
-        <tr><td>SASS Class</td><td class="mono">${escHtml(op.sass_class)}</td></tr>
-        <tr><td>GPU Time</td><td class="mono">${fmtMs(op.time_ms)} (${op.pct_time.toFixed(2)}%)</td></tr>
-        <tr><td>Achieved Perf</td><td class="mono">${op.tflops.toFixed(2)} TFLOPS</td></tr>
-        <tr><td>Memory BW</td><td class="mono">${op.gbps.toFixed(1)} GB/s</td></tr>
-        <tr><td>Arith. Intensity</td><td class="mono">${op.ai.toFixed(1)} FLOP/B</td></tr>
-        <tr><td>Roofline Eff.</td><td class="mono">${op.roofline_eff_pct.toFixed(1)}%</td></tr>
-        <tr><td>FLOPs</td><td class="mono">${fmtFlops(op.flops)}</td></tr>
-        <tr><td>Traffic</td><td class="mono">${fmtBytes(op.bytes)}</td></tr>
-        <tr><td>Registers / SMEM</td><td class="mono">${op.regs} regs &middot; ${op.smem_kb} KB</td></tr>
+        <tr><td>Kernel</td><td class="mono" style="font-size:11px">${escHtml(op.kernel)}</td></tr>
+        <tr><td>SASS</td><td class="mono">${escHtml(op.sass_class)}</td></tr>
+        <tr><td>Precision</td><td>${precisionBadgeHtml(op.precision)}</td></tr>
+        <tr><td>Time</td><td class="mono">${fmtMs(op.time_ms)} (${op.pct_time.toFixed(2)}%)</td></tr>
+        <tr><td>Perf</td><td class="mono">${op.tflops.toFixed(2)} TFLOPS</td></tr>
+        <tr><td>Bandwidth</td><td class="mono">${op.gbps.toFixed(1)} GB/s</td></tr>
+        <tr><td>AI</td><td class="mono">${op.ai.toFixed(1)} FLOP/B</td></tr>
+        <tr><td>Roofline</td><td class="mono">${op.roofline_eff_pct.toFixed(1)}% (${escHtml(op.boundness)})</td></tr>
+        <tr><td>FLOPs / Bytes</td><td class="mono">${fmtFlops(op.flops)} / ${fmtBytes(op.bytes)}</td></tr>
+        <tr><td>Regs / SMEM</td><td class="mono">${op.regs}r / ${op.smem_kb} KB</td></tr>
+        <tr><td>Spills</td><td>${spillBadgeHtml(op.spills)}</td></tr>
         <tr><td>Stream</td><td class="mono">${escHtml(op.stream)}</td></tr>
       </table>
       ${
         op.in_shapes?.length
-          ? `<div style="margin-top:12px">
-               <div class="inspector-stat-label" style="margin-bottom:4px">Inputs</div>
-               ${op.in_shapes.map((s) => `<span class="tensor-pill">${escHtml(s)}</span>`).join('')}
+          ? `<div style="margin-top:8px">
+               <div class="inspector-stat-label">Inputs</div>
+               ${op.in_shapes.map((s) => `<div class="tensor-line">${escHtml(s)}</div>`).join('')}
              </div>`
           : ''
       }
       ${
         op.out_shapes?.length
-          ? `<div style="margin-top:10px">
-               <div class="inspector-stat-label" style="margin-bottom:4px">Outputs</div>
-               ${op.out_shapes.map((s) => `<span class="tensor-pill">${escHtml(s)}</span>`).join('')}
+          ? `<div style="margin-top:6px">
+               <div class="inspector-stat-label">Outputs</div>
+               ${op.out_shapes.map((s) => `<div class="tensor-line">${escHtml(s)}</div>`).join('')}
              </div>`
           : ''
       }
@@ -189,22 +175,19 @@ export function renderOpProfile(container, data) {
     let html = '';
 
     if (state.view === 'split' || state.view === 'tree') {
-      const treeStyle = state.view === 'split' ? 'max-height:285px;overflow-y:auto;padding-right:4px' : '';
+      const treeStyle = state.view === 'split' ? 'max-height:260px;overflow-y:auto' : '';
       html += `
-        <section class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">.tape Block Hierarchy</h2>
-              <span class="card-subtitle">Click arrow to expand/collapse &middot; click row to filter kernel table by block</span>
-            </div>
-            ${state.scopeFilter ? `<span class="chip chip-hw mono">Filtered: ${escHtml(state.scopeFilter)}</span>` : ''}
+        <section class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Scope Hierarchy</h2>
+            ${state.scopeFilter ? `<span class="panel-meta mono">${escHtml(state.scopeFilter)}</span>` : ''}
           </div>
           <div class="op-tree" style="${treeStyle}">
-            <div class="tree-row" style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--mat-sys-on-surface-variant);background:var(--mat-sys-surface-container-low);cursor:default">
-              <div>Block / Scope</div>
+            <div class="tree-row tree-head">
+              <div>Scope</div>
               <div style="text-align:right">% GPU</div>
               <div class="num">Time</div>
-              <div class="num">TFLOPS</div>
+              <div class="num">TF</div>
               <div class="num">GB/s</div>
               <div>Prec</div>
             </div>
@@ -217,24 +200,24 @@ export function renderOpProfile(container, data) {
       const sortArrow = (k) => (state.sortKey === k ? (state.sortDir < 0 ? ' &#9662;' : ' &#9652;') : '');
       const shown = ops.slice(0, 150);
       html += `
-        <section class="card">
-          <div class="card-header">
-            <h2 class="card-title">Flat Kernel Stats (${ops.length} ops${ops.length > 150 ? ', showing top 150' : ''})</h2>
-            <span class="card-subtitle">Click column header to sort</span>
+        <section class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Kernels</h2>
+            <span class="panel-meta mono">${shown.length} / ${ops.length}</span>
           </div>
           <div class="table-wrap">
             <table class="data-table" id="kernel-table">
               <thead>
                 <tr>
-                  <th class="sortable" data-sort="name">Op / Kernel${sortArrow('name')}</th>
+                  <th class="sortable" data-sort="name">Op${sortArrow('name')}</th>
                   <th class="sortable" data-sort="phase">Phase${sortArrow('phase')}</th>
                   <th class="sortable" data-sort="precision">Prec${sortArrow('precision')}</th>
                   <th class="sortable num" data-sort="time_ms">Time${sortArrow('time_ms')}</th>
                   <th class="sortable num" data-sort="pct_time">% GPU${sortArrow('pct_time')}</th>
-                  <th class="sortable num" data-sort="tflops">TFLOPS${sortArrow('tflops')}</th>
+                  <th class="sortable num" data-sort="tflops">TF${sortArrow('tflops')}</th>
                   <th class="sortable num" data-sort="gbps">GB/s${sortArrow('gbps')}</th>
                   <th class="sortable num" data-sort="regs">Regs${sortArrow('regs')}</th>
-                  <th class="sortable" data-sort="spills">Spills${sortArrow('spills')}</th>
+                  <th class="sortable" data-sort="spills">Spill${sortArrow('spills')}</th>
                   <th class="sortable num" data-sort="smem_kb">SMEM${sortArrow('smem_kb')}</th>
                   <th class="sortable" data-sort="boundness">Bound${sortArrow('boundness')}</th>
                 </tr>
@@ -245,7 +228,7 @@ export function renderOpProfile(container, data) {
                     (o) => `
                   <tr class="op-row ${state.selectedOp && state.selectedOp.node_id === o.node_id ? 'selected' : ''}" data-nid="${o.node_id}" style="cursor:pointer">
                     <td>
-                      <div style="font-weight:600">${escHtml(o.name)}</div>
+                      <div>${escHtml(o.name)}</div>
                       <div class="mono" style="font-size:10.5px;color:var(--mat-sys-on-surface-variant)">${escHtml(o.scope)}</div>
                     </td>
                     <td>${phaseBadgeHtml(o.phase)}</td>
@@ -274,7 +257,6 @@ export function renderOpProfile(container, data) {
 
     mainCol.innerHTML = html;
 
-    // Bind tree interactions
     mainCol.querySelectorAll('.tree-row[data-tree-id]').forEach((row) => {
       row.addEventListener('click', (e) => {
         const id = row.dataset.treeId;
@@ -293,7 +275,6 @@ export function renderOpProfile(container, data) {
       });
     });
 
-    // Bind table sorting & row selection
     mainCol.querySelectorAll('#kernel-table th.sortable').forEach((th) => {
       th.addEventListener('click', () => {
         const key = th.dataset.sort;
@@ -317,19 +298,18 @@ export function renderOpProfile(container, data) {
     renderInspector();
   }
 
-  // Bind toolbar controls
-  container.querySelectorAll('#op-phase-pills .pill-btn').forEach((btn) => {
+  container.querySelectorAll('#op-phase-pills .seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      container.querySelectorAll('#op-phase-pills .pill-btn').forEach((b) => b.classList.remove('active'));
+      container.querySelectorAll('#op-phase-pills .seg-btn').forEach((b) => b.classList.remove('active'));
       btn.classList.add('active');
       state.phase = btn.dataset.phase;
       redraw();
     });
   });
 
-  container.querySelectorAll('#op-view-pills .pill-btn').forEach((btn) => {
+  container.querySelectorAll('#op-view-pills .seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      container.querySelectorAll('#op-view-pills .pill-btn').forEach((b) => b.classList.remove('active'));
+      container.querySelectorAll('#op-view-pills .seg-btn').forEach((b) => b.classList.remove('active'));
       btn.classList.add('active');
       state.view = btn.dataset.view;
       redraw();

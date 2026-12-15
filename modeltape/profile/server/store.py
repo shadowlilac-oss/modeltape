@@ -135,6 +135,31 @@ def build_overview_response(data: dict[str, Any], step_param: str | None) -> dic
         for s in steps
     ]
 
+    flat_ops = data.get("op_profile", {}).get("flat_ops", [])
+    cat_acc: dict[str, list[float]] = {}
+    for op in flat_ops:
+        cat = str(op.get("category", "Other"))
+        slot = cat_acc.get(cat)
+        if slot is None:
+            cat_acc[cat] = [float(op.get("time_ms", 0.0)), 1.0]
+        else:
+            slot[0] += float(op.get("time_ms", 0.0))
+            slot[1] += 1.0
+    total_cat_ms = sum(v[0] for v in cat_acc.values()) or 1.0
+    op_categories = sorted(
+        [
+            {
+                "category": k,
+                "time_ms": round(v[0], 4),
+                "pct": round(100.0 * v[0] / total_cat_ms, 2),
+                "op_count": int(v[1]),
+            }
+            for k, v in cat_acc.items()
+        ],
+        key=lambda r: r["time_ms"],
+        reverse=True,
+    )
+
     return {
         "run_name": data.get("run_name", ""),
         "mode": data.get("mode", "static_estimate"),
@@ -145,6 +170,7 @@ def build_overview_response(data: dict[str, Any], step_param: str | None) -> dic
         "breakdown": breakdown,
         "step_chart": step_chart,
         "top_ops": summary.get("top_ops", []),
+        "op_categories": op_categories,
         "diagnostics": summary.get("diagnostics", {}),
         "memory_summary": {
             "used_ram_bytes": mem.get("used_ram_bytes", 0),
