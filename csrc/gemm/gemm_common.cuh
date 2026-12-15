@@ -238,3 +238,15 @@ __device__ __forceinline__ void gemm_epilogue_stg_bf16(
         }
     }
 }
+
+template <bool USE_SR>
+__device__ __forceinline__ uint32_t gemm_pack_e4m3x4(
+    float f0, float f1, float f2, float f3, float inv_sf, uint32_t seed, uint32_t k0, uint32_t k1, uint32_t salt
+) {
+    if constexpr (USE_SR) {
+        uint32_t r0 = ptx_hash_rng_u32(seed, k0, k1);
+        return ptx_cvt_f32x4_to_e4m3x4_sr(f0 * inv_sf, f1 * inv_sf, f2 * inv_sf, f3 * inv_sf, r0, r0 ^ salt);
+    } else {
+        return ptx_cvt_f32x4_to_e4m3x4(f0 * inv_sf, f1 * inv_sf, f2 * inv_sf, f3 * inv_sf);
+    }
+}

@@ -158,16 +158,14 @@ __device__ __forceinline__ void quant_store_master_blk16(
             sc_u8 = old_s_u8; sc_f = old_s; inv_s = ptx_rcp_f32(old_s);
         }
         q_scale[blk] = sc_u8;
-        float sv[16];
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            float x = wt[i] * inv_s;
-            sv[i] = use_sr ? ptx_sr_e4m3_f32(x, ptx_hash_rng_u32(rng_seed, eb + i, static_cast<uint32_t>(i))) : x;
-        }
         uint16_t h[8];
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            h[i] = quant_f32x2_to_e4m3x2(sv[2 * i], sv[2 * i + 1]);
+            float x0 = wt[2 * i] * inv_s;
+            float x1 = wt[2 * i + 1] * inv_s;
+            float s0 = use_sr ? ptx_sr_e4m3_f32(x0, ptx_hash_rng_u32(rng_seed, eb + 2 * i,     static_cast<uint32_t>(2 * i)))     : x0;
+            float s1 = use_sr ? ptx_sr_e4m3_f32(x1, ptx_hash_rng_u32(rng_seed, eb + 2 * i + 1, static_cast<uint32_t>(2 * i + 1))) : x1;
+            h[i] = quant_f32x2_to_e4m3x2(s0, s1);
             dequant_e4m3x2_to_f32x2(h[i], sc_f, wh[2 * i], wh[2 * i + 1]);
         }
         u32x4 pk;
@@ -201,16 +199,14 @@ __device__ __forceinline__ void quant_store_master_blk16(
         }
         eco_encode_fp6_blk16(q_data + blk * 12, sv, sc_f, wh);
     } else {
-        float sv[16];
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            float x = wt[i] * inv_s;
-            sv[i] = use_sr ? ptx_sr_e2m1_f32(x, ptx_hash_rng_u32(rng_seed, eb + i, static_cast<uint32_t>(i))) : x;
-        }
         uint64_t pk = 0ULL;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            uint8_t byte_v = quant_f32x2_to_e2m1x2(sv[2 * i], sv[2 * i + 1]);
+            float x0 = wt[2 * i] * inv_s;
+            float x1 = wt[2 * i + 1] * inv_s;
+            float s0 = use_sr ? ptx_sr_e2m1_f32(x0, ptx_hash_rng_u32(rng_seed, eb + 2 * i,     static_cast<uint32_t>(2 * i)))     : x0;
+            float s1 = use_sr ? ptx_sr_e2m1_f32(x1, ptx_hash_rng_u32(rng_seed, eb + 2 * i + 1, static_cast<uint32_t>(2 * i + 1))) : x1;
+            uint8_t byte_v = quant_f32x2_to_e2m1x2(s0, s1);
             ptx_dequant_e2m1x2(byte_v, sc_f, wh[2 * i], wh[2 * i + 1]);
             pk |= (static_cast<uint64_t>(byte_v) << (8 * i));
         }
@@ -336,4 +332,24 @@ __device__ __forceinline__ void eco_update_master_and_mom_blk16(
         }
         store_mom_blk16(mom_mode, m_data, m_scale, blk, m, mom_rng_seed);
     }
+}
+
+// Block-16 4-Bit Log-Domain Variance (BL4-SR, 0.5625 B/p): exact E[Q(V)] == V.
+__device__ __forceinline__ uint32_t bl4_encode_v_sr(float v, float l_lo_base, uint32_t rng) {
+    float vc = fmaxf(v, 1e-24f);
+    float lsv = 0.5f * ptx_lg2_noftz_f32(vc);
+    float pos = fminf(fmaxf((lsv - l_lo_base) * 2.5f, 0.0f), 15.0f);
+    float clo = fminf(floorf(pos), 14.0f);
+    float vlo = ptx_ex2_noftz_f32(__fmaf_rn(clo, 0.8f, 2.0f * l_lo_base));
+    float prob = fminf(fmaxf((vc * ptx_rcp_f32(vlo) - 1.0f) * 1.3493435f, 0.0f), 1.0f);
+    float u01 = __uint_as_float((rng & 0x007fffffu) | 0x3f800000u) - 1.0f;
+    float code_f = (u01 < prob) ? (clo + 1.0f) : clo;
+    if (pos >= 15.0f) code_f = 15.0f;
+    if (pos <= 0.0f)  code_f = 0.0f;
+    return static_cast<uint32_t>(__float2uint_rn(code_f));
+}
+
+__device__ __forceinline__ float bl4_decode_v(uint32_t code, float base2, uint8_t s_u8) {
+    if (s_u8 == 0u) return 0.0f;
+    return ptx_ex2_noftz_f32(__fmaf_rn(static_cast<float>(code), 0.8f, base2));
 }

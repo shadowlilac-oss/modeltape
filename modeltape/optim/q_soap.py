@@ -7,6 +7,14 @@ import struct
 from dataclasses import dataclass
 
 from modeltape.ops._ctx import cdiv
+from modeltape.optim._soap_batch import (
+    SOAP_FUSED_BATCH_CU,
+    SoapShapeBatch,
+    build_soap_shape_batches,
+    launch_batch_fused_step,
+    launch_batch_gram_ema,
+    step_unfused_param,
+)
 from modeltape.optim.base import Optimizer
 from modeltape.optim.q_adafactor import (
     _MASTER_SUFFIX,
@@ -150,6 +158,7 @@ class QSOAP(Optimizer):
         nesterov: bool = True,
         cautious: bool = True,
         seed: int = 4242,
+        fused_batch: bool = True,
         strict_spills: bool = True,
     ) -> None:
         dt_lo = master_dtype.lower()
@@ -180,14 +189,19 @@ class QSOAP(Optimizer):
         self.use_nesterov = bool(nesterov and self.mom_mode != 0)
         self.use_cautious = bool(cautious and self.mom_mode != 0)
         self.base_seed = int(seed)
+        self._fused_batch = bool(fused_batch)
         self._state: dict[int, _SoapState] = {}
         self._stat_pools: dict[int, GpuTensor] = {}
         self._q_pools: dict[int, GpuTensor] = {}
         self._pool_is_identity: dict[int, bool] = {}
+        self._shape_batches: list[SoapShapeBatch] = []
+        self._batched_param_ids: set[int] = set()
 
         self._get_cubin(ADAMW_CU)
         self._get_cubin(SOAP_GRAM_QR_CU)
         self._get_cubin(SOAP_ROT_STEP_CU)
+        if self._fused_batch:
+            self._get_cubin(SOAP_FUSED_BATCH_CU)
         fn_eye = self._fn(SOAP_GRAM_QR_CU, "mt_soap_init_eye_bf16")
         fn_amax = self._fn(ADAMW_CU, "mt_opt_amax_bf16")
         fn_qinit = self._fn(ADAMW_CU, "mt_opt_quant_master_init")
@@ -260,9 +274,16 @@ class QSOAP(Optimizer):
         self.drv.stream_sync(self.stream)
         amax_buf.free()
 
-        # Shared single workspace sized ONLY to largest rotated SOAP tensor (never vocab embedding tables!).
-        self._ws_a: GpuTensor | None = GpuTensor.alloc((max_rot_numel,), "bf16", zero=False) if max_rot_numel > 0 else None
-        self._ws_b: GpuTensor | None = GpuTensor.alloc((max_rot_numel,), "bf16", zero=False) if max_rot_numel > 0 else None
+        batch_ws_elems = 0
+        if self._fused_batch:
+            self._shape_batches, self._batched_param_ids, batch_ws_elems = build_soap_shape_batches(
+                self.params, self._state, self.drv
+            )
+
+        # Shared workspace sized to max(largest rotated tensor, L2-resident batch chunk), never vocab tables!
+        ws_rot_elems = max(max_rot_numel, batch_ws_elems)
+        self._ws_a: GpuTensor | None = GpuTensor.alloc((ws_rot_elems,), "bf16", zero=False) if ws_rot_elems > 0 else None
+        self._ws_b: GpuTensor | None = GpuTensor.alloc((ws_rot_elems,), "bf16", zero=False) if ws_rot_elems > 0 else None
         self._ws_z: GpuTensor | None = GpuTensor.alloc((max_qr_elems,), "f32", zero=False) if max_qr_elems > 0 else None
         self._ws_q: GpuTensor | None = GpuTensor.alloc((max_qr_elems,), "bf16", zero=False) if max_qr_elems > 0 else None
 
@@ -322,170 +343,80 @@ class QSOAP(Optimizer):
         bc2 = 1.0 - (self.beta2 ** t)
         refresh_q = (t == 1) or (t % self.precond_freq == 0)
 
-        fn_1d = self._fn(ADAMW_CU, "mt_laprop_adamw_step")
-        fn_gl = self._fn(SOAP_GRAM_QR_CU, "mt_soap_gram_left_ema_hmma")
-        fn_gr = self._fn(SOAP_GRAM_QR_CU, "mt_soap_gram_right_ema_hmma")
-        fn_rl_t = self._fn(SOAP_ROT_STEP_CU, "mt_soap_rot_left_t_hmma")
-        fn_rl_n = self._fn(SOAP_ROT_STEP_CU, "mt_soap_rot_left_n_hmma")
-        fn_rr_n = self._fn(SOAP_ROT_STEP_CU, "mt_soap_rot_right_n_hmma")
-        fn_rr_t = self._fn(SOAP_ROT_STEP_CU, "mt_soap_rot_right_t_hmma")
-        fn_bl4 = self._fn(SOAP_ROT_STEP_CU, "mt_q_soap_bl4_laprop_step")
-        fns_eco: dict[int, ctypes.c_void_p] = {}
-        fns_diag: dict[int, ctypes.c_void_p] = {}
+        fns: dict[str, object] = {
+            "1d": self._fn(ADAMW_CU, "mt_laprop_adamw_step"),
+            "gl": self._fn(SOAP_GRAM_QR_CU, "mt_soap_gram_left_ema_hmma"),
+            "gr": self._fn(SOAP_GRAM_QR_CU, "mt_soap_gram_right_ema_hmma"),
+            "rl_t": self._fn(SOAP_ROT_STEP_CU, "mt_soap_rot_left_t_hmma"),
+            "rl_n": self._fn(SOAP_ROT_STEP_CU, "mt_soap_rot_left_n_hmma"),
+            "rr_n": self._fn(SOAP_ROT_STEP_CU, "mt_soap_rot_right_n_hmma"),
+            "rr_t": self._fn(SOAP_ROT_STEP_CU, "mt_soap_rot_right_t_hmma"),
+            "bl4": self._fn(SOAP_ROT_STEP_CU, "mt_q_soap_bl4_laprop_step"),
+            "rot_cu": SOAP_ROT_STEP_CU,
+            "eco": {},
+            "diag": {},
+        }
 
-        # On refresh steps, run all Gram EMAs first, then refresh every contiguous pool in bulk (100% SM saturation!).
+        batch_ready: list[bool] = [b.sync_grad_ptrs(self.drv) for b in self._shape_batches]
+        has_ready_batch = any(batch_ready)
+        if has_ready_batch:
+            fn_gl_b = self._fn(SOAP_FUSED_BATCH_CU, "mt_soap_gram_left_ema_batched_hmma")
+            fn_gr_b = self._fn(SOAP_FUSED_BATCH_CU, "mt_soap_gram_right_ema_batched_hmma")
+            fn_rl_tb = self._fn(SOAP_FUSED_BATCH_CU, "mt_soap_rot_left_batched_t_hmma")
+            fn_rl_nb = self._fn(SOAP_FUSED_BATCH_CU, "mt_soap_rot_left_batched_n_hmma")
+            fn_rr_bl4 = self._fn(SOAP_FUSED_BATCH_CU, "mt_soap_rot_right_n_bl4_batched_hmma")
+            fns_rr_eco: dict[int, ctypes.c_void_p] = {}
+
+        # On refresh steps, run all Gram EMAs first (batched symmetric upper-tri where available), then bulk QR.
         if refresh_q and self._stat_pools:
+            for batch, ready in zip(self._shape_batches, batch_ready):
+                if ready:
+                    launch_batch_gram_ema(
+                        self.drv, self.stream, batch, 0, len(batch.params),
+                        self.shampoo_beta, fn_gl_b, fn_gr_b,
+                    )
+                else:
+                    for p in batch.params:
+                        if p.grad is not None:
+                            self._launch_gram_ema(self._state[id(p)], p.grad.ptr, fns["gl"], fns["gr"])
             for p in self.params:
-                g = p.grad
-                if g is None:
+                if id(p) in self._batched_param_ids or p.grad is None:
                     continue
                 st = self._state[id(p)]
                 if st.use_soap and (st.use_left or st.use_right):
-                    self._launch_gram_ema(st, g.ptr, fn_gl, fn_gr)
+                    self._launch_gram_ema(st, p.grad.ptr, fns["gl"], fns["gr"])
             for B, stat_pool in self._stat_pools.items():
                 q_pool = self._q_pools[B]
                 n_qr = 2 if self._pool_is_identity[B] else 1
                 self._refresh_eigenbasis_gpu(stat_pool.ptr, q_pool.ptr, stat_pool.shape[0], B, n_qr)
                 self._pool_is_identity[B] = False
 
+        # Execute fused same-shape batches (L2-resident chunked rotations + fused BL4 & ECO epilogues).
+        for batch, ready in zip(self._shape_batches, batch_ready):
+            eff_eco = _effective_eco_alpha(self.eco_alpha, self.use_sr, batch.master_mode)
+            if ready:
+                fn_rr_eco = fns_rr_eco.get(batch.master_mode)
+                if fn_rr_eco is None:
+                    fn_rr_eco = self._fn(
+                        SOAP_FUSED_BATCH_CU,
+                        f"mt_soap_rot_right_t_eco_batched_hmma_{_MASTER_SUFFIX[batch.master_mode]}",
+                    )
+                    fns_rr_eco[batch.master_mode] = fn_rr_eco
+                launch_batch_fused_step(
+                    self, batch, t, bc1, bc2, eff_eco, refresh_q,
+                    fn_gl_b, fn_gr_b, fn_rl_tb, fn_rl_nb, fn_rr_bl4, fn_rr_eco,
+                )
+            else:
+                for p in batch.params:
+                    step_unfused_param(self, p, self._state[id(p)], t, bc1, bc2, eff_eco, refresh_q, fns)
+
+        # Remaining params: 1D AdamW, 2D diagonal BL4-ECO (embeddings), and rare left-only SOAP tensors.
         for p in self.params:
-            g = p.grad
-            if g is None:
+            if id(p) in self._batched_param_ids or p.grad is None:
                 continue
             st = self._state[id(p)]
-            rng_seed = (self.base_seed ^ (t * 0x9E3779B1) ^ (st.idx * 0x85EBCA6B)) & 0xFFFFFFFF
-
-            if not st.use_soap:
-                assert st.v_full is not None
-                n_blks = cdiv(p.numel, 16)
-                m_mode_1d = self.mom_mode if self.mom_mode != 0 else 1
-                self.drv.launch(
-                    fn_1d, (cdiv(n_blks, 256), 1, 1), (256, 1, 1),
-                    [
-                        c_ptr(p.ptr), c_ptr(g.ptr),
-                        c_ptr(st.m_data.ptr if st.m_data is not None else 0),
-                        c_ptr(st.m_scale.ptr if st.m_scale is not None else 0),
-                        c_ptr(st.v_full.ptr),
-                        c_i64(p.numel), c_f32(self.lr), c_f32(self.beta1), c_f32(self.beta2),
-                        c_f32(self.eps), c_f32(self.wd), c_f32(bc1), c_f32(bc2),
-                        c_f32(self.eco_alpha), c_i32(m_mode_1d), _c_u32(rng_seed),
-                    ],
-                    self.stream,
-                )
-                continue
-
-            assert st.v_data is not None and st.v_scale is not None
-            n_blks = cdiv(p.numel, 16)
             eff_eco = _effective_eco_alpha(self.eco_alpha, self.use_sr, st.master_mode)
-
-            # Fused single-pass diagonal BL4-ECO for lookup/embedding tables (0 workspace, 0 rotations!)
-            if not (st.use_left or st.use_right):
-                fn_diag = fns_diag.get(st.master_mode)
-                if fn_diag is None:
-                    fn_diag = self._fn(SOAP_ROT_STEP_CU, f"mt_q_soap_diag_bl4_eco_step_{_MASTER_SUFFIX[st.master_mode]}")
-                    fns_diag[st.master_mode] = fn_diag
-                self.drv.launch(
-                    fn_diag, (cdiv(n_blks, 256), 1, 1), (256, 1, 1),
-                    [
-                        c_ptr(p.ptr), c_ptr(g.ptr),
-                        c_ptr(st.v_data.ptr), c_ptr(st.v_scale.ptr),
-                        c_ptr(st.m_data.ptr if st.m_data is not None else 0),
-                        c_ptr(st.m_scale.ptr if st.m_scale is not None else 0),
-                        c_ptr(st.q_data.ptr if st.q_data is not None else 0),
-                        c_ptr(st.q_scale.ptr if st.q_scale is not None else 0),
-                        c_i64(p.numel), c_f32(self.lr), c_f32(self.beta1), c_f32(self.beta2),
-                        c_f32(self.eps), c_f32(self.wd), c_f32(bc1), c_f32(bc2), c_f32(eff_eco),
-                        c_f32(st.tensor_scale), c_f32(st.inv_tensor_scale),
-                        c_i32(self.mom_mode), c_i32(1 if self.use_sr else 0),
-                        c_i32(1 if self.use_hyst else 0), c_i32(1 if self.use_nesterov else 0),
-                        c_i32(1 if self.use_cautious else 0), _c_u32(rng_seed),
-                    ],
-                    self.stream,
-                )
-                continue
-
-            assert self._ws_a is not None and self._ws_b is not None
-            M, N, bm, bn = st.M, st.N, st.bm, st.bn
-
-            # 1. On normal steps, run Gram EMA immediately before Rotation #1 to keep G warm in L2!
-            if not refresh_q:
-                self._launch_gram_ema(st, g.ptr, fn_gl, fn_gr)
-
-            # 3. Rotation #1 into Kronecker Eigenbasis on 2-Stage Coalesced Tensor Cores: G_rot = Q_L^T @ G @ Q_R
-            cur_ptr = g.ptr
-            if st.use_left:
-                assert st.Q_L is not None
-                self.drv.launch(
-                    fn_rl_t, (cdiv(N, 128), cdiv(bm, 64), st.nb_l), (256, 1, 1),
-                    [c_ptr(st.Q_L.ptr), c_ptr(cur_ptr), c_ptr(self._ws_a.ptr), c_i32(bm), c_i32(N)],
-                    self.stream,
-                )
-                cur_ptr = self._ws_a.ptr
-            if st.use_right:
-                assert st.Q_R is not None
-                dst_ptr = self._ws_b.ptr if cur_ptr == self._ws_a.ptr else self._ws_a.ptr
-                self.drv.launch(
-                    fn_rr_n, (cdiv(bn, 64), cdiv(M, 128), st.nb_r), (256, 1, 1),
-                    [c_ptr(cur_ptr), c_ptr(st.Q_R.ptr), c_ptr(dst_ptr), c_i32(M), c_i32(N), c_i32(bn)],
-                    self.stream,
-                )
-                cur_ptr = dst_ptr
-
-            # 4. Single-Pass 256-bit Eigenbasis BL4-SR Variance Update + LaProp Normalization (0.5625 B/p V'!)
-            norm_ptr = self._ws_a.ptr if cur_ptr == self._ws_b.ptr else self._ws_b.ptr
-            self.drv.launch(
-                fn_bl4, (cdiv(n_blks, 256), 1, 1), (256, 1, 1),
-                [
-                    c_ptr(cur_ptr), c_ptr(st.v_data.ptr), c_ptr(st.v_scale.ptr), c_ptr(norm_ptr),
-                    c_i64(p.numel), c_f32(self.beta2), c_f32(self.eps), c_f32(bc2),
-                    _c_u32(rng_seed ^ 0x55555555),
-                ],
-                self.stream,
-            )
-            cur_ptr = norm_ptr
-
-            # 5. Rotation #2 back to Weight Space on 2-Stage Coalesced Tensor Cores: G_precond = Q_L @ G_norm @ Q_R^T
-            if st.use_left:
-                assert st.Q_L is not None
-                dst_ptr = self._ws_a.ptr if cur_ptr == self._ws_b.ptr else self._ws_b.ptr
-                self.drv.launch(
-                    fn_rl_n, (cdiv(N, 128), cdiv(bm, 64), st.nb_l), (256, 1, 1),
-                    [c_ptr(st.Q_L.ptr), c_ptr(cur_ptr), c_ptr(dst_ptr), c_i32(bm), c_i32(N)],
-                    self.stream,
-                )
-                cur_ptr = dst_ptr
-            if st.use_right:
-                assert st.Q_R is not None
-                dst_ptr = self._ws_a.ptr if cur_ptr == self._ws_b.ptr else self._ws_b.ptr
-                self.drv.launch(
-                    fn_rr_t, (cdiv(bn, 64), cdiv(M, 128), st.nb_r), (256, 1, 1),
-                    [c_ptr(cur_ptr), c_ptr(st.Q_R.ptr), c_ptr(dst_ptr), c_i32(M), c_i32(N), c_i32(bn)],
-                    self.stream,
-                )
-                cur_ptr = dst_ptr
-
-            # 6. Single-Pass 256-bit Weight-Space LaProp Momentum (MXFP8/6/4) + ECO Quantized Master Step!
-            fn_eco = fns_eco.get(st.master_mode)
-            if fn_eco is None:
-                fn_eco = self._fn(SOAP_ROT_STEP_CU, f"mt_laprop_soap_eco_step_{_MASTER_SUFFIX[st.master_mode]}")
-                fns_eco[st.master_mode] = fn_eco
-            self.drv.launch(
-                fn_eco, (cdiv(n_blks, 256), 1, 1), (256, 1, 1),
-                [
-                    c_ptr(p.ptr), c_ptr(cur_ptr),
-                    c_ptr(st.m_data.ptr if st.m_data is not None else 0),
-                    c_ptr(st.m_scale.ptr if st.m_scale is not None else 0),
-                    c_ptr(st.q_data.ptr if st.q_data is not None else 0),
-                    c_ptr(st.q_scale.ptr if st.q_scale is not None else 0),
-                    c_i64(p.numel), c_f32(self.lr), c_f32(self.beta1), c_f32(self.wd),
-                    c_f32(bc1), c_f32(eff_eco),
-                    c_f32(st.tensor_scale), c_f32(st.inv_tensor_scale),
-                    c_i32(self.mom_mode), c_i32(1 if self.use_sr else 0),
-                    c_i32(1 if self.use_hyst else 0), c_i32(1 if self.use_nesterov else 0),
-                    c_i32(1 if self.use_cautious else 0), _c_u32(rng_seed),
-                ],
-                self.stream,
-            )
+            step_unfused_param(self, p, st, t, bc1, bc2, eff_eco, refresh_q, fns)
 
         if sync:
             self.drv.stream_sync(self.stream)
@@ -506,6 +437,10 @@ class QSOAP(Optimizer):
         return tot
 
     def close(self) -> None:
+        for b in self._shape_batches:
+            b.free()
+        self._shape_batches.clear()
+        self._batched_param_ids.clear()
         for st in self._state.values():
             owned = (st.m_data, st.m_scale, st.v_data, st.v_scale, st.v_full)
             if not st.adopted_master:

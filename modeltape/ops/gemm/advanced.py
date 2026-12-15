@@ -72,6 +72,7 @@ def launch_gemm_nvfp4_adaptive(
     is_rr: bool = False,
     use_sr_a: bool = False,
     sr_seed: int = 12345,
+    x_qcache: tuple[str, int] | None = None,
 ) -> None:
     """Adaptive 1.25-Pass NVFP4 GEMM (Pass 1 Top-2 + SWAR-complement conditional/RR Pass 2)."""
     from modeltape.ops.gemm.launch import _compute_l2_swizzle, launch_gemm_bf16_hmma
@@ -92,49 +93,55 @@ def launch_gemm_nvfp4_adaptive(
     total_tiles = num_mt * num_nt
     num_mk = num_mt * num_kt
 
-    a_top = _get_workspace(ctx, stream, "aq", M_pad * (K_pad // 4))
-    a_bot = _get_workspace(ctx, stream, "aq2", M_pad * (K_pad // 4))
+    a_pfx = f"qcf{x_qcache[1]}_" if x_qcache is not None else ""
+    skip_a = (x_qcache is not None and x_qcache[0] == "get")
+
+    a_top = _get_workspace(ctx, stream, f"{a_pfx}aq", M_pad * (K_pad // 4))
+    a_bot = _get_workspace(ctx, stream, f"{a_pfx}aq2", M_pad * (K_pad // 4))
     b_q = _get_workspace(ctx, stream, "bq", N_pad * (K_pad // 2))
-    sfa_top = _get_workspace(ctx, stream, "sfa", num_mk * tm * 8)
-    sfa_bot = _get_workspace(ctx, stream, "sfa2", num_mk * tm * 8)
+    sfa_top = _get_workspace(ctx, stream, f"{a_pfx}sfa", num_mk * tm * 8)
+    sfa_bot = _get_workspace(ctx, stream, f"{a_pfx}sfa2", num_mk * tm * 8)
     sfb = _get_workspace(ctx, stream, "sfb", num_nt * num_kt * 128 * 8)
-    e_top = _get_workspace(ctx, stream, "e", num_mk * tm * 16)
+    e_top = _get_workspace(ctx, stream, f"{a_pfx}e", num_mk * tm * 16)
     e_bot_ws = _get_workspace(ctx, stream, "p2_ebot", num_mk * 4)
     e_tot_ws = _get_workspace(ctx, stream, "p2_etot", num_mk * 4)
-    p2_sc_ws = _get_workspace(ctx, stream, "p2_scale", num_mk * 4)
+    p2_sc_ws = _get_workspace(ctx, stream, f"{a_pfx}p2sc" if a_pfx else "p2_scale", num_mk * 4)
     sc_ws = _get_workspace(ctx, stream, "scales", 32)
-    sA_ptr, sB_ptr = sc_ws.ptr, sc_ws.ptr + 16
+    sA_ptr = _get_workspace(ctx, stream, f"{a_pfx}sa", 16).ptr if a_pfx else sc_ws.ptr
+    sB_ptr = sc_ws.ptr + 16
 
     fn_amax = ctx.get_csrc_fn("gemm/amax.cu", "mt_fast_amax_bf16")
-    drv.launch(fn_amax, (1, 1, 1), (256, 1, 1), [c_ptr(a_ptr), c_ptr(sA_ptr), c_i64(M * K)], stream)
+    if not skip_a:
+        drv.launch(fn_amax, (1, 1, 1), (256, 1, 1), [c_ptr(a_ptr), c_ptr(sA_ptr), c_i64(M * K)], stream)
     drv.launch(fn_amax, (1, 1, 1), (256, 1, 1), [c_ptr(b_ptr), c_ptr(sB_ptr), c_i64(N * K)], stream)
 
-    drv.memset_async(e_bot_ws.ptr, 0, num_mk * 4, stream)
-    drv.memset_async(e_tot_ws.ptr, 0, num_mk * 4, stream)
+    if not skip_a:
+        drv.memset_async(e_bot_ws.ptr, 0, num_mk * 4, stream)
+        drv.memset_async(e_tot_ws.ptr, 0, num_mk * 4, stream)
 
-    fn_qa = ctx.get_csrc_fn(_ADAPTIVE_QUANT_SRC, "mt_quant_nvfp4_adaptive_row")
-    drv.launch(
-        fn_qa,
-        (cdiv(M_pad * (K_pad // 16), 256), 1, 1),
-        (256, 1, 1),
-        [
-            c_ptr(a_ptr), c_ptr(a_top.ptr), c_ptr(sfa_top.ptr), c_ptr(e_top.ptr),
-            c_ptr(a_bot.ptr), c_ptr(sfa_bot.ptr), c_ptr(e_bot_ws.ptr), c_ptr(e_tot_ws.ptr),
-            c_ptr(sA_ptr), c_i32(M), c_i32(K), c_i32(M_pad), c_i32(K_pad),
-            c_i32(tm), c_u32(sr_seed), c_i32(1 if use_sr_a else 0),
-        ],
-        stream,
-    )
+        fn_qa = ctx.get_csrc_fn(_ADAPTIVE_QUANT_SRC, "mt_quant_nvfp4_adaptive_row")
+        drv.launch(
+            fn_qa,
+            (cdiv(M_pad * (K_pad // 16), 256), 1, 1),
+            (256, 1, 1),
+            [
+                c_ptr(a_ptr), c_ptr(a_top.ptr), c_ptr(sfa_top.ptr), c_ptr(e_top.ptr),
+                c_ptr(a_bot.ptr), c_ptr(sfa_bot.ptr), c_ptr(e_bot_ws.ptr), c_ptr(e_tot_ws.ptr),
+                c_ptr(sA_ptr), c_i32(M), c_i32(K), c_i32(M_pad), c_i32(K_pad),
+                c_i32(tm), c_u32(sr_seed), c_i32(1 if use_sr_a else 0),
+            ],
+            stream,
+        )
 
-    fn_p2 = ctx.get_csrc_fn(_ADAPTIVE_QUANT_SRC, "mt_adaptive_build_pass2_scales")
-    drv.launch(
-        fn_p2, (1, 1, 1), (256, 1, 1),
-        [
-            c_ptr(e_bot_ws.ptr), c_ptr(e_tot_ws.ptr), c_ptr(p2_sc_ws.ptr),
-            c_i32(num_mk), c_f32(pass2_frac), c_i32(1 if is_rr else 0), c_u32(sr_seed),
-        ],
-        stream,
-    )
+        fn_p2 = ctx.get_csrc_fn(_ADAPTIVE_QUANT_SRC, "mt_adaptive_build_pass2_scales")
+        drv.launch(
+            fn_p2, (1, 1, 1), (256, 1, 1),
+            [
+                c_ptr(e_bot_ws.ptr), c_ptr(e_tot_ws.ptr), c_ptr(p2_sc_ws.ptr),
+                c_i32(num_mk), c_f32(pass2_frac), c_i32(1 if is_rr else 0), c_u32(sr_seed),
+            ],
+            stream,
+        )
 
     if op_mode == 0:
         fn_qb = ctx.get_csrc_fn("gemm/quant_nvfp4.cu", "mt_quant_nvfp4_row_d32")

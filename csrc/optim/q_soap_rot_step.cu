@@ -3,26 +3,6 @@
 #include "eco_common.cuh"
 #include "common/hmma_gemm.cuh"
 
-// Block-16 4-Bit Log-Domain Variance (BL4-SR, 0.5625 B/p): exact E[Q(V)] == V.
-__device__ __forceinline__ uint32_t bl4_encode_v_sr(float v, float l_lo_base, uint32_t rng) {
-    float vc = fmaxf(v, 1e-24f);
-    float lsv = 0.5f * ptx_lg2_noftz_f32(vc);
-    float pos = fminf(fmaxf((lsv - l_lo_base) * 2.5f, 0.0f), 15.0f);
-    float clo = fminf(floorf(pos), 14.0f);
-    float vlo = ptx_ex2_noftz_f32(__fmaf_rn(clo, 0.8f, 2.0f * l_lo_base));
-    float prob = fminf(fmaxf((vc * ptx_rcp_f32(vlo) - 1.0f) * 1.3493435f, 0.0f), 1.0f);
-    float u01 = __uint_as_float((rng & 0x007fffffu) | 0x3f800000u) - 1.0f;
-    float code_f = (u01 < prob) ? (clo + 1.0f) : clo;
-    if (pos >= 15.0f) code_f = 15.0f;
-    if (pos <= 0.0f)  code_f = 0.0f;
-    return static_cast<uint32_t>(__float2uint_rn(code_f));
-}
-
-__device__ __forceinline__ float bl4_decode_v(uint32_t code, float base2, uint8_t s_u8) {
-    if (s_u8 == 0u) return 0.0f;
-    return ptx_ex2_noftz_f32(__fmaf_rn(static_cast<float>(code), 0.8f, base2));
-}
-
 // 1. Batched Left Kronecker Rotation on 2-Stage 64x128x32 Coalesced HMMA: Y_b = op(Q_L[b]) @ X_b
 //    Grid = (cdiv(N, 128), cdiv(bm, 64), nb_l), Block = (256, 1, 1)
 template <bool TRANS_Q>

@@ -13,6 +13,7 @@ from modeltape.ir.autodiff import build_backward
 from modeltape.ir.passes.distribute import apply_distributed_pass
 from modeltape.ir.passes.fuse_elemwise import fuse_elementwise_chains
 from modeltape.ir.passes.fuse_macro import fuse_macro_patterns
+from modeltape.ir.passes.quant_share import plan_quant_sharing
 from modeltape.ir.graph import IRGraph
 from modeltape.ir.lower import lower_program
 from modeltape.ir.passes.shape_infer import infer_shapes
@@ -127,6 +128,8 @@ class Model:
             fuse_elementwise_chains(graph)
         if enable_autodiff:
             build_backward(graph)
+        if enable_fusion:
+            plan_quant_sharing(graph)
         apply_distributed_pass(graph, self.dist)
 
         self.graph = graph
