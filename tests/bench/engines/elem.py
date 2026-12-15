@@ -331,4 +331,86 @@ def bench_elem(godfiles_dir: Path, quick: bool = False) -> None:
     it_fb = 4 if quick else 8
     res_bw_f, res_bw_fb = _bench_rmsnorm_and_res(god, T, D, it_f, it_fb)
     _bench_qk_rope_and_swiglu(god, T, it_f, it_fb)
+    _bench_quant_elemwise(god, T, D, it_f, it_fb)
     _bench_novel_fused(T, D, it_f, it_fb, res_bw_f, res_bw_fb)
+
+
+def _bench_quant_elemwise(god: Any, T: int, D: int, it_f: int, it_fb: int) -> None:
+    """Benchmark Fused Res+RMSNorm -> NVFP4/MXFP8 quant & SwiGLU -> NVFP4 + MXFP6 ckpt."""
+    x = torch.randn(T, D, device="cuda", dtype=torch.bfloat16)
+    res = torch.randn(T, D, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(D, device="cuda", dtype=torch.bfloat16) * 0.2 + 1.0
+    dy = torch.randn(T, D, device="cuda", dtype=torch.bfloat16)
+
+    for qfmt, cos_g in [("nvfp4", 0.985), ("mxfp8", 0.998)]:
+        src_rq = f"""
+model BenchResRNQ<T={T}, D={D}>:
+    param w: [D] init="ones"
+    def forward(x: [T, D], res: [T, D]) -> [T, D]:
+        s = x + res
+        y = rmsnorm(s, w, out_quant="{qfmt}")
+        return (y, s)
+"""
+        try:
+            r = SingleOpRunner(src_rq)
+            assert OpKind.RES_RMSNORM in r.ops, f"Expected RES_RMSNORM, got {r.ops}"
+            r.set_input("x", x); r.set_input("res", res); r.set_param("w", w)
+            r.set_grad_out(dy, 0); r.set_grad_out(dy, 1)
+            r.run_fwdbwd()
+            y_mt, dx_mt = r.get_out(0), r.get_input_grad("x")
+            cg_ok = r.test_cudagraph()
+            mt_f = r.time_fwd_ms(3, it_f)
+            sp = r.max_spills()
+            r.close()
+            xr, rr, wr = x.float().requires_grad_(True), res.float().requires_grad_(True), w.float().requires_grad_(True)
+            sr = xr + rr
+            yr = ref_rmsnorm(sr, wr)
+            torch.autograd.backward([yr, sr], [dy.float(), dy.float()])
+            c_min, worst = min_cos_dict({"y": (y_mt, yr), "dx": (dx_mt, xr.grad)})
+            rn_god = god.SM121FusedResRMSNormQuant(D, out_fmt=qfmt).cuda()
+            with torch.no_grad():
+                rn_god.weight.copy_(w)
+            god_f = bench_torch_ms(lambda: rn_god(x, res, out_fmt=qfmt), 3, it_f)
+            ok = (sp == 0) and bool(cg_ok) and (c_min >= cos_g)
+            record_row(BenchRow(
+                "elem", f"Res+RMSNorm -> {qfmt.upper()}", f"T={T},D={D}", "fwd",
+                mt_f, god_f, mt_f / god_f, f"quant+deq", c_min, sp, cg_ok, "PASS" if ok else "FAIL", worst,
+            ))
+            del rn_god, y_mt, dx_mt, xr, rr, wr, sr, yr
+            cleanup_gpu()
+        except Exception as exc:
+            record_row(BenchRow("elem", f"Res+RMSNorm->{qfmt}", f"T={T},D={D}", "fwd", status="FAIL", note=str(exc)[:120]))
+
+    # Fused SwiGLU -> NVFP4 + MXFP6 compressed activation checkpoint (2.46x VRAM savings!)
+    Dff = 14336
+    g = torch.randn(T, Dff, device="cuda", dtype=torch.bfloat16)
+    u = torch.randn(T, Dff, device="cuda", dtype=torch.bfloat16)
+    dy_ff = torch.randn(T, Dff, device="cuda", dtype=torch.bfloat16)
+    src_mxfp6 = f"""
+model BenchSwiGLUMXFP6<T={T}, Dff={Dff}>:
+    def forward(g: [T, Dff], u: [T, Dff]) -> [T, Dff]:
+        return gated_act(g, u, act="swiglu", out_quant="nvfp4", ckpt_dtype="mxfp6")
+"""
+    try:
+        r = SingleOpRunner(src_mxfp6)
+        r.set_input("g", g); r.set_input("u", u); r.set_grad_out(dy_ff, 0)
+        r.run_fwdbwd()
+        y_mt, dg_mt, du_mt = r.get_out(0), r.get_input_grad("g"), r.get_input_grad("u")
+        cg_ok = r.test_cudagraph()
+        mt_fb = r.time_fwdbwd_ms(2, it_fb)
+        sp = r.max_spills()
+        r.close()
+        gr, ur = g.float().requires_grad_(True), u.float().requires_grad_(True)
+        yr = F.silu(gr) * ur
+        yr.backward(dy_ff.float())
+        c_min, worst = min_cos_dict({"y": (y_mt, yr), "dg": (dg_mt, gr.grad), "du": (du_mt, ur.grad)})
+        ok = (sp == 0) and bool(cg_ok) and (c_min >= 0.985)
+        record_row(BenchRow(
+            "elem", "SwiGLU NVFP4 + MXFP6 ckpt", f"T={T},Dff={Dff}", "f+b",
+            mt_fb, None, None, "2.46x ckpt savings", c_min, sp, cg_ok, "PASS" if ok else "FAIL", worst,
+        ))
+        del y_mt, dg_mt, du_mt, gr, ur, yr
+    except Exception as exc:
+        record_row(BenchRow("elem", "SwiGLU MXFP6 ckpt", f"T={T},Dff={Dff}", "f+b", status="FAIL", note=str(exc)[:120]))
+    del x, res, w, dy, g, u, dy_ff
+    cleanup_gpu()

@@ -136,6 +136,48 @@ model BenchCEExact<T={T}, D={D}, V={V}>:
     except Exception as exc:
         record_row(BenchRow("ce", "Chunked CE (exact)", f"T={T},D={D},V={V}", "f+b", status="FAIL", note=str(exc)[:120]))
 
+    # Exact Low-Bit Chunked CE (`precision="nvfp4" | "mxfp8" | "hybrid"`, `hire=false`)
+    for cm_lbl, cos_g, lrel_g in [("mxfp8", 0.993, 1.5e-2), ("hybrid", 0.985, 2.0e-2), ("nvfp4", 0.980, 3.0e-2)]:
+        src_lb = f"""
+model BenchCELowBit<T={T}, D={D}, V={V}>:
+    param w_lm: [V, D]
+    def forward(x: [T, D], targets: i32[T]) -> f32[]:
+        return ce(x, w_lm, targets, softcap=30.0, precision="{cm_lbl}", hire=false)
+"""
+        try:
+            r = SingleOpRunner(src_lb)
+            assert OpKind.CE in r.ops and OpKind.HIRE_CE not in r.ops, f"Expected exact CE, got {r.ops}"
+            r.set_input("x", x); r.set_input("targets", targets); r.set_param("w_lm", w)
+            r.init_default_bwd_seeds()
+            r.run_fwdbwd()
+            l_mt = r.get_out(0).item()
+            dx_mt, dw_mt = r.get_input_grad("x"), r.get_param_grad("w_lm")
+            cg_ok = r.test_cudagraph()
+            c_dx, c_dw = cosine_sim(dx_mt, ref_dx), cosine_sim(dw_mt, ref_dw)
+            l_rel = abs(l_mt - ref_loss) / (abs(ref_loss) + 1e-6)
+            c_min = min(c_dx, c_dw)
+            mt_fb = r.time_fwdbwd_ms(1, it_ce)
+            sp = r.max_spills()
+            r.close()
+            del dx_mt, dw_mt
+            cleanup_gpu()
+
+            def _god_lb(cm=cm_lbl):
+                hx = x.detach().requires_grad_(True)
+                wx = w.detach().requires_grad_(True)
+                god.sm121_chunked_cross_entropy(hx, wx, targets, softcap=30.0, compute_mode=cm).backward()
+
+            god_lb = bench_torch_ms(_god_lb, 1, it_ce)
+            eq_tf = (6.0 * T * V * D) / (mt_fb * 1e9)
+            ok = (sp == 0) and (l_rel < lrel_g) and (c_min >= cos_g) and bool(cg_ok)
+            record_row(BenchRow(
+                "ce", f"Chunked CE ({cm_lbl}, exact)", f"T={T},D={D},V={V}", "f+b",
+                mt_fb, god_lb, mt_fb / god_lb, f"{eq_tf:5.1f}TF",
+                c_min, sp, cg_ok, "PASS" if ok else "FAIL", f"l_rel={l_rel:.2e} dX={c_dx:.4f} dW={c_dw:.4f}",
+            ))
+        except Exception as exc:
+            record_row(BenchRow("ce", f"Chunked CE ({cm_lbl})", f"T={T},D={D},V={V}", "f+b", status="FAIL", note=str(exc)[:120]))
+
     # HiRE CE (`V=151936`, auto-promoted to OpKind.HIRE_CE!)
     src_ce_hire = f"""
 model BenchCEHiRE<T={T}, D={D}, V={V}>:

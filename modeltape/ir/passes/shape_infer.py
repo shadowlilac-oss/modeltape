@@ -197,7 +197,7 @@ def infer_shapes(graph: IRGraph) -> IRGraph:
         elif op in (OpKind.CAUSAL_CONV1D_SILU, OpKind.RMSNORM_GATED):
             outs[0].shape, outs[0].dtype = ins[0].shape, ins[0].dtype
 
-        elif op == OpKind.FUSED_GATED_ACT:
+        elif op in (OpKind.FUSED_GATED_ACT, OpKind.PAIR_GLU):
             outs[0].shape, outs[0].dtype = ins[0].shape, ins[0].dtype
 
         elif op in (OpKind.REDUCE_SUM, OpKind.REDUCE_MEAN):

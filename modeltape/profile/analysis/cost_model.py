@@ -56,6 +56,10 @@ def _resolve_node_precision(nd: Node, graph: IRGraph) -> tuple[str, str]:
             if min(M, N, K) < 128:
                 return "bf16", "HMMA.16816.F32"
             return ("nvfp4_sparse", "SP.OMMA.SF.168128") if sparse else ("nvfp4", "OMMA.SF.16864")
+        if raw in ("nvfp4_adaptive", "nvfp4_adaptive_rr", "nvfp4_adaptive_mixed", "nvfp4_pca"):
+            return raw, "SP.OMMA.SF.168128"
+        if raw in ("nvfp4_mixed", "nvfp4_pair_glu", "nvfp4_lowrank"):
+            return raw, "SP.OMMA.SF.168128"
         if raw in ("nvfp4_sparse", "nvfp4_sp", "sp4") or (raw == "nvfp4" and sparse):
             return "nvfp4_sparse", "SP.OMMA.SF.168128"
         if raw in ("mxfp8_sparse",) or (raw == "mxfp8" and sparse):
@@ -97,6 +101,12 @@ def _resolve_node_precision(nd: Node, graph: IRGraph) -> tuple[str, str]:
     if op in (OpKind.CE, OpKind.BWD_CE, OpKind.HIRE_CE, OpKind.BWD_HIRE_CE):
         if op in (OpKind.HIRE_CE, OpKind.BWD_HIRE_CE):
             return "nvfp4_sparse", "SP.OMMA.SF.168128"
+        if raw == "nvfp4":
+            return "nvfp4", "OMMA.SF.16864"
+        if raw == "mxfp8":
+            return "mxfp8", "QMMA.SF.16832"
+        if raw == "hybrid":
+            return "hybrid", "QMMA/OMMA.SF"
         return "bf16", "HMMA.16816.F32"
     if op in VIEW_OPS:
         return "zero-copy", "ALIAS"

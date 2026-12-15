@@ -169,6 +169,37 @@ def _stress_fused_and_ce() -> None:
         ("CE HiRE V=262144 1v",  131, 128, 262144, 30.0, True,  "1_valid",    0.990),
         ("CE HiRE all-masked",   131, 128, 262144, 30.0, True,  "all_masked", 1.000),
     ]
+    # Odd-shape exact low-bit CE anti-snowflake cases (NVFP4 / MXFP8 / Hybrid)
+    for lb_prec, lb_cos in [("mxfp8", 0.990), ("hybrid", 0.980), ("nvfp4", 0.975)]:
+        for lbl_s, T, D, V, cap in [
+            ("tiny odd", 7, 73, 127, 0.0),
+            ("odd V=5137", 131, 192, 5137, 30.0),
+        ]:
+            def _do_lb(T=T, D=D, V=V, cap=cap, lb_prec=lb_prec, lb_cos=lb_cos):
+                x = torch.randn(T, D, device="cuda", dtype=torch.bfloat16) * 0.25
+                w = torch.randn(V, D, device="cuda", dtype=torch.bfloat16) * (1.0 / math.sqrt(D))
+                tgts = torch.randint(0, V, (T,), device="cuda", dtype=torch.int32)
+                cap_s = f", softcap={cap}" if cap > 0 else ""
+                src = f'model SfCELB<T={T}, D={D}, V={V}>:\n    param w: [V, D]\n    def forward(x: [T, D], targets: i32[T]) -> f32[]:\n        return ce(x, w, targets, precision="{lb_prec}", hire=false{cap_s})\n'
+                r = SingleOpRunner(src)
+                r.set_input("x", x); r.set_input("targets", tgts); r.set_param("w", w)
+                r.init_default_bwd_seeds()
+                r.run_fwdbwd()
+                l_mt = r.get_out(0).item()
+                dx_mt, dw_mt = r.get_input_grad("x"), r.get_param_grad("w")
+                cg_ok, sp = r.test_cudagraph(), r.max_spills()
+                r.close()
+                xr, wr = x.float().requires_grad_(True), w.float().requires_grad_(True)
+                lg = F.linear(xr, wr)
+                if cap > 0:
+                    lg = cap * torch.tanh(lg / cap)
+                ref = F.cross_entropy(lg, tgts.long(), ignore_index=-100)
+                ref.backward()
+                c_min = min(cosine_sim(dx_mt, xr.grad), cosine_sim(dw_mt, wr.grad))
+                l_rel = abs(l_mt - ref.item()) / max(abs(ref.item()), 1e-6)
+                ok = math.isfinite(l_mt) and check_finite(dx_mt, dw_mt) and sp == 0 and bool(cg_ok) and (c_min >= lb_cos) and (l_rel < 0.04)
+                return c_min, sp, cg_ok, ok, f"lrel={l_rel:.2e}"
+            run_case("elem", f"CE-{lb_prec} {lbl_s}", f"T={T},D={D},V={V}", _do_lb)
     for cname, T, D, V, cap, is_hire, mask_mode, cos_gate in ce_cases:
         def _do(T=T, D=D, V=V, cap=cap, is_hire=is_hire, mask_mode=mask_mode, cos_gate=cos_gate):
             x = torch.randn(T, D, device="cuda", dtype=torch.bfloat16) * 0.25

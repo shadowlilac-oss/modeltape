@@ -105,7 +105,33 @@ def launch_gated_act_fwd(
 ) -> None:
     g, u, out = ins[0], ins[1], outs[0]
     n = out.numel
-    act_type = _GLU_ACT_MAP.get(str(node.attrs.get("act", "swiglu")).lower(), 0)
+    act_str = str(node.attrs.get("act", "swiglu")).lower()
+    ckpt_dt = str(node.attrs.get("ckpt_dtype", "bf16") or "bf16").lower()
+    out_q = str(node.attrs.get("out_quant", "bf16") or "bf16").lower()
+    out_id = node.outputs[0].id
+    use_quant_path = (n % 16 == 0) and (
+        ckpt_dt in ("mxfp6", "mxfp8") or out_q in ("nvfp4", "mxfp8", "mxfp6", "mxfp4")
+    )
+    if use_quant_path:
+        from modeltape.ops.elementwise.quant_fused import launch_dequant_blk16_to_bf16, launch_gated_act_quant_fwd_raw
+
+        has_qout = out_q in ("nvfp4", "mxfp8", "mxfp6", "mxfp4") and (out_id, "q_data") in ctx.aux
+        has_ckpt = ckpt_dt in ("mxfp6", "mxfp8") and (out_id, "ckpt_g_data") in ctx.aux
+        o_data = ctx.get_aux(out_id, "q_data") if has_qout else out
+        o_sf = ctx.get_aux(out_id, "q_sf") if has_qout else None
+        launch_gated_act_quant_fwd_raw(
+            ctx, g, u, o_data, o_sf,
+            ctx.get_aux(out_id, "ckpt_g_data") if has_ckpt else None,
+            ctx.get_aux(out_id, "ckpt_g_sf") if has_ckpt else None,
+            ctx.get_aux(out_id, "ckpt_u_data") if has_ckpt else None,
+            ctx.get_aux(out_id, "ckpt_u_sf") if has_ckpt else None,
+            act_str, out_q if has_qout else "bf16", ckpt_dt if has_ckpt else "bf16", stream,
+        )
+        if has_qout:
+            launch_dequant_blk16_to_bf16(ctx, o_data, o_sf, out, n // 16, out_q, stream)
+        return
+
+    act_type = _GLU_ACT_MAP.get(act_str, 0)
     fn = ctx.get_csrc_fn(_GATED_SRC, "mt_gated_act_fwd")
     ctx.drv.launch(
         fn, (cdiv((n >> 4) + 1, 256), 1, 1), (256, 1, 1),
@@ -117,11 +143,25 @@ def launch_gated_act_fwd(
 def launch_gated_act_bwd(
     ctx: ExecContext, node: Node, ins: list[GpuTensor], outs: list[GpuTensor], stream: ctypes.c_void_p
 ) -> None:
-    dys, fwd_ins, _, grad_map, _ = extract_bwd_parts(node, ins, outs)
+    dys, fwd_ins, _, grad_map, fwd_out_ids = extract_bwd_parts(node, ins, outs)
     g, u = fwd_ins[0], fwd_ins[1]
     dg, du = grad_map[0], grad_map[1]
     n = g.numel
-    act_type = _GLU_ACT_MAP.get(str(node.attrs.get("act", "swiglu")).lower(), 0)
+    act_str = str(node.attrs.get("act", "swiglu")).lower()
+    ckpt_dt = str(node.attrs.get("ckpt_dtype", "bf16") or "bf16").lower()
+    fid = fwd_out_ids[0] if fwd_out_ids else -1
+    if (n % 16 == 0) and ckpt_dt in ("mxfp6", "mxfp8") and (fid, "ckpt_g_data") in ctx.aux:
+        from modeltape.ops.elementwise.quant_fused import launch_gated_act_quant_bwd_raw
+
+        launch_gated_act_quant_bwd_raw(
+            ctx, dys[0],
+            ctx.get_aux(fid, "ckpt_g_data"), ctx.get_aux(fid, "ckpt_g_sf"),
+            ctx.get_aux(fid, "ckpt_u_data"), ctx.get_aux(fid, "ckpt_u_sf"),
+            dg, du, act_str, ckpt_dt, stream,
+        )
+        return
+
+    act_type = _GLU_ACT_MAP.get(act_str, 0)
     fn = ctx.get_csrc_fn(_GATED_SRC, "mt_gated_act_bwd")
     ctx.drv.launch(
         fn, (cdiv((n >> 4) + 1, 256), 1, 1), (256, 1, 1),

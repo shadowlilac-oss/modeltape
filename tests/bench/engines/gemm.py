@@ -198,5 +198,158 @@ model BenchGEMM<M={M}, N={N}, K={K}>:
         except Exception as exc:
             record_row(BenchRow("gemm", f"GEMM {mlabel.upper()}", f"{M}x{N}x{K}", "f+b", status="FAIL", note=str(exc)[:140]))
 
+    _bench_advanced_gemm_modes(M, N, K, x, w, dy, yr, xr.grad, wr.grad, cublas_f, cublas_fb, it, flops_1, flops_3)
     del x, w, dy, xr, wr, yr
     cleanup_gpu()
+
+
+def _bench_advanced_gemm_modes(
+    M: int, N: int, K: int,
+    x: torch.Tensor, w: torch.Tensor, dy: torch.Tensor,
+    yr: torch.Tensor, dxr: torch.Tensor, dwr: torch.Tensor,
+    cublas_f: float, cublas_fb: float, it: int, flops_1: float, flops_3: float,
+) -> None:
+    """Parity + throughput benchmark for Adaptive, Mixed, Pair-GLU, PCA, Low-Rank & Fused Epilogue GEMMs."""
+    adv_specs = [
+        ("nvfp4_adaptive (1.25x)",  'precision="nvfp4_adaptive"',                 0.905, 0.85, 0.85),
+        ("nvfp4_adaptive (exact2)", 'precision="nvfp4_adaptive", pass2_frac=1.0', 0.990, 1.05, 0.85),
+        ("nvfp4_adaptive_rr",       'precision="nvfp4_adaptive_rr"',              0.720, 0.85, 0.72),
+        ("nvfp4_mixed",             'precision="nvfp4_mixed"',                    0.985, 0.85, 0.85),
+        ("nvfp4_adaptive_mixed",    'precision="nvfp4_adaptive_mixed"',           0.905, 0.85, 0.85),
+        ("epi_nvfp4",               'precision="nvfp4", epilogue="nvfp4"',        0.980, 0.95, 0.98),
+        ("epi_mxfp8",               'precision="nvfp4", epilogue="mxfp8"',        0.985, 0.95, 0.98),
+        ("epi_s2f6",                'precision="nvfp4", epilogue="s2f6"',         0.985, 0.95, 0.98),
+        ("epi_s2f6_rht",            'precision="nvfp4", epilogue="s2f6", rht=true', 0.985, 0.95, 0.98),
+    ]
+    for lbl, attr_s, cos_y_gate, ratio_gate, cos_min_gate in adv_specs:
+        src = f"""
+model BenchAdvGEMM<M={M}, N={N}, K={K}>:
+    param w: [N, K]
+    def forward(x: [M, K]) -> [M, N]:
+        return linear(x, w, {attr_s})
+"""
+        try:
+            r = SingleOpRunner(src)
+            r.set_input("x", x); r.set_param("w", w); r.set_grad_out(dy, 0)
+            r.run_fwdbwd()
+            y_mt, dx_mt, dw_mt = r.get_out(0), r.get_input_grad("x"), r.get_param_grad("w")
+            cg_ok = r.test_cudagraph()
+            c_y = min_cos_dict({"y": (y_mt, yr)})[0]
+            c_min, worst = min_cos_dict({"y": (y_mt, yr), "dx": (dx_mt, dxr), "dw": (dw_mt, dwr)})
+            mt_f = r.time_fwd_ms(3, it)
+            mt_fb = r.time_fwdbwd_ms(2, it)
+            sp = r.max_spills()
+            r.close()
+            del y_mt, dx_mt, dw_mt
+            cleanup_gpu()
+            tf_f = flops_1 / (mt_f * 1e9)
+            tf_fb = flops_3 / (mt_fb * 1e9)
+            ok = (sp == 0) and (c_y >= cos_y_gate) and (c_min >= cos_min_gate) and bool(cg_ok) and (mt_f / cublas_f <= ratio_gate)
+            record_row(BenchRow(
+                "gemm", f"GEMM {lbl}", f"{M}x{N}x{K}", "f+b",
+                mt_fb, cublas_fb, mt_fb / cublas_fb, f"{tf_f:5.1f}/{tf_fb:5.1f}TF",
+                c_min, sp, cg_ok, "PASS" if ok else "FAIL", f"y={c_y:.4f} {worst}",
+            ))
+        except Exception as exc:
+            record_row(BenchRow("gemm", f"GEMM {lbl}", f"{M}x{N}x{K}", "f+b", status="FAIL", note=str(exc)[:140]))
+
+    _bench_structured_pca_lowrank(M, N, K, w, dy, cublas_fb, it, flops_3)
+
+    # Pair-Routed 4:8 SwiGLU + 4:8-Sparse NVFP4 w_down (exact 0% pruning error!)
+    try:
+        g_in = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) * 0.5
+        u_in = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) * 0.5
+        src_pg = f"""
+model BenchPairGLU<M={M}, N={N}, K={K}>:
+    param w: [N, K]
+    def forward(g: [M, K], u: [M, K]) -> [M, N]:
+        h = pair_glu(g, u, act="swiglu", ckpt_dtype="mxfp6")
+        return linear(h, w, precision="nvfp4_pair_glu")
+"""
+        r = SingleOpRunner(src_pg)
+        r.set_input("g", g_in); r.set_input("u", u_in); r.set_param("w", w); r.set_grad_out(dy, 0)
+        r.run_fwdbwd()
+        y_mt = r.get_out(0)
+        cg_ok = r.test_cudagraph()
+        mt_fb = r.time_fwdbwd_ms(2, it)
+        sp = r.max_spills()
+        r.close()
+        # Exact FP32 reference for pair-routed SwiGLU + dense linear
+        h0 = (F.silu(g_in.float()) * u_in.float()).view(M, K // 8, 4, 2)
+        en = (h0 * h0).sum(dim=-1)
+        top2 = en.topk(2, dim=-1).indices
+        mask = torch.zeros_like(en).scatter_(-1, top2, 1.0).unsqueeze(-1)
+        h_ref = (h0 * mask).view(M, K)
+        y_ref = F.linear(h_ref, w.float())
+        c_y = min_cos_dict({"y": (y_mt, y_ref)})[0]
+        ok = (sp == 0) and bool(cg_ok) and (c_y >= 0.985)
+        record_row(BenchRow(
+            "gemm", "GEMM nvfp4_pair_glu + pair_glu", f"{M}x{N}x{K}", "f+b",
+            mt_fb, cublas_fb, mt_fb / cublas_fb, f"{flops_3 / (mt_fb * 1e9):5.1f}TF",
+            c_y, sp, cg_ok, "PASS" if ok else "FAIL", f"0%-prune-err y_cos={c_y:.5f}",
+        ))
+        del g_in, u_in, y_mt, h0, h_ref, y_ref
+        cleanup_gpu()
+    except Exception as exc:
+        record_row(BenchRow("gemm", "GEMM nvfp4_pair_glu", f"{M}x{N}x{K}", "f+b", status="FAIL", note=str(exc)[:140]))
+
+
+def _bench_structured_pca_lowrank(
+    M: int, N: int, K: int, w: torch.Tensor, dy: torch.Tensor, cublas_fb: float, it: int, flops_3: float,
+) -> None:
+    """Verify Block-PCA (`nvfp4_pca`) on correlated LLM activations & Low-Rank (`nvfp4_lowrank`) on rank-8 weights."""
+    # 1) Block-PCA on realistic 8x8 correlated-spectrum activations (rotated eigenbasis!)
+    try:
+        stds = torch.tensor([1.5, 1.0, 0.6, 0.35, 0.15, 0.12, 0.08, 0.06], device="cuda", dtype=torch.float32)
+        q_rand, _ = torch.linalg.qr(torch.randn(K // 8, 8, 8, device="cuda", dtype=torch.float32))
+        z = torch.randn(M, K // 8, 8, device="cuda", dtype=torch.float32) * stds
+        x_pca = torch.einsum("mbi,bij->mbj", z, q_rand).reshape(M, K).to(torch.bfloat16) * (1.0 / math.sqrt(K))
+        yr_pca = F.linear(x_pca.float(), w.float())
+        src_pca = f'model BenchPCA<M={M}, N={N}, K={K}>:\n    param w: [N, K]\n    def forward(x: [M, K]) -> [M, N]:\n        return linear(x, w, precision="nvfp4_pca", pass2_frac=0.15)\n'
+        r = SingleOpRunner(src_pca)
+        r.set_input("x", x_pca); r.set_param("w", w); r.set_grad_out(dy, 0)
+        r.run_fwdbwd()
+        y_mt = r.get_out(0)
+        cg_ok = r.test_cudagraph()
+        mt_fb = r.time_fwdbwd_ms(2, it)
+        sp = r.max_spills()
+        r.close()
+        c_y = min_cos_dict({"y": (y_mt, yr_pca)})[0]
+        ok = (sp == 0) and bool(cg_ok) and (c_y >= 0.960)
+        record_row(BenchRow(
+            "gemm", "GEMM nvfp4_pca (8x8 Block-PCA)", f"{M}x{N}x{K}", "f+b",
+            mt_fb, cublas_fb, mt_fb / cublas_fb, f"{flops_3 / (mt_fb * 1e9):5.1f}TF",
+            c_y, sp, cg_ok, "PASS" if ok else "FAIL", f"PCA-rot y_cos={c_y:.5f}",
+        ))
+        del q_rand, z, x_pca, yr_pca, y_mt
+        cleanup_gpu()
+    except Exception as exc:
+        record_row(BenchRow("gemm", "GEMM nvfp4_pca", f"{M}x{N}x{K}", "f+b", status="FAIL", note=str(exc)[:140]))
+
+    # 2) Sparse 4:8 + Dense Rank-8 Residual (`nvfp4_lowrank`) on weight with low-rank structure
+    try:
+        u_true = torch.randn(N, 8, device="cuda", dtype=torch.float32) * (1.5 / math.sqrt(8))
+        v_true = torch.randn(8, K, device="cuda", dtype=torch.float32) * (1.5 / math.sqrt(K))
+        w_lr = (w.float() + u_true @ v_true).to(torch.bfloat16)
+        x_lr = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) * (1.0 / math.sqrt(K))
+        yr_lr = F.linear(x_lr.float(), w_lr.float())
+        src_lr = f'model BenchLR<M={M}, N={N}, K={K}>:\n    param w: [N, K]\n    def forward(x: [M, K]) -> [M, N]:\n        return linear(x, w, precision="nvfp4_lowrank", rank=8)\n'
+        r = SingleOpRunner(src_lr)
+        r.set_input("x", x_lr); r.set_param("w", w_lr); r.set_grad_out(dy, 0)
+        r.run_fwdbwd()
+        y_mt = r.get_out(0)
+        cg_ok = r.test_cudagraph()
+        mt_fb = r.time_fwdbwd_ms(2, it)
+        sp = r.max_spills()
+        r.close()
+        c_y = min_cos_dict({"y": (y_mt, yr_lr)})[0]
+        ok = (sp == 0) and bool(cg_ok) and (c_y >= 0.950)
+        record_row(BenchRow(
+            "gemm", "GEMM nvfp4_lowrank (W4:8+UV^T)", f"{M}x{N}x{K}", "f+b",
+            mt_fb, cublas_fb, mt_fb / cublas_fb, f"{flops_3 / (mt_fb * 1e9):5.1f}TF",
+            c_y, sp, cg_ok, "PASS" if ok else "FAIL", f"rank8 y_cos={c_y:.5f}",
+        ))
+        del u_true, v_true, w_lr, x_lr, yr_lr, y_mt
+        cleanup_gpu()
+    except Exception as exc:
+        record_row(BenchRow("gemm", "GEMM nvfp4_lowrank", f"{M}x{N}x{K}", "f+b", status="FAIL", note=str(exc)[:140]))

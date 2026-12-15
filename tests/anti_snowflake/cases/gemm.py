@@ -27,6 +27,11 @@ def stress_gemm() -> None:
         ("mxfp8", 0.992),
         ("nvfp4", 0.980),
         ("nvfp4_sparse", 0.850),
+        ("nvfp4_adaptive", 0.850),
+        ("nvfp4_mixed", 0.850),
+        ("nvfp4_adaptive_mixed", 0.850),
+        ("nvfp4_pca", 0.850),
+        ("nvfp4_lowrank", 0.850),
     ]
     for sname, M, N, K in shapes:
         for prec, cos_gate in precs:
