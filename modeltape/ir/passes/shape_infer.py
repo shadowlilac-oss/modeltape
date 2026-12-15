@@ -42,14 +42,31 @@ def _infer_dca_mix_shape(nd: Node, ins: tuple[Value, ...], outs: tuple[Value, ..
     for h_idx in range(1, K):
         if ins[h_idx].shape != (T, D):
             raise ShapeError(f"{nd}: dca_mix history[{h_idx}] shape {ins[h_idx].shape} != {(T, D)}")
+    b_per_channel: bool | None = None
     for g_idx, cnt in enumerate(counts):
         wg, bg = ins[K + g_idx], ins[K + G + g_idx]
         exp_w = (D,) if (cnt == 1 and len(wg.shape) == 1) else (cnt, D)
-        exp_b = (K,) if (cnt == 1 and len(bg.shape) == 1) else (cnt, K)
         if wg.shape != exp_w:
             raise ShapeError(f"{nd}: dca_mix w[{g_idx}] shape {wg.shape} != expected {exp_w}")
-        if bg.shape != exp_b:
-            raise ShapeError(f"{nd}: dca_mix b[{g_idx}] shape {bg.shape} != expected {exp_b}")
+        if cnt == 1 and bg.shape in ((K,), (1, K)):
+            g_per_ch = False
+        elif cnt > 1 and bg.shape == (cnt, K):
+            g_per_ch = False
+        elif cnt == 1 and bg.shape in ((K, D), (1, K, D)):
+            g_per_ch = True
+        elif cnt > 1 and bg.shape == (cnt, K, D):
+            g_per_ch = True
+        else:
+            exp_scalar = (K,) if cnt == 1 else (cnt, K)
+            exp_ch = (K, D) if cnt == 1 else (cnt, K, D)
+            raise ShapeError(
+                f"{nd}: dca_mix b[{g_idx}] shape {bg.shape} != expected {exp_scalar} or {exp_ch}"
+            )
+        if b_per_channel is None:
+            b_per_channel = g_per_ch
+        elif b_per_channel != g_per_ch:
+            raise ShapeError(f"{nd}: cannot mix scalar and per-channel b in fused dca_mix")
+    nd.attrs["dca_b_per_channel"] = bool(b_per_channel)
     if len(outs) != M:
         raise ShapeError(f"{nd}: dca_mix output count {len(outs)} != total heads {M}")
     for o in outs:

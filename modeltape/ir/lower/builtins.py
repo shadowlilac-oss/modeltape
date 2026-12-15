@@ -107,6 +107,10 @@ def _emit_multi_output_builtin(
         w_val, b_val = in_vals[K], in_vals[K + 1]
         if len(w_val.shape) == 2:
             M = int(w_val.shape[0])
+        elif len(w_val.shape) == 1:
+            M = 1
+        elif len(b_val.shape) == 3:
+            M = int(b_val.shape[0])
         elif len(b_val.shape) == 2:
             M = int(b_val.shape[0])
         elif attrs.get("_dca_name") == "dca_mix3":

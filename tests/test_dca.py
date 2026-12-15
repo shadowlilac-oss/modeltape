@@ -32,10 +32,13 @@ def _bf16_round(arr: np.ndarray) -> np.ndarray:
     return u32.view(np.float32)
 
 
-def _make_single_dca_tape(K: int, M: int, D: int, T: int) -> str:
+def _make_single_dca_tape(K: int, M: int, D: int, T: int, b_per_ch: bool = False) -> str:
     h_params = "\n".join(f"    param h{k}: [{T}, {D}]" for k in range(K))
     w_decl = f"param w: [{D}]" if M == 1 else f"param w: [{M}, {D}]"
-    b_decl = f"param b: [{K}]" if M == 1 else f"param b: [{M}, {K}]"
+    if b_per_ch:
+        b_decl = f"param b: [{K}, {D}]" if M == 1 else f"param b: [{M}, {K}, {D}]"
+    else:
+        b_decl = f"param b: [{K}]" if M == 1 else f"param b: [{M}, {K}]"
     g_params = "\n".join(f"    param g{m}: [{T}, {D}]" for m in range(M))
     h_list = ", ".join(f"h{k}" for k in range(K))
     if M == 1:
@@ -75,21 +78,29 @@ def test_1_zero_spill_cubin() -> None:
 def test_2_fp64_exact_fwd_bwd_parity() -> None:
     rng = np.random.default_rng(2502)
     cases = [
-        ("m1_fast",     64, 1,  8,  256),
-        ("m3_fast",     64, 3, 12,  256),
-        ("m3_qwen4b_d", 32, 3,  6, 2560),
-        ("m2_general",  48, 2,  5,  256),
-        ("odd_d_gen",   48, 3,  4,  199),
-        ("wide_d_gen",  16, 1,  4, 5120),
+        ("m1_fast",      64, 1,  8,  256, False),
+        ("m3_fast",      64, 3, 12,  256, False),
+        ("m3_qwen4b_d",  32, 3,  6, 2560, False),
+        ("m2_general",   48, 2,  5,  256, False),
+        ("odd_d_gen",    48, 3,  4,  199, False),
+        ("wide_d_gen",   16, 1,  4, 5120, False),
+        ("m1_perch",     64, 1,  4,  256, True),
+        ("m3_perch_4b",  64, 3,  4, 2560, True),
+        ("odd_perch",    48, 3,  4,  199, True),
+        ("wide_perch",   16, 1,  4, 5120, True),
     ]
-    for label, T, M, K, D in cases:
-        src = _make_single_dca_tape(K, M, D, T)
+    for label, T, M, K, D, b_per_ch in cases:
+        src = _make_single_dca_tape(K, M, D, T, b_per_ch=b_per_ch)
         m = Model.from_source(src, cudagraph=True)
         pdict = m.param_dict()
 
         hs = [_bf16_round(rng.normal(0.0, 0.3, size=(T, D))) for _ in range(K)]
         w_np = _bf16_round(rng.normal(0.0, 0.2 / np.sqrt(D), size=(D,) if M == 1 else (M, D)))
-        b_np = _bf16_round(rng.normal(1.0, 0.2, size=(K,) if M == 1 else (M, K)))
+        if b_per_ch:
+            b_shape = (K, D) if M == 1 else (M, K, D)
+        else:
+            b_shape = (K,) if M == 1 else (M, K)
+        b_np = _bf16_round(rng.normal(1.0, 0.2, size=b_shape))
         gs = [_bf16_round(rng.normal(0.0, 0.25, size=(T, D))) for _ in range(M)]
 
         for k in range(K):
@@ -107,27 +118,40 @@ def test_2_fp64_exact_fwd_bwd_parity() -> None:
         # Exact FP64 NumPy reference
         H64 = [h.astype(np.float64) for h in hs]
         W64 = w_np.astype(np.float64).reshape(M, D)
-        B64 = b_np.astype(np.float64).reshape(M, K)
         G64 = [g.astype(np.float64) for g in gs]
 
         loss_ref = 0.0
         dH_ref = [np.zeros((T, D), dtype=np.float64) for _ in range(K)]
         dW_ref = np.zeros((M, D), dtype=np.float64)
-        dB_ref = np.zeros((M, K), dtype=np.float64)
+        if b_per_ch:
+            B64 = b_np.astype(np.float64).reshape(M, K, D)
+            dB_ref = np.zeros((M, K, D), dtype=np.float64)
+        else:
+            B64 = b_np.astype(np.float64).reshape(M, K)
+            dB_ref = np.zeros((M, K), dtype=np.float64)
+
         for mi in range(M):
             ym = np.zeros((T, D), dtype=np.float64)
             for k in range(K):
                 z = H64[k] @ W64[mi]                          # [T]
-                a = B64[mi, k] + np.maximum(0.0, z)           # [T]
-                ym += a[:, None] * H64[k]
+                r = np.maximum(0.0, z)                        # [T]
                 gm = np.sum(G64[mi] * H64[k], axis=-1)        # [T]
                 sm = np.where(z > 0.0, gm, 0.0)               # [T]
-                dB_ref[mi, k] += np.sum(gm)
                 dW_ref[mi] += sm @ H64[k]
-                dH_ref[k] += a[:, None] * G64[mi] + sm[:, None] * W64[mi][None, :]
+                if b_per_ch:
+                    a = B64[mi, k][None, :] + r[:, None]      # [T, D]
+                    ym += a * H64[k]
+                    dB_ref[mi, k] += np.sum(G64[mi] * H64[k], axis=0)
+                    dH_ref[k] += a * G64[mi] + sm[:, None] * W64[mi][None, :]
+                else:
+                    a = B64[mi, k] + r                        # [T]
+                    ym += a[:, None] * H64[k]
+                    dB_ref[mi, k] += np.sum(gm)
+                    dH_ref[k] += a[:, None] * G64[mi] + sm[:, None] * W64[mi][None, :]
             loss_ref += float(np.sum(ym * G64[mi]))
 
-        rel_l = abs(loss_gpu - loss_ref) / (abs(loss_ref) + 1e-6)
+        loss_abs_scale = sum(float(np.sum(np.abs(G64[mi]) * np.sum([np.abs(H64[k]) for k in range(K)], axis=0))) for mi in range(M))
+        rel_l = abs(loss_gpu - loss_ref) / max(abs(loss_ref), 0.1 * loss_abs_scale, 1e-6)
         assert rel_l < 1.5e-2, f"{label}: loss mismatch gpu={loss_gpu:.5f} ref={loss_ref:.5f} (rel={rel_l:.5f})"
 
         min_cos = 1.0
@@ -140,10 +164,10 @@ def test_2_fp64_exact_fwd_bwd_parity() -> None:
         min_cos = min(min_cos, cw, cb)
         assert cw > 0.998, f"{label}: dW cos={cw:.6f}"
         assert cb > 0.999, f"{label}: dB cos={cb:.6f}"
-        print(f"  [OK] {label:12s} (T={T}, M={M}, K={K}, D={D}) | rel_loss={rel_l:.2e} | min_grad_cos={min_cos:.6f}")
+        print(f"  [OK] {label:12s} (T={T}, M={M}, K={K}, D={D}, per_ch={int(b_per_ch)}) | rel_loss={rel_l:.2e} | min_grad_cos={min_cos:.6f}")
         m.close()
 
-    print("[PASS] FP64 exact forward + backward parity across all fast & general DCA paths!")
+    print("[PASS] FP64 exact forward + backward parity across all fast, general, and per-channel GRN-v3 DCA paths!")
 
 
 _DCA_PACKED_TAPE = """

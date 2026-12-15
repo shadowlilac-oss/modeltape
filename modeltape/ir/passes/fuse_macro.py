@@ -31,6 +31,7 @@ def _try_merge_sibling_dca(
         if (
             prev.op == OpKind.DCA_MIX
             and int(prev.attrs.get("dca_k", -1)) == K
+            and bool(prev.attrs.get("dca_b_per_channel", False)) == bool(nd.attrs.get("dca_b_per_channel", False))
             and tuple(v.id for v in prev.inputs[:K]) == h_key
             and prev.recompute_group == nd.recompute_group
             and prev.stage == nd.stage
