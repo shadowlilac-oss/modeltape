@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import struct
 from dataclasses import dataclass
 
@@ -13,6 +14,7 @@ from modeltape.runtime.tensor import GpuTensor
 
 ADAMW_CU = "optim/adamw_eco.cu"
 ADAFACTOR_CU = "optim/q_adafactor.cu"
+HYPERBALL_CU = "optim/hyperball_eco.cu"
 
 _MOM_MODE_MAP = {
     "none": 0,
@@ -109,6 +111,33 @@ def _c_u32(v: int) -> ctypes.c_uint32:
     return ctypes.c_uint32(int(v) & 0xFFFFFFFF)
 
 
+def _should_use_hyperball(
+    p: GpuTensor, enabled: bool, *, is_2d: bool, is_lookup: bool
+) -> bool:
+    """Apply Hyperball to 2D trunk weight matrices (excluding 1D/embeddings unless overridden on `p.hyperball`)."""
+    ov = getattr(p, "hyperball", None)
+    if ov is not None:
+        return bool(ov) and p.numel >= 16
+    return bool(enabled) and is_2d and (not is_lookup)
+
+
+def _measure_hyperball_radius(
+    p: GpuTensor, drv, stream, fn_frob_sq, sq_buf: GpuTensor
+) -> float:
+    """Measure initial Frobenius norm R = ||W_0||_F on GPU (returns 0.0 for zero-init tensors)."""
+    sq_buf.zero_(stream)
+    n_blks = cdiv(p.numel, 16)
+    drv.launch(
+        fn_frob_sq, (min(max(1, cdiv(n_blks, 256)), 256), 1, 1), (256, 1, 1),
+        [c_ptr(p.ptr), c_ptr(sq_buf.ptr), c_i64(p.numel)],
+        stream,
+    )
+    drv.stream_sync(stream)
+    sq = float(struct.unpack("<f", drv.memcpy_d2h(sq_buf.ptr, 4))[0])
+    r = math.sqrt(max(sq, 0.0))
+    return r if r > 1e-6 else 0.0
+
+
 def _alloc_mom_buffers(numel: int, mom_mode: int) -> tuple[GpuTensor | None, GpuTensor | None]:
     if mom_mode == 0:
         return None, None
@@ -162,6 +191,7 @@ class _ParamState:
     cb: int = 1
     tensor_scale: float = 1.0
     inv_tensor_scale: float = 1.0
+    hb_radius: float = 0.0
     m_data: GpuTensor | None = None
     m_scale: GpuTensor | None = None
     v_row: GpuTensor | None = None
@@ -192,6 +222,7 @@ class QAdafactor(Optimizer):
         scale_hysteresis: bool = True,
         nesterov: bool = True,
         cautious: bool = True,
+        hyperball: bool = False,
         seed: int = 1337,
         strict_spills: bool = True,
     ) -> None:
@@ -218,26 +249,38 @@ class QAdafactor(Optimizer):
         self.use_hyst = bool(scale_hysteresis)
         self.use_nesterov = bool(nesterov and self.mom_mode != 0)
         self.use_cautious = bool(cautious and self.mom_mode != 0)
+        self.hyperball = bool(hyperball)
         self.base_seed = int(seed)
         self._state: dict[int, _ParamState] = {}
 
         # Reusable GPU scratch for single-pass v_row/v_col reduction (shared across all params -> ~0 B/p!)
         max_g2_row = 16
         max_g2_col = 16
+        max_hb_numel = 0
         amax_buf = GpuTensor.alloc((1,), "i32", zero=True)
         self._get_cubin(ADAMW_CU)
         self._get_cubin(ADAFACTOR_CU)
         fn_amax = self._fn(ADAMW_CU, "mt_opt_amax_bf16")
         fn_qinit = self._fn(ADAMW_CU, "mt_opt_quant_master_init")
+        need_hb_cubin = self.hyperball or any(bool(getattr(p, "hyperball", False)) for p in self.params)
+        fn_frob_sq = self._fn(HYPERBALL_CU, "mt_opt_frob_sq_bf16") if need_hb_cubin else None
 
         for idx, p in enumerate(self.params):
             if len(p.shape) >= 2 and p.numel >= 256:
                 N = int(p.shape[-1])
                 M = int(p.numel // N)
+                hi_d, lo_d = (M, N) if M >= N else (N, M)
+                is_lookup = (hi_d >= 16384) and (hi_d >= 6.0 * lo_d)
                 G, rb, cb = _choose_tiled_groups(M, N, self.tiled_groups)
                 N_pad = (N + 3) & ~3
                 max_g2_row = max(max_g2_row, M * G)
                 max_g2_col = max(max_g2_col, G * N_pad)
+
+                hb_radius = 0.0
+                if fn_frob_sq is not None and _should_use_hyperball(p, self.hyperball, is_2d=True, is_lookup=is_lookup):
+                    hb_radius = _measure_hyperball_radius(p, self.drv, self.stream, fn_frob_sq, amax_buf)
+                    if hb_radius > 0.0:
+                        max_hb_numel = max(max_hb_numel, p.numel)
 
                 m_data, m_scale = _alloc_mom_buffers(p.numel, self.mom_mode)
                 p_mode, q_data, q_scale, tensor_scale, inv_tensor_scale, adopted = _resolve_or_init_master(
@@ -256,6 +299,7 @@ class QAdafactor(Optimizer):
                     cb=cb,
                     tensor_scale=tensor_scale,
                     inv_tensor_scale=inv_tensor_scale,
+                    hb_radius=hb_radius,
                     m_data=m_data,
                     m_scale=m_scale,
                     v_row=GpuTensor.alloc((M * G,), "f32", zero=True),
@@ -279,6 +323,8 @@ class QAdafactor(Optimizer):
         amax_buf.free()
         self._g2_row_scratch = GpuTensor.alloc((max_g2_row,), "f32", zero=True)
         self._g2_col_scratch = GpuTensor.alloc((max_g2_col,), "f32", zero=True)
+        self._hb_u_ws: GpuTensor | None = GpuTensor.alloc((max_hb_numel,), "bf16", zero=False) if max_hb_numel > 0 else None
+        self._hb_stats: GpuTensor | None = GpuTensor.alloc((3,), "f32", zero=True) if max_hb_numel > 0 else None
 
     def step(self, *, sync: bool = True) -> None:
         self.step_count += 1
@@ -290,6 +336,8 @@ class QAdafactor(Optimizer):
         fn_rc = self._fn(ADAFACTOR_CU, "mt_adafactor_v_rowcol_singlepass")
         fn_fin = self._fn(ADAFACTOR_CU, "mt_adafactor_v_ema_finalize")
         fns_2d: dict[int, ctypes.c_void_p] = {}
+        fn_hb_prep = self._fn(HYPERBALL_CU, "mt_q_adafactor_hb_prep") if self._hb_u_ws is not None else None
+        fns_hb_apply: dict[int, ctypes.c_void_p] = {}
 
         for p in self.params:
             g = p.grad
@@ -352,27 +400,66 @@ class QAdafactor(Optimizer):
                     ],
                     self.stream,
                 )
-                # 3. Single-pass 256-bit Q-Adafactor-ECO master + quantized momentum step!
+                # 3. Single-pass 256-bit Q-Adafactor-ECO (or 2-pass zero-sync Hyperball + ECO) step!
                 n_blks = cdiv(p.numel, 16)
-                self.drv.launch(
-                    fn_2d, (cdiv(n_blks, 256), 1, 1), (256, 1, 1),
-                    [
-                        c_ptr(p.ptr), c_ptr(g.ptr),
-                        c_ptr(st.v_row.ptr), c_ptr(st.v_col.ptr), c_ptr(st.v_row_mean.ptr),
-                        c_ptr(st.m_data.ptr if st.m_data is not None else 0),
-                        c_ptr(st.m_scale.ptr if st.m_scale is not None else 0),
-                        c_ptr(st.q_data.ptr if st.q_data is not None else 0),
-                        c_ptr(st.q_scale.ptr if st.q_scale is not None else 0),
-                        c_i32(M), c_i32(N), c_i32(G), c_i32(rb), c_i32(cb),
-                        c_f32(self.lr), c_f32(self.beta1), c_f32(self.eps), c_f32(self.wd),
-                        c_f32(bc1), c_f32(bc2), c_f32(eff_eco),
-                        c_f32(st.tensor_scale), c_f32(st.inv_tensor_scale),
-                        c_i32(self.mom_mode), c_i32(1 if self.use_sr else 0),
-                        c_i32(1 if self.use_hyst else 0), c_i32(1 if self.use_nesterov else 0),
-                        c_i32(1 if self.use_cautious else 0), _c_u32(rng_seed),
-                    ],
-                    self.stream,
-                )
+                if st.hb_radius > 0.0 and self._hb_u_ws is not None and self._hb_stats is not None and fn_hb_prep is not None:
+                    fn_hb_app = fns_hb_apply.get(st.master_mode)
+                    if fn_hb_app is None:
+                        fn_hb_app = self._fn(HYPERBALL_CU, f"mt_hb_eco_apply_{_MASTER_SUFFIX[st.master_mode]}")
+                        fns_hb_apply[st.master_mode] = fn_hb_app
+                    self.drv.memset_async(self._hb_stats.ptr, 0, 12, self.stream)
+                    self.drv.launch(
+                        fn_hb_prep, (cdiv(n_blks, 256), 1, 1), (256, 1, 1),
+                        [
+                            c_ptr(p.ptr), c_ptr(g.ptr),
+                            c_ptr(st.v_row.ptr), c_ptr(st.v_col.ptr), c_ptr(st.v_row_mean.ptr),
+                            c_ptr(st.m_data.ptr if st.m_data is not None else 0),
+                            c_ptr(st.m_scale.ptr if st.m_scale is not None else 0),
+                            c_ptr(self._hb_u_ws.ptr), c_ptr(self._hb_stats.ptr),
+                            c_i32(M), c_i32(N), c_i32(G), c_i32(rb), c_i32(cb),
+                            c_f32(self.beta1), c_f32(self.eps), c_f32(bc1), c_f32(bc2),
+                            c_i32(self.mom_mode), c_i32(1 if self.use_nesterov else 0),
+                            c_i32(1 if self.use_cautious else 0), _c_u32(rng_seed),
+                        ],
+                        self.stream,
+                    )
+                    self.drv.launch(
+                        fn_hb_app, (cdiv(n_blks, 256), 1, 1), (256, 1, 1),
+                        [
+                            c_ptr(p.ptr), c_ptr(self._hb_u_ws.ptr), c_ptr(self._hb_stats.ptr),
+                            c_ptr(st.m_data.ptr if st.m_data is not None else 0),
+                            c_ptr(st.m_scale.ptr if st.m_scale is not None else 0),
+                            c_ptr(st.q_data.ptr if st.q_data is not None else 0),
+                            c_ptr(st.q_scale.ptr if st.q_scale is not None else 0),
+                            c_i64(p.numel), c_f32(st.hb_radius), c_f32(self.lr),
+                            c_f32(self.beta1), c_f32(bc1), c_f32(eff_eco),
+                            c_f32(st.tensor_scale), c_f32(st.inv_tensor_scale),
+                            c_i32(self.mom_mode), c_i32(1 if self.use_sr else 0),
+                            c_i32(1 if self.use_hyst else 0),
+                            _c_u32(rng_seed), _c_u32(rng_seed ^ 0x55AA55AA),
+                        ],
+                        self.stream,
+                    )
+                else:
+                    self.drv.launch(
+                        fn_2d, (cdiv(n_blks, 256), 1, 1), (256, 1, 1),
+                        [
+                            c_ptr(p.ptr), c_ptr(g.ptr),
+                            c_ptr(st.v_row.ptr), c_ptr(st.v_col.ptr), c_ptr(st.v_row_mean.ptr),
+                            c_ptr(st.m_data.ptr if st.m_data is not None else 0),
+                            c_ptr(st.m_scale.ptr if st.m_scale is not None else 0),
+                            c_ptr(st.q_data.ptr if st.q_data is not None else 0),
+                            c_ptr(st.q_scale.ptr if st.q_scale is not None else 0),
+                            c_i32(M), c_i32(N), c_i32(G), c_i32(rb), c_i32(cb),
+                            c_f32(self.lr), c_f32(self.beta1), c_f32(self.eps), c_f32(self.wd),
+                            c_f32(bc1), c_f32(bc2), c_f32(eff_eco),
+                            c_f32(st.tensor_scale), c_f32(st.inv_tensor_scale),
+                            c_i32(self.mom_mode), c_i32(1 if self.use_sr else 0),
+                            c_i32(1 if self.use_hyst else 0), c_i32(1 if self.use_nesterov else 0),
+                            c_i32(1 if self.use_cautious else 0), _c_u32(rng_seed),
+                        ],
+                        self.stream,
+                    )
 
         if sync:
             self.drv.stream_sync(self.stream)
@@ -394,8 +481,13 @@ class QAdafactor(Optimizer):
                 if t is not None:
                     t.free()
         self._state.clear()
-        if getattr(self, "_g2_row_scratch", None) is not None:
-            self._g2_row_scratch.free()
-        if getattr(self, "_g2_col_scratch", None) is not None:
-            self._g2_col_scratch.free()
+        for t in (
+            getattr(self, "_g2_row_scratch", None),
+            getattr(self, "_g2_col_scratch", None),
+            getattr(self, "_hb_u_ws", None),
+            getattr(self, "_hb_stats", None),
+        ):
+            if t is not None:
+                t.free()
+        self._hb_u_ws = self._hb_stats = None
         super().close()

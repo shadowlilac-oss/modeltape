@@ -36,12 +36,12 @@ _OPT_TENSOR_FIELDS: tuple[str, ...] = (
 _OPT_SCALAR_FIELDS: tuple[str, ...] = (
     "idx", "is_2d", "use_soap", "master_mode", "adopted_master",
     "M", "N", "G", "rb", "cb", "bm", "bn", "nb_l", "nb_r",
-    "use_left", "use_right", "is_identity", "tensor_scale", "inv_tensor_scale",
+    "use_left", "use_right", "is_identity", "tensor_scale", "inv_tensor_scale", "hb_radius",
 )
 _OPT_HPARAM_ATTRS: tuple[str, ...] = (
     "base_seed", "master_dtype", "master_mode", "mom_dtype", "mom_mode",
     "beta1", "beta2", "eps", "eco_alpha", "shampoo_beta", "precond_freq",
-    "max_precond_dim", "tiled_groups", "use_sr", "use_hyst", "use_nesterov", "use_cautious",
+    "max_precond_dim", "tiled_groups", "use_sr", "use_hyst", "use_nesterov", "use_cautious", "hyperball",
 )
 
 
@@ -410,3 +410,5 @@ def restore_optimizer_state(
     finally:
         if st_opt is not None:
             st_opt.close()
+    if hasattr(optimizer, "_sync_state_tables"):
+        optimizer._sync_state_tables()
