@@ -32,6 +32,17 @@ class EvalResult:
     num_loss_tokens: int
     elapsed_s: float
 
+    def to_metrics(self) -> dict[str, float]:
+        """Return canonical scalar metrics dictionary ready for `ScalarLogger.log(..., stage=...)`."""
+        return {
+            "loss": self.loss,
+            "ppl": self.perplexity,
+            "mean_batch_loss": self.mean_batch_loss,
+            "tokens": float(self.num_tokens),
+            "loss_tokens": float(self.num_loss_tokens),
+            "eval_ms": self.elapsed_s * 1000.0,
+        }
+
 
 def _find_overlapping_grads(model: Any) -> list[GpuTensor]:
     """Identify `p.grad` tensors whose StaticArena byte range overlaps any forward-node output."""

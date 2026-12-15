@@ -117,13 +117,45 @@ class ProfileSession:
         self._orig_opt_step: Any = None
         self._last_step_record: dict[str, Any] | None = None
 
-    def __enter__(self) -> ProfileSession:
+    @property
+    def has_recorded_steps(self) -> bool:
+        return bool(self._recorded_steps)
+
+    def attach_gpu(self) -> None:
+        """Attach hardware cuEvent timer and hook onto `model.executor` (idempotent)."""
         ex = getattr(self.model, "executor", None)
-        if ex is not None:
+        if ex is None:
+            return
+        if self._timer is None:
             self._timer = _CudaEventTimer(ex.drv)
             self._timer.ensure_pool(len(self.model.graph.nodes) * 2 + 8)
-            ex._profiler = self
+        ex._profiler = self
 
+    def detach_gpu(self) -> None:
+        """Detach profiler hook from `model.executor` so subsequent steps run pure CUDA Graphs."""
+        ex = getattr(self.model, "executor", None)
+        if ex is not None and getattr(ex, "_profiler", None) is self:
+            ex._profiler = None
+
+    def close(self, *, save: bool | None = None, only_if_recorded: bool = False) -> Path | None:
+        """Detach hooks, optionally export XProf JSON to `logdir`, and free CUDA timing events."""
+        self.detach_gpu()
+        if self._orig_opt_step is not None and self.optimizer is not None:
+            self.optimizer.step = self._orig_opt_step
+            self._orig_opt_step = None
+        saved: Path | None = None
+        do_save = self.auto_save if save is None else bool(save)
+        try:
+            if do_save and (not only_if_recorded or self.has_recorded_steps):
+                saved = self.save()
+        finally:
+            if self._timer is not None:
+                self._timer.close()
+                self._timer = None
+        return saved
+
+    def __enter__(self) -> ProfileSession:
+        self.attach_gpu()
         if self.optimizer is not None and hasattr(self.optimizer, "step"):
             self._orig_opt_step = self.optimizer.step
             prof = self
@@ -138,17 +170,7 @@ class ProfileSession:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        ex = getattr(self.model, "executor", None)
-        if ex is not None and getattr(ex, "_profiler", None) is self:
-            ex._profiler = None
-        if self._orig_opt_step is not None and self.optimizer is not None:
-            self.optimizer.step = self._orig_opt_step
-            self._orig_opt_step = None
-        if self._timer is not None:
-            self._timer.close()
-            self._timer = None
-        if self.auto_save:
-            self.save()
+        self.close(save=self.auto_save, only_if_recorded=False)
 
     def should_profile_current_step(self) -> bool:
         return True if self.target_steps is None else (self._step_counter in self.target_steps)

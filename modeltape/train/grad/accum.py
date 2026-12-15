@@ -64,27 +64,49 @@ class GradAccumulator:
         self._closed: bool = False
 
         if self._grads and self.accum_steps > 1:
-            offsets: list[tuple[int, str]] = []
-            total = 0
-            for g in self._grads:
-                b_dt = g.dtype if dt_lo == "same" else dt_lo
-                nb = g.numel * DTYPE_BYTES[b_dt]
-                offsets.append((total, b_dt))
-                total = align_up(total + max(16, nb))
+            self._ensure_slab()
 
-            self._slab_bytes = total
-            self._slab_ptr = self._rt.drv.alloc(total)
-            for g, (off, b_dt) in zip(self._grads, offsets):
-                self.buffers.append(
-                    GpuTensor(
-                        ptr=self._slab_ptr + off,
-                        shape=g.shape,
-                        dtype=b_dt,
-                        owns_memory=False,
-                        name=f"{g.name}.accum",
-                    )
+    def _ensure_slab(self) -> None:
+        """Lazily allocate the single contiguous 256B-aligned GPU accumulation slab once."""
+        if self._slab_ptr or not self._grads:
+            return
+        offsets: list[tuple[int, str]] = []
+        total = 0
+        for g in self._grads:
+            b_dt = g.dtype if self.accum_dtype == "same" else self.accum_dtype
+            nb = g.numel * DTYPE_BYTES[b_dt]
+            offsets.append((total, b_dt))
+            total = align_up(total + max(16, nb))
+
+        self._slab_bytes = total
+        self._slab_ptr = self._rt.drv.alloc(total)
+        self.buffers.clear()
+        for g, (off, b_dt) in zip(self._grads, offsets):
+            self.buffers.append(
+                GpuTensor(
+                    ptr=self._slab_ptr + off,
+                    shape=g.shape,
+                    dtype=b_dt,
+                    owns_memory=False,
+                    name=f"{g.name}.accum",
                 )
-            self._desc = build_multi_desc(self._grads, self.buffers)
+            )
+        self._desc = build_multi_desc(self._grads, self.buffers)
+
+    def set_accum_steps(self, accum_steps: int) -> None:
+        """Dynamically change `accum_steps` between optimizer steps (lazily allocates slab if >1)."""
+        if self._closed:
+            raise RuntimeError("GradAccumulator has been closed")
+        n = int(accum_steps)
+        if n < 1:
+            raise ValueError(f"accum_steps must be >= 1, got {accum_steps}")
+        if self._count != 0:
+            raise RuntimeError(
+                f"Cannot change accum_steps while {self._count} micro-batches are pending; call finalize() or reset() first"
+            )
+        self.accum_steps = n
+        if n > 1 and self._grads:
+            self._ensure_slab()
 
     @property
     def micro_step(self) -> int:
