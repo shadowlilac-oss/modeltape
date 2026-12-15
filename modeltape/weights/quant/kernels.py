@@ -405,3 +405,4 @@ def dequant_param_to_bf16_gpu(
     t.ptr = bf16_ptr
     t.dtype = "bf16"
     t.owns_memory = True
+    t.mark_dirty()

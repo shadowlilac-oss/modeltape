@@ -29,36 +29,17 @@ from modeltape.ops.gemm.quant import (
 )
 from modeltape.ops.gemm.l2_plan import (
     SM121_NUM_SMS,
+    _bs_smem_bytes,
     _choose_tile_m,
     _compute_l2_swizzle,
+    _hmma_smem_bytes,
     _plan_l2_and_splitk,
     _plan_l2_single_pass,
 )
+from modeltape.ops.gemm.horiz import launch_gemm_horiz, launch_parallel_splitk_bs, prepare_gemm_horiz
+from modeltape.ops.gemm.weight_cache import get_weight_cache_override
 from modeltape.runtime.cuda_driver import c_f32, c_i32, c_ptr
 from modeltape.runtime.tensor import GpuTensor
-
-
-def _bs_smem_bytes(mode: int, tile_m: int, use_tma_epi: bool) -> int:
-    is_sparse = mode in (1, 3)
-    is_mxfp8 = mode in (2, 3)
-    a_kb = 64
-    b_kb = 128 if is_sparse else 64
-    sf_b = 4 if is_mxfp8 else 8
-    e_b = 16 if is_sparse else 0
-    stages = (2 if tile_m == 256 else 3) if is_sparse else (3 if tile_m == 256 else 4)
-    sc_b = 16384 if use_tma_epi else 8192
-    raw = (
-        stages * (tile_m * a_kb + 128 * b_kb + tile_m * sf_b + 128 * sf_b + tile_m * e_b)
-        + sc_b
-        + 512
-    )
-    return ((raw + 127) // 128) * 128
-
-
-def _hmma_smem_bytes(tile_m: int) -> int:
-    stages = 3 if tile_m == 256 else 4
-    raw = stages * (tile_m * 64 + 128 * 64) + 8192 + 512
-    return ((raw + 127) // 128) * 128
 
 
 def launch_gemm_bf16_hmma(
@@ -71,6 +52,8 @@ def launch_gemm_bf16_hmma(
     K: int,
     op_mode: int,
     stream: ctypes.c_void_p,
+    *,
+    accum_c: bool = False,
 ) -> None:
     """Launch persistent warp-spec SM121A BF16 HMMA.16816.F32 (op_mode: 0=NT, 1=NN, 2=TN)."""
     drv = ctx.drv
@@ -114,7 +97,7 @@ def launch_gemm_bf16_hmma(
             c_ptr(a_ptr), c_ptr(b_ptr), c_ptr(c_ptr_addr),
             c_i32(M), c_i32(N), c_i32(K),
             c_i32(num_m_tiles), c_i32(num_n_tiles), c_i32(total_tiles),
-            c_i32(swz_grp), c_i32(sweep_m),
+            c_i32(swz_grp), c_i32(sweep_m), c_i32(1 if accum_c else 0),
         ],
         stream,
         smem_bytes=_hmma_smem_bytes(tile_m),
@@ -141,6 +124,7 @@ def launch_gemm_raw_blockscaled(
     tile_m: int | None = None,
     m_rows_phys: int | None = None,
     n_rows_phys: int | None = None,
+    accum_c: bool = False,
 ) -> None:
     """Direct persistent SM121A block-scaled GEMM launcher (modes: 0=NVFP4_D, 1=NVFP4_SP48, 2=MXFP8_D, 3=MXFP8_SP24)."""
     drv = ctx.drv
@@ -161,13 +145,15 @@ def launch_gemm_raw_blockscaled(
 
     a_bpe = (0.640625 if is_mxfp8 else 0.34375) if is_sparse else (1.03125 if is_mxfp8 else 0.5625)
     b_bpe = (1.015625 if is_mxfp8 else 0.53125) if is_sparse else (1.03125 if is_mxfp8 else 0.5625)
-    swz_grp, sweep_m, pol_flags, split_k = _plan_l2_and_splitk(
-        M, N, K_pad, tm, 128, num_k_tiles, a_bpe, b_bpe
+    swz_grp, sweep_m, pol_flags, split_k, use_par_sk = _plan_l2_and_splitk(
+        M, N, K_pad, tm, 128, num_k_tiles, a_bpe, b_bpe, allow_parallel_sk=(mode in (0, 2)),
     )
 
     use_tma_epi = (
-        tm == 256
-        and mode in (1, 2, 3)
+        (not accum_c)
+        and (not use_par_sk)
+        and tm == 256
+        and mode in (0, 1, 2, 3)
         and (N % 8 == 0)
         and (c_ptr_addr % 16 == 0)
     )
@@ -178,6 +164,14 @@ def launch_gemm_raw_blockscaled(
         drv, b_ptr, b_rows, k_phys_b, b_kb, 128,
         CU_TENSOR_MAP_SWIZZLE_128B if is_sparse else CU_TENSOR_MAP_SWIZZLE_64B,
     )
+    if use_par_sk and split_k > 1:
+        launch_parallel_splitk_bs(
+            ctx, mode, tm, tmap_a, tmap_b, sfa_ptr, sfb_ptr, e_ptr, c_ptr_addr,
+            sA_pair_ptr, sB_pair_ptr, outer_scale, M, N, num_k_tiles, split_k,
+            num_m_tiles, num_n_tiles, total_tiles, swz_grp, sweep_m, pol_flags,
+            accum_c, _bs_smem_bytes(mode, tm, False), stream,
+        )
+        return
     tmap_c = (
         encode_tma_2d_u8(drv, c_ptr_addr, M, N * 2, 128, 8, CU_TENSOR_MAP_SWIZZLE_128B)
         if use_tma_epi
@@ -185,6 +179,7 @@ def launch_gemm_raw_blockscaled(
     )
 
     fn_map = {
+        (0, 256, True):  "mt_gemm_nvfp4_d_256_tma",
         (0, 256, False): "mt_gemm_nvfp4_d_256_stg",
         (0, 128, False): "mt_gemm_nvfp4_d_128_stg",
         (1, 256, True):  "mt_gemm_nvfp4_sp_256_tma",
@@ -199,15 +194,16 @@ def launch_gemm_raw_blockscaled(
     }
     fn_first = ctx.get_csrc_fn("gemm/gemm_blockscaled.cu", fn_map[(mode, tm, use_tma_epi)])
     smem_first = _bs_smem_bytes(mode, tm, use_tma_epi)
-    fn_accum = ctx.get_csrc_fn("gemm/gemm_blockscaled.cu", fn_map[(mode, tm, False)]) if split_k > 1 else fn_first
-    smem_accum = _bs_smem_bytes(mode, tm, False) if split_k > 1 else smem_first
+    need_stg = accum_c or (split_k > 1)
+    fn_accum = ctx.get_csrc_fn("gemm/gemm_blockscaled.cu", fn_map[(mode, tm, False)]) if need_stg else fn_first
+    smem_accum = _bs_smem_bytes(mode, tm, False) if need_stg else smem_first
 
     for s in range(split_k):
         k0 = (s * num_k_tiles) // split_k
         k1 = ((s + 1) * num_k_tiles) // split_k
         if k1 <= k0:
             continue
-        is_acc = 1 if s > 0 else 0
+        is_acc = 1 if (accum_c or s > 0) else 0
         drv.launch(
             fn_accum if is_acc else fn_first,
             (total_tiles, 1, 1),
@@ -244,6 +240,8 @@ def _launch_online_blockscaled(
     b_ws_prefix: str = "",
     skip_a: bool = False,
     skip_b: bool = False,
+    accum_c: bool = False,
+    b_override: tuple[int, int, int] | None = None,
 ) -> None:
     """Online BF16 -> NVFP4/MXFP8 quant (with optional SR & shared-cache bypass) + persistent GEMM."""
     tm = _choose_tile_m(M, N)
@@ -252,6 +250,7 @@ def _launch_online_blockscaled(
             ctx, mode, a_ptr, b_ptr, M, N, K, tm, op_mode, stream,
             use_sr_a=use_sr_a, sr_seed=sr_seed,
             a_ws_prefix=a_ws_prefix, b_ws_prefix=b_ws_prefix, skip_a=skip_a, skip_b=skip_b,
+            b_override=b_override,
         )
     )
     launch_gemm_raw_blockscaled(
@@ -264,6 +263,7 @@ def _launch_online_blockscaled(
         tile_m=tm,
         m_rows_phys=M_pad,
         n_rows_phys=N_pad,
+        accum_c=accum_c,
     )
 
 
@@ -313,6 +313,9 @@ def _resolve_bwd_dual_modes(node: Node, M: int, K: int, N: int) -> tuple[int, in
 
 def prepare_gemm(ctx: ExecContext, node: Node) -> None:
     """Eager workspace pre-allocation for GEMM nodes (auto-warmed before CUDA Graph capture)."""
+    if node.op == OpKind.GEMM_HORIZ:
+        prepare_gemm_horiz(ctx, node)
+        return
     if node.op == OpKind.GEMM:
         x, w = node.inputs[0], node.inputs[1]
         M, K, N = numel(x.shape[:-1]), x.shape[-1], w.shape[0]
@@ -364,6 +367,13 @@ def prepare_gemm(ctx: ExecContext, node: Node) -> None:
             _get_workspace(ctx, st, "e", (mp // tm) * (kp // tk) * tm * 16)
         if not is_mxfp8:
             _get_workspace(ctx, st, "scales", 32)
+        if not is_sparse:
+            bpe = 1.03125 if is_mxfp8 else 0.5625
+            _, _, _, sk, par_sk = _plan_l2_and_splitk(
+                mm, nn, kp, tm, 128, kp // tk, bpe, bpe, allow_parallel_sk=True,
+            )
+            if par_sk and sk > 1:
+                _get_workspace(ctx, st, "sk_part", sk * mm * nn * 4)
         if prec in ("nvfp4_adaptive", "nvfp4_adaptive_rr", "nvfp4_adaptive_mixed", "nvfp4_pca"):
             num_mk = (mp // tm) * (kp // 256)
             _get_workspace(ctx, st, "aq2", mp * (kp // 4))
@@ -403,10 +413,12 @@ def _dispatch_one_gemm(
     stream: ctypes.c_void_p,
     *,
     is_bwd: bool,
+    accum_c: bool = False,
+    b_tensor: GpuTensor | None = None,
 ) -> None:
     prec = _resolve_precision(node, M, N, K)
     if prec == "bf16":
-        launch_gemm_bf16_hmma(ctx, a_ptr, b_ptr, c_ptr_addr, M, N, K, op_mode, stream)
+        launch_gemm_bf16_hmma(ctx, a_ptr, b_ptr, c_ptr_addr, M, N, K, op_mode, stream, accum_c=accum_c)
         return
 
     seed = (int(node.id) * 2654435761 + op_mode * 9973) & 0x7FFFFFFF
@@ -478,35 +490,46 @@ def _dispatch_one_gemm(
                     pass2_frac=frac, is_rr=False, use_sr_a=True, sr_seed=seed,
                 )
             else:
-                _launch_online_blockscaled(ctx, 1, a_ptr, b_ptr, c_ptr_addr, M, N, K, 1, stream, use_sr_a=True, sr_seed=seed)
+                _launch_online_blockscaled(
+                    ctx, 1, a_ptr, b_ptr, c_ptr_addr, M, N, K, 1, stream,
+                    use_sr_a=True, sr_seed=seed, accum_c=accum_c,
+                )
             return
         _launch_online_blockscaled(
             ctx, 3, a_ptr, b_ptr, c_ptr_addr, M, N, K, 2, stream,
-            use_sr_a=True, sr_seed=seed, b_ws_prefix=b_pfx, skip_b=skip_b,
+            use_sr_a=True, sr_seed=seed, b_ws_prefix=b_pfx, skip_b=skip_b, accum_c=accum_c,
         )
         return
 
     if prec not in _BASE_MODE_MAP:
         allowed = "|".join(sorted(set(_BASE_MODE_MAP) | _ADVANCED_PRECS | {"bf16", "auto"}))
         raise ValueError(f"Unsupported GEMM precision={prec!r} (expected {allowed})")
+    mode = _BASE_MODE_MAP[prec]
+    b_ov = get_weight_cache_override(b_tensor, mode, is_col=(op_mode == 1)) if (b_tensor is not None and op_mode in (0, 1)) else None
     _launch_online_blockscaled(
-        ctx, _BASE_MODE_MAP[prec], a_ptr, b_ptr, c_ptr_addr, M, N, K, op_mode, stream,
-        use_sr_a=is_bwd, sr_seed=seed, a_ws_prefix=a_pfx, b_ws_prefix=b_pfx, skip_a=skip_a, skip_b=skip_b,
+        ctx, mode, a_ptr, b_ptr, c_ptr_addr, M, N, K, op_mode, stream,
+        use_sr_a=is_bwd, sr_seed=seed, a_ws_prefix=a_pfx, b_ws_prefix=b_pfx,
+        skip_a=skip_a, skip_b=skip_b, accum_c=accum_c, b_override=b_ov,
     )
 
 
 def launch_gemm(
     ctx: ExecContext, node: Node, ins: list[GpuTensor], outs: list[GpuTensor], stream: ctypes.c_void_p
 ) -> None:
+    if node.op == OpKind.GEMM_HORIZ:
+        launch_gemm_horiz(ctx, node, ins, outs, stream)
+        return
     if node.op == OpKind.GEMM:
         x, w, y = ins[0], ins[1], outs[0]
-        _dispatch_one_gemm(ctx, node, x.ptr, w.ptr, y.ptr, numel(x.shape[:-1]), w.shape[0], x.shape[-1], 0, stream, is_bwd=False)
+        _dispatch_one_gemm(ctx, node, x.ptr, w.ptr, y.ptr, numel(x.shape[:-1]), w.shape[0], x.shape[-1], 0, stream, is_bwd=False, b_tensor=w)
         return
 
     if node.op == OpKind.BWD_GEMM:
         dys, fwd_ins, _, grad_map, _ = extract_bwd_parts(node, ins, outs)
         dy, x, w = dys[0], fwd_ins[0], fwd_ins[1]
         M, K, N = numel(x.shape[:-1]), x.shape[-1], w.shape[0]
+        dx_acc = "_dx_accum_in_idx" in node.attrs
+        dw_acc = "_dw_accum_in_idx" in node.attrs
         dual_modes = _resolve_bwd_dual_modes(node, M, K, N) if (0 in grad_map and 1 in grad_map) else None
         if dual_modes is not None:
             dx_mode, dw_mode = dual_modes
@@ -521,23 +544,36 @@ def launch_gemm(
                 )
             else:
                 alloc_dual_dy_buffers(ctx, stream, dx_mode, dw_mode, M, N, tm_dx, tm_dw, pfx)
+            w_col_ov = get_weight_cache_override(w, dx_mode, is_col=True)
             _launch_online_blockscaled(
                 ctx, dx_mode, dy.ptr, w.ptr, grad_map[0].ptr, M, K, N, 1, stream,
                 use_sr_a=True, sr_seed=seed_dx, a_ws_prefix=f"{pfx}dx_", skip_a=True,
+                accum_c=dx_acc, b_override=w_col_ov,
             )
             dw_xc = node.attrs.get("_dw_x_qcache")
             b_pfx = f"qcb{dw_xc[1]}_" if dw_xc is not None else ""
+            dwx_aux_id = node.attrs.get("_dw_x_aux_id")
+            b_ov = None
+            if dwx_aux_id is not None:
+                aid = int(dwx_aux_id)
+                sp_t = ctx.aux.get((aid, "dwx_sp"))
+                b_ov = (
+                    ctx.get_aux(aid, "dwx_q").ptr,
+                    ctx.get_aux(aid, "dwx_sf").ptr,
+                    sp_t.ptr if sp_t is not None else 0,
+                )
             _launch_online_blockscaled(
                 ctx, dw_mode, dy.ptr, x.ptr, grad_map[1].ptr, N, K, M, 2, stream,
                 use_sr_a=True, sr_seed=seed_dw, a_ws_prefix=f"{pfx}dw_", skip_a=True,
                 b_ws_prefix=b_pfx, skip_b=(dw_xc is not None and dw_xc[0] == "get"),
+                accum_c=dw_acc, b_override=b_ov,
             )
             return
 
         if 0 in grad_map:
-            _dispatch_one_gemm(ctx, node, dy.ptr, w.ptr, grad_map[0].ptr, M, K, N, 1, stream, is_bwd=True)
+            _dispatch_one_gemm(ctx, node, dy.ptr, w.ptr, grad_map[0].ptr, M, K, N, 1, stream, is_bwd=True, accum_c=dx_acc, b_tensor=w)
         if 1 in grad_map:
-            _dispatch_one_gemm(ctx, node, dy.ptr, x.ptr, grad_map[1].ptr, N, K, M, 2, stream, is_bwd=True)
+            _dispatch_one_gemm(ctx, node, dy.ptr, x.ptr, grad_map[1].ptr, N, K, M, 2, stream, is_bwd=True, accum_c=dw_acc)
         return
 
     raise NotImplementedError(f"launch_gemm cannot handle {node.op}")

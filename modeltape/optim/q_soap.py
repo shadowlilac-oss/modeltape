@@ -12,8 +12,12 @@ from modeltape.optim._soap_batch import (
     SoapShapeBatch,
     build_soap_shape_batches,
     launch_batch_fused_step,
-    launch_batch_gram_ema,
     step_unfused_param,
+)
+from modeltape.optim._soap_fast import (
+    SOAP_GRAM_128_CU,
+    launch_batch_gram_ema_fast,
+    launch_batch_l2_slab_step,
 )
 from modeltape.optim.base import Optimizer
 from modeltape.optim.q_adafactor import (
@@ -150,6 +154,7 @@ class QSOAP(Optimizer):
         beta2: float = 0.95,
         shampoo_beta: float = 0.95,
         precond_freq: int = 10,
+        gram_freq: int = 1,
         max_precond_dim: int = 256,
         max_soap_aspect: float = 6.0,
         min_embed_dim: int = 16384,
@@ -183,6 +188,8 @@ class QSOAP(Optimizer):
         self.beta2 = float(beta2)
         self.shampoo_beta = float(shampoo_beta)
         self.precond_freq = max(1, int(precond_freq))
+        self.gram_freq = max(1, int(gram_freq))
+        self._last_gram_step = 0
         self.max_precond_dim = min(512, max(16, int(max_precond_dim)))
         self.max_soap_aspect = float(max_soap_aspect)
         self.min_embed_dim = int(min_embed_dim)
@@ -209,6 +216,7 @@ class QSOAP(Optimizer):
         self._get_cubin(SOAP_ROT_STEP_CU)
         if self._fused_batch:
             self._get_cubin(SOAP_FUSED_BATCH_CU)
+            self._get_cubin(SOAP_GRAM_128_CU)
         fn_eye = self._fn(SOAP_GRAM_QR_CU, "mt_soap_init_eye_bf16")
         fn_amax = self._fn(ADAMW_CU, "mt_opt_amax_bf16")
         fn_qinit = self._fn(ADAMW_CU, "mt_opt_quant_master_init")
@@ -341,21 +349,20 @@ class QSOAP(Optimizer):
                 self.drv.memcpy_d2d_async(q_p, self._ws_q.ptr, q_nbytes, self.stream)
 
     def _launch_gram_ema(
-        self, st: _SoapState, g_ptr: int, fn_gl: ctypes.c_void_p, fn_gr: ctypes.c_void_p
+        self, st: _SoapState, g_ptr: int, fn_gl: ctypes.c_void_p, fn_gr: ctypes.c_void_p, gram_beta: float
     ) -> None:
-        sb = self.shampoo_beta
         if st.use_left:
             assert st.L_stat is not None
             self.drv.launch(
                 fn_gl, (cdiv(st.bm, 64), cdiv(st.bm, 64), st.nb_l), (128, 1, 1),
-                [c_ptr(g_ptr), c_ptr(st.L_stat.ptr), c_i32(st.M), c_i32(st.N), c_i32(st.bm), c_f32(sb)],
+                [c_ptr(g_ptr), c_ptr(st.L_stat.ptr), c_i32(st.M), c_i32(st.N), c_i32(st.bm), c_f32(gram_beta)],
                 self.stream,
             )
         if st.use_right:
             assert st.R_stat is not None
             self.drv.launch(
                 fn_gr, (cdiv(st.bn, 64), cdiv(st.bn, 64), st.nb_r), (128, 1, 1),
-                [c_ptr(g_ptr), c_ptr(st.R_stat.ptr), c_i32(st.M), c_i32(st.N), c_i32(st.bn), c_f32(sb)],
+                [c_ptr(g_ptr), c_ptr(st.R_stat.ptr), c_i32(st.M), c_i32(st.N), c_i32(st.bn), c_f32(gram_beta)],
                 self.stream,
             )
 
@@ -365,6 +372,11 @@ class QSOAP(Optimizer):
         bc1 = 1.0 - (self.beta1 ** t) if self.beta1 > 0.0 else 1.0
         bc2 = 1.0 - (self.beta2 ** t)
         refresh_q = (t == 1) or (t % self.precond_freq == 0)
+        run_gram = refresh_q or ((t - self._last_gram_step) >= self.gram_freq)
+        gram_dt = max(1, t - self._last_gram_step) if self._last_gram_step > 0 else 1
+        gram_beta = self.shampoo_beta ** gram_dt
+        if run_gram:
+            self._last_gram_step = t
 
         fns: dict[str, object] = {
             "1d": self._fn(ADAMW_CU, "mt_laprop_adamw_step"),
@@ -409,20 +421,17 @@ class QSOAP(Optimizer):
                 if not active_ps:
                     continue
                 if ready:
-                    launch_batch_gram_ema(
-                        self.drv, self.stream, batch, 0, len(batch.params),
-                        self.shampoo_beta, fn_gl_b, fn_gr_b,
-                    )
+                    launch_batch_gram_ema_fast(self, batch, 0, len(batch.params), gram_beta, fn_gl_b, fn_gr_b)
                 else:
                     for p in active_ps:
                         if p.grad is not None:
-                            self._launch_gram_ema(self._state[id(p)], p.grad.ptr, fns["gl"], fns["gr"])
+                            self._launch_gram_ema(self._state[id(p)], p.grad.ptr, fns["gl"], fns["gr"], gram_beta)
             for p in self.params:
                 if id(p) in self._batched_param_ids or p.grad is None:
                     continue
                 st = self._state[id(p)]
                 if st.use_soap and (st.use_left or st.use_right):
-                    self._launch_gram_ema(st, p.grad.ptr, fns["gl"], fns["gr"])
+                    self._launch_gram_ema(st, p.grad.ptr, fns["gl"], fns["gr"], gram_beta)
             refreshed_states: list[_SoapState] = []
             for B, stat_pool in self._stat_pools.items():
                 pool_pids = self._pool_param_ids[B]
@@ -451,12 +460,15 @@ class QSOAP(Optimizer):
             for st in refreshed_states:
                 st.is_identity = False
 
-        # Execute fused same-shape batches (L2-resident chunked rotations + fused BL4 & ECO epilogues).
+        # Execute fused same-shape batches (full-batch 128x128 Gram EMA + Row-Slab L2-Tiled rotations).
+        need_step_gram = run_gram and (not refresh_q)
         for batch, active_ps, ready in batch_plan:
             if not active_ps:
                 continue
             eff_eco = _effective_eco_alpha(self.eco_alpha, self.use_sr, batch.master_mode)
             if ready:
+                if need_step_gram:
+                    launch_batch_gram_ema_fast(self, batch, 0, len(batch.params), gram_beta, fn_gl_b, fn_gr_b)
                 if batch.use_hyperball:
                     fn_hb_app = fns_hb_batch_apply.get(batch.master_mode)
                     if fn_hb_app is None:
@@ -466,7 +478,7 @@ class QSOAP(Optimizer):
                         )
                         fns_hb_batch_apply[batch.master_mode] = fn_hb_app
                     launch_batch_fused_step(
-                        self, batch, t, bc1, bc2, eff_eco, refresh_q,
+                        self, batch, t, bc1, bc2, eff_eco, False, gram_beta,
                         fn_gl_b, fn_gr_b, fn_rl_tb, fn_rl_nb, fn_rr_bl4, None,
                         fn_rr_hb_prep, fn_hb_app,
                     )
@@ -478,13 +490,13 @@ class QSOAP(Optimizer):
                             f"mt_soap_rot_right_t_eco_batched_hmma_{_MASTER_SUFFIX[batch.master_mode]}",
                         )
                         fns_rr_eco[batch.master_mode] = fn_rr_eco
-                    launch_batch_fused_step(
-                        self, batch, t, bc1, bc2, eff_eco, refresh_q,
-                        fn_gl_b, fn_gr_b, fn_rl_tb, fn_rl_nb, fn_rr_bl4, fn_rr_eco,
+                    launch_batch_l2_slab_step(
+                        self, batch, t, bc1, bc2, eff_eco,
+                        fn_rl_tb, fn_rl_nb, fn_rr_bl4, fn_rr_eco,
                     )
             else:
                 for p in active_ps:
-                    step_unfused_param(self, p, self._state[id(p)], t, bc1, bc2, eff_eco, refresh_q, fns)
+                    step_unfused_param(self, p, self._state[id(p)], t, bc1, bc2, eff_eco, need_step_gram, gram_beta, fns)
 
         # Remaining params: 1D AdamW, 2D diagonal BL4-ECO (embeddings), and rare left-only SOAP tensors.
         for p in self.params:
@@ -492,8 +504,14 @@ class QSOAP(Optimizer):
                 continue
             st = self._state[id(p)]
             eff_eco = _effective_eco_alpha(self.eco_alpha, self.use_sr, st.master_mode)
-            step_unfused_param(self, p, st, t, bc1, bc2, eff_eco, refresh_q, fns)
+            step_unfused_param(self, p, st, t, bc1, bc2, eff_eco, need_step_gram, gram_beta, fns)
 
+        from modeltape.ops.gemm.weight_cache import refresh_param_weight_caches
+
+        refresh_param_weight_caches(
+            [p for p in self.params if p.grad is not None],
+            self.drv, self.stream, strict_spills=self._strict_spills, mark_dirty=True,
+        )
         if sync:
             self.drv.stream_sync(self.stream)
 

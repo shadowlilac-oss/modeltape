@@ -58,12 +58,14 @@ class Executor:
         verify_sass: bool = False,
         seed: int = 42,
         init: bool = True,
+        enable_weight_cache: bool = True,
     ) -> None:
         self.graph = graph
         self.mem_plan = mem_plan
         self.dist = dist or DistConfig()
         self.use_cudagraph = cudagraph
         self.seed = seed
+        self._enable_weight_cache = bool(enable_weight_cache)
         self.drv = CudaDriver.get()
 
         # Multi-stream setup (COMPUTE primary + COMM + IO)
@@ -154,6 +156,12 @@ class Executor:
 
         self._graph_runner = CudaGraphRunner(self.streams[StreamId.COMPUTE])
         self._profiler: Any = None
+        if self._enable_weight_cache:
+            from modeltape.ops.gemm.weight_cache import collect_weight_cache_specs
+
+            self._wcache_specs = collect_weight_cache_specs(graph)
+        else:
+            self._wcache_specs = {}
 
     def _run_node_list(self, nodes: list[Node], profiler: Any = None) -> None:
         primary = self.streams[StreamId.COMPUTE]
@@ -203,6 +211,8 @@ class Executor:
 
     def refresh_param_views(self) -> None:
         """Update zero-copy VIEW alias pointers after deferred param allocation or weight loading."""
+        for t in self.params.values():
+            t.mark_dirty()
         for ov_id, src_id in self._param_views:
             self.val_tensors[ov_id].ptr = self.val_tensors[src_id].ptr
 
@@ -253,6 +263,14 @@ class Executor:
         if changed:
             self.refresh_param_views()
             self.invalidate_cudagraph()
+        if self._wcache_specs:
+            from modeltape.ops.gemm.weight_cache import ensure_param_weight_caches
+
+            if ensure_param_weight_caches(
+                self._wcache_specs, self.params, self.drv, self.streams[StreamId.COMPUTE],
+                strict_spills=self.ctx.strict_spills,
+            ):
+                self.invalidate_cudagraph()
 
     def forward(self, **feed: Any) -> list[GpuTensor]:
         """Run forward pass only (returns output GpuTensors)."""

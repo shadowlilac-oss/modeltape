@@ -34,6 +34,16 @@ class StaticArena:
                     owns_memory=False,
                     name=v.name,
                 )
+        # Provide 0-byte shape-only shells for compiler-eliminated dead BF16 outputs (consumed via quant aux/cache)
+        for vid, v in vals.items():
+            if vid not in self.tensors:
+                self.tensors[vid] = GpuTensor(
+                    ptr=0,
+                    shape=v.shape,
+                    dtype=v.dtype,
+                    owns_memory=False,
+                    name=v.name,
+                )
 
     def get(self, val_id: int) -> GpuTensor:
         return self.tensors[val_id]

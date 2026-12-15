@@ -15,7 +15,7 @@ __device__ __forceinline__ void mt_gemm_hmma_pers_impl(
     __nv_bfloat16* __restrict__ gC,
     int M, int N, int K,
     int num_m_tiles, int num_n_tiles, int total_tiles,
-    int swz_grp, int sweep_m
+    int swz_grp, int sweep_m, int accum_c
 ) {
     (void)total_tiles;
     ptx_pragma_mma_throughput();
@@ -275,7 +275,7 @@ __device__ __forceinline__ void mt_gemm_hmma_pers_impl(
         gemm_epilogue_stg_bf16<NUM_WM, false>(
             acc, 1.0f, sc_sbase + static_cast<uint32_t>(wid * 1024),
             gC, M, N, m_t * TILE_M + rm0, n_t * TILE_N + cn0,
-            g_lane, t_lane, lane, pol_first
+            g_lane, t_lane, lane, pol_first, accum_c
         );
 
         tile_idx = gemm_clc_consumer_next(clc_tile_mbar_b, clc_done_mbar_b, clc_tile_id_ptr, c_seq);
@@ -291,10 +291,10 @@ extern "C" __global__ __launch_bounds__(384, 1) void NAME( \
     __nv_bfloat16* __restrict__ gC, \
     int M, int N, int K, \
     int num_m_tiles, int num_n_tiles, int total_tiles, \
-    int swz_grp, int sweep_m \
+    int swz_grp, int sweep_m, int accum_c \
 ) { \
     mt_gemm_hmma_pers_impl<OP_MODE, TM, USE_TMA>( \
-        &tmap_a, &tmap_b, gA, gB, gC, M, N, K, num_m_tiles, num_n_tiles, total_tiles, swz_grp, sweep_m); \
+        &tmap_a, &tmap_b, gA, gB, gC, M, N, K, num_m_tiles, num_n_tiles, total_tiles, swz_grp, sweep_m, accum_c); \
 }
 
 DEFINE_HMMA_GEMM(mt_gemm_nt_bf16_256_tma, 0, 256, true)

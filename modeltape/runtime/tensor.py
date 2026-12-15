@@ -56,6 +56,12 @@ class GpuTensor:
     q_scale: GpuTensor | None = None
     tensor_scale: float = 1.0
     nvme_path: str | None = None
+    _version: int = field(default=0, repr=False)
+    _wcache: dict[int, Any] | None = field(default=None, repr=False)
+
+    def mark_dirty(self) -> None:
+        """Bump version counter so any persistent quantized weight cache refreshes on next use."""
+        self._version += 1
 
     @property
     def q_tensor_scale(self) -> float:
@@ -141,6 +147,7 @@ class GpuTensor:
         if len(raw) != self.nbytes:
             raise ValueError(f"copy_from_bytes size mismatch for {self.name}: got {len(raw)}, expected {self.nbytes}")
         CudaDriver.get().memcpy_h2d(self.ptr, raw)
+        self._version += 1
 
     def copy_from_numpy(self, arr: Any) -> None:
         import numpy as np  # type: ignore
@@ -165,6 +172,7 @@ class GpuTensor:
         else:
             raise ValueError(f"Unsupported host copy dtype: {self.dtype}")
         CudaDriver.get().memcpy_h2d(self.ptr, raw)
+        self._version += 1
 
     def to_bytes(self) -> bytes:
         if not self.ptr:
@@ -213,6 +221,7 @@ class GpuTensor:
         if not self.ptr:
             raise RuntimeError(f"GpuTensor {self.name!r} has unallocated GPU memory")
         CudaDriver.get().memset_async(self.ptr, 0, self.nbytes, stream)
+        self._version += 1
 
     @property
     def __cuda_array_interface__(self) -> dict[str, Any]:
@@ -237,6 +246,10 @@ class GpuTensor:
         if self.q_scale is not None:
             self.q_scale.free()
             self.q_scale = None
+        if self._wcache is not None:
+            for entry in self._wcache.values():
+                entry.free()
+            self._wcache = None
         self.master_dtype = None
 
     def __del__(self) -> None:

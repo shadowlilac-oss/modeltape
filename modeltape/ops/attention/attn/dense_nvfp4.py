@@ -47,18 +47,21 @@ def launch_nvfp4_fwd(
         q_fp4, sfq = ctx.get_aux(out_id, "q_fp4"), ctx.get_aux(out_id, "sfq")
         k_fp4, sfk = ctx.get_aux(out_id, "k_fp4"), ctx.get_aux(out_id, "sfk")
         vt_fp4, sfvt = ctx.get_scratch(node.id, "vt_fp4"), ctx.get_scratch(node.id, "sfvt")
+        skip_qk = bool(node.attrs.get("_skip_qk_pack", False))
         if has_bwd:
             qt_fp4, sfqt = ctx.get_aux(out_id, "qt_fp4"), ctx.get_aux(out_id, "sfqt")
             kt_fp4, sfkt = ctx.get_aux(out_id, "kt_fp4"), ctx.get_aux(out_id, "sfkt")
             v_fp4, sfv = ctx.get_aux(out_id, "v_fp4"), ctx.get_aux(out_id, "sfv")
             pk_rt = "mt_attn_pack_nvfp4_rt_sp4_128x128" if is_sp else f"mt_attn_pack_nvfp4_rt_128x{d_pad}"
-            launch_pack_nvfp4(ctx, pk_rt, q, q_fp4, sfq, None, None, qt_fp4, sfqt, T, H_q, D_k, 128, d_pad, True, stream)
-            launch_pack_nvfp4(ctx, pk_rt, k, k_fp4, sfk, None, None, kt_fp4, sfkt, T, H_k, D_k, 128, d_pad, True, stream)
+            if not skip_qk:
+                launch_pack_nvfp4(ctx, pk_rt, q, q_fp4, sfq, None, None, qt_fp4, sfqt, T, H_q, D_k, 128, d_pad, True, stream)
+                launch_pack_nvfp4(ctx, pk_rt, k, k_fp4, sfk, None, None, kt_fp4, sfkt, T, H_k, D_k, 128, d_pad, True, stream)
             launch_pack_nvfp4(ctx, pk_rt, v, v_fp4, sfv, None, None, vt_fp4, sfvt, T, H_k, D_v, 128, d_pad, True, stream)
         else:
             pk_r = f"mt_attn_pack_nvfp4_r_128x{d_pad}"
-            launch_pack_nvfp4(ctx, pk_r, q, q_fp4, sfq, None, None, None, None, T, H_q, D_k, 128, d_pad, False, stream)
-            launch_pack_nvfp4(ctx, pk_r, k, k_fp4, sfk, None, None, None, None, T, H_k, D_k, 128, d_pad, False, stream)
+            if not skip_qk:
+                launch_pack_nvfp4(ctx, pk_r, q, q_fp4, sfq, None, None, None, None, T, H_q, D_k, 128, d_pad, False, stream)
+                launch_pack_nvfp4(ctx, pk_r, k, k_fp4, sfk, None, None, None, None, T, H_k, D_k, 128, d_pad, False, stream)
             v_pk = "mt_attn_pack_nvfp4_t_sp4_128x128" if is_sp else f"mt_attn_pack_nvfp4_t_128x{d_pad}"
             launch_pack_nvfp4(ctx, v_pk, v, None, None, None, None, vt_fp4, sfvt, T, H_k, D_v, 128, d_pad, True, stream)
 

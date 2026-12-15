@@ -206,7 +206,7 @@ __device__ __forceinline__ void mt_soap_rot_left_batched_impl(
     const uint64_t* __restrict__ X_ptrs,
     const __nv_bfloat16* __restrict__ X_ws,
     __nv_bfloat16* __restrict__ Y_ws,
-    int M, int N, int bm, int nb_l
+    int M_slab, int N, int bm, int nb_slab, int b_off
 ) {
     __shared__ __align__(16) __nv_bfloat16 sA[2][64 * 32];
     __shared__ __align__(16) __nv_bfloat16 sB[2][32 * 128];
@@ -216,12 +216,14 @@ __device__ __forceinline__ void mt_soap_rot_left_batched_impl(
     if (r_tile >= bm || c_tile >= N) return;
 
     int z = static_cast<int>(blockIdx.z);
-    int p = z / nb_l;
-    int b = z - p * nb_l;
-    int64_t p_off = static_cast<int64_t>(p) * M * N;
-    const __nv_bfloat16* Qb = reinterpret_cast<const __nv_bfloat16*>(Q_L_ptrs[p]) + static_cast<int64_t>(b) * bm * bm;
-    const __nv_bfloat16* X_base = X_IS_PTR_ARR ? reinterpret_cast<const __nv_bfloat16*>(X_ptrs[p]) : (X_ws + p_off);
-    const __nv_bfloat16* Xb = X_base + static_cast<int64_t>(b) * bm * N;
+    int p = z / nb_slab;
+    int b = z - p * nb_slab;
+    int b_glob = b_off + b;
+    int64_t p_off = static_cast<int64_t>(p) * M_slab * N;
+    const __nv_bfloat16* Qb = reinterpret_cast<const __nv_bfloat16*>(Q_L_ptrs[p]) + static_cast<int64_t>(b_glob) * bm * bm;
+    const __nv_bfloat16* Xb = X_IS_PTR_ARR
+        ? (reinterpret_cast<const __nv_bfloat16*>(X_ptrs[p]) + static_cast<int64_t>(b_glob) * bm * N)
+        : (X_ws + p_off + static_cast<int64_t>(b) * bm * N);
     __nv_bfloat16* Yb = Y_ws + p_off + static_cast<int64_t>(b) * bm * N;
 
     float acc[2][4][4];
@@ -254,19 +256,19 @@ __device__ __forceinline__ void mt_soap_rot_left_batched_impl(
 }
 
 extern "C" __global__ void mt_soap_rot_left_batched_t_hmma(
-    const uint64_t* Q_L_ptrs, const uint64_t* X_ptrs, __nv_bfloat16* Y_ws, int M, int N, int bm, int nb_l
+    const uint64_t* Q_L_ptrs, const uint64_t* X_ptrs, __nv_bfloat16* Y_ws, int M_slab, int N, int bm, int nb_slab, int b_off
 ) {
-    mt_soap_rot_left_batched_impl<true, true>(Q_L_ptrs, X_ptrs, nullptr, Y_ws, M, N, bm, nb_l);
+    mt_soap_rot_left_batched_impl<true, true>(Q_L_ptrs, X_ptrs, nullptr, Y_ws, M_slab, N, bm, nb_slab, b_off);
 }
 
 extern "C" __global__ void mt_soap_rot_left_batched_n_hmma(
-    const uint64_t* Q_L_ptrs, const __nv_bfloat16* X_ws, __nv_bfloat16* Y_ws, int M, int N, int bm, int nb_l
+    const uint64_t* Q_L_ptrs, const __nv_bfloat16* X_ws, __nv_bfloat16* Y_ws, int M_slab, int N, int bm, int nb_slab, int b_off
 ) {
-    mt_soap_rot_left_batched_impl<false, false>(Q_L_ptrs, nullptr, X_ws, Y_ws, M, N, bm, nb_l);
+    mt_soap_rot_left_batched_impl<false, false>(Q_L_ptrs, nullptr, X_ws, Y_ws, M_slab, N, bm, nb_slab, b_off);
 }
 
 // 4. Batched Fused Right Rotation #1 + BL4-SR Eigenbasis LaProp Step (0 extra SMEM, 0 intermediate DRAM!).
-//    Row-major CTA order: Grid = (cdiv(bn, 64), nb_r, P * cdiv(M, 128)), Block = (256, 1, 1)
+//    Row-major CTA order: Grid = (cdiv(bn, 64), nb_r, P * cdiv(M_slab, 128)), Block = (256, 1, 1)
 //    keeps all 7 DRAM streams (X, Y, v_data/scale) contiguous row-by-row while Q_R stays L2-pinned!
 extern "C" __global__ void mt_soap_rot_right_n_bl4_batched_hmma(
     const uint64_t* __restrict__ X_ptrs,       // non-null for right-only, else reads X_ws
@@ -276,23 +278,25 @@ extern "C" __global__ void mt_soap_rot_right_n_bl4_batched_hmma(
     const uint64_t* __restrict__ v_scale_ptrs,
     const int32_t* __restrict__ p_idx_arr,
     __nv_bfloat16* __restrict__ Y_ws,
-    int M, int N, int bn, int nb_r,
-    float beta2, float eps, float bc2, uint32_t base_seed, uint32_t step_t
+    int M_slab, int N, int bn, int nb_r,
+    float beta2, float eps, float bc2, uint32_t base_seed, uint32_t step_t, int row_off
 ) {
     __shared__ __align__(16) __nv_bfloat16 smem[2 * 128 * 32 + 2 * 64 * 32]; // 24576 B
 
-    int n_rt = (M + 127) >> 7;
+    int n_rt = (M_slab + 127) >> 7;
     int z = static_cast<int>(blockIdx.z);
     int p = z / n_rt;
     int r_tile = (z - p * n_rt) * 128;
     int b = static_cast<int>(blockIdx.y);
     int c_tile = static_cast<int>(blockIdx.x) * 64;
-    if (r_tile >= M || c_tile >= bn || b >= nb_r) return;
+    if (r_tile >= M_slab || c_tile >= bn || b >= nb_r) return;
 
     int col_off = b * bn;
-    int64_t p_off = static_cast<int64_t>(p) * M * N;
+    int64_t p_off = static_cast<int64_t>(p) * M_slab * N;
 
-    const __nv_bfloat16* X_base = (X_ptrs != nullptr) ? reinterpret_cast<const __nv_bfloat16*>(X_ptrs[p]) : (X_ws + p_off);
+    const __nv_bfloat16* X_base = (X_ptrs != nullptr)
+        ? (reinterpret_cast<const __nv_bfloat16*>(X_ptrs[p]) + static_cast<int64_t>(row_off) * N)
+        : (X_ws + p_off);
     const __nv_bfloat16* Qb = reinterpret_cast<const __nv_bfloat16*>(Q_R_ptrs[p]) + static_cast<int64_t>(b) * bn * bn;
     __nv_bfloat16* Y_base = Y_ws + p_off;
 
@@ -304,7 +308,7 @@ extern "C" __global__ void mt_soap_rot_right_n_bl4_batched_hmma(
             acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
 
     hmma_gemm_accum_k_loop<HMMA_MODE_NN, 128, 64, 256>(
-        acc, smem, smem + 4096, smem + 8192, smem + 10240, X_base + col_off, Qb, r_tile, c_tile, M, bn, bn, N, bn
+        acc, smem, smem + 4096, smem + 8192, smem + 10240, X_base + col_off, Qb, r_tile, c_tile, M_slab, bn, bn, N, bn
     );
 
     int tid = threadIdx.x;
@@ -337,9 +341,10 @@ extern "C" __global__ void mt_soap_rot_right_n_bl4_batched_hmma(
     for (int half = 0; half < 2; ++half) {
         int gr = r_tile + half * 64 + r_l;
         int c_in_b = c_tile + c_b16 * 16;
-        if (gr < M && c_in_b < bn) {
+        if (gr < M_slab && c_in_b < bn) {
             const uint32_t* gp2 = reinterpret_cast<const uint32_t*>(sBF + (half * 64 + r_l) * 68 + c_b16 * 16);
-            int64_t base = static_cast<int64_t>(gr) * N + col_off + c_in_b;
+            int64_t loc_base = static_cast<int64_t>(gr) * N + col_off + c_in_b;
+            int64_t base = static_cast<int64_t>(row_off + gr) * N + col_off + c_in_b;
             int64_t blk = base >> 4;
             uint8_t old_s = v_scale[blk];
             uint64_t old_pk = *reinterpret_cast<const uint64_t*>(v_data + blk * 8);
@@ -377,13 +382,13 @@ extern "C" __global__ void mt_soap_rot_right_n_bl4_batched_hmma(
                 vn[2 * k + 1] = g1 * ptx_rcp_f32(ptx_sqrt_f32(fmaxf(vn[2 * k + 1] * inv_bc2, 0.0f)) + eps);
             }
             *reinterpret_cast<uint64_t*>(v_data + blk * 8) = new_pk;
-            ptx_store_bf16x16(Y_base + base, vn);
+            ptx_store_bf16x16(Y_base + loc_base, vn);
         }
     }
 }
 
 // 5. Batched Fused Right Rotation #2 + LaProp-SOAP-ECO Master Weight + Momentum Step (0 workspace write!).
-//    Row-major CTA order: Grid = (cdiv(bn, 64), nb_r, P * cdiv(M, 128)), Block = (256, 1, 1)
+//    Row-major CTA order: Grid = (cdiv(bn, 64), nb_r, P * cdiv(M_slab, 128)), Block = (256, 1, 1)
 template <int MASTER_MODE>
 __device__ __forceinline__ void mt_soap_rot_right_t_eco_batched_impl(
     const __nv_bfloat16* __restrict__ X_ws,
@@ -396,23 +401,23 @@ __device__ __forceinline__ void mt_soap_rot_right_t_eco_batched_impl(
     const float* __restrict__ ts_arr,
     const float* __restrict__ inv_ts_arr,
     const int32_t* __restrict__ p_idx_arr,
-    int M, int N, int bn, int nb_r,
+    int M_slab, int N, int bn, int nb_r,
     float lr, float beta1, float wd, float bc1, float eco_alpha,
     int mom_mode, int use_sr, int use_hyst, int use_nesterov, int use_cautious,
-    uint32_t base_seed, uint32_t step_t
+    uint32_t base_seed, uint32_t step_t, int row_off
 ) {
     __shared__ __align__(16) __nv_bfloat16 smem[2 * 128 * 32 + 2 * 64 * 32]; // 24576 B
 
-    int n_rt = (M + 127) >> 7;
+    int n_rt = (M_slab + 127) >> 7;
     int z = static_cast<int>(blockIdx.z);
     int p = z / n_rt;
     int r_tile = (z - p * n_rt) * 128;
     int b = static_cast<int>(blockIdx.y);
     int c_tile = static_cast<int>(blockIdx.x) * 64;
-    if (r_tile >= M || c_tile >= bn || b >= nb_r) return;
+    if (r_tile >= M_slab || c_tile >= bn || b >= nb_r) return;
 
     int col_off = b * bn;
-    int64_t p_off = static_cast<int64_t>(p) * M * N;
+    int64_t p_off = static_cast<int64_t>(p) * M_slab * N;
 
     const __nv_bfloat16* Xb = X_ws + p_off + col_off;
     const __nv_bfloat16* Qb = reinterpret_cast<const __nv_bfloat16*>(Q_R_ptrs[p]) + static_cast<int64_t>(b) * bn * bn;
@@ -425,7 +430,7 @@ __device__ __forceinline__ void mt_soap_rot_right_t_eco_batched_impl(
             acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
 
     hmma_gemm_accum_k_loop<HMMA_MODE_NT, 128, 64, 256>(
-        acc, smem, smem + 4096, smem + 8192, smem + 10240, Xb, Qb, r_tile, c_tile, M, bn, bn, N, bn
+        acc, smem, smem + 4096, smem + 8192, smem + 10240, Xb, Qb, r_tile, c_tile, M_slab, bn, bn, N, bn
     );
 
     int tid = threadIdx.x;
@@ -464,15 +469,15 @@ __device__ __forceinline__ void mt_soap_rot_right_t_eco_batched_impl(
 
     #pragma unroll 1
     for (int half = 0; half < 2; ++half) {
-        if (r_tile + half * 64 >= M) break;
+        if (r_tile + half * 64 >= M_slab) break;
         int gr = r_tile + half * 64 + r_l;
         int c_in_b = c_tile + c_b16 * 16;
-        bool active = (gr < M) && (c_in_b < bn);
+        bool active = (gr < M_slab) && (c_in_b < bn);
         uint32_t active_mask = __ballot_sync(0xffffffffu, active);
         if (active_mask != 0u) {
             float inv_active_elems = ptx_rcp_f32(static_cast<float>(__popc(active_mask) * 16));
             const uint32_t* gp2 = reinterpret_cast<const uint32_t*>(sBF + (half * 64 + r_l) * 68 + c_b16 * 16);
-            int64_t base = static_cast<int64_t>(gr) * N + col_off + c_in_b;
+            int64_t base = static_cast<int64_t>(row_off + gr) * N + col_off + c_in_b;
             int64_t blk = base >> 4;
 
             float m[16];
@@ -538,16 +543,16 @@ extern "C" __global__ void mt_soap_rot_right_t_eco_batched_hmma_##SUFFIX( \
     const uint64_t* m_data_ptrs, const uint64_t* m_scale_ptrs, \
     const uint64_t* q_data_ptrs, const uint64_t* q_scale_ptrs, \
     const float* ts_arr, const float* inv_ts_arr, const int32_t* p_idx_arr, \
-    int M, int N, int bn, int nb_r, \
+    int M_slab, int N, int bn, int nb_r, \
     float lr, float beta1, float wd, float bc1, float eco_alpha, \
     int mom_mode, int use_sr, int use_hyst, int use_nesterov, int use_cautious, \
-    uint32_t base_seed, uint32_t step_t \
+    uint32_t base_seed, uint32_t step_t, int row_off \
 ) { \
     mt_soap_rot_right_t_eco_batched_impl<MODE_CONST>( \
         X_ws, Q_R_ptrs, w_ptrs, m_data_ptrs, m_scale_ptrs, q_data_ptrs, q_scale_ptrs, \
-        ts_arr, inv_ts_arr, p_idx_arr, M, N, bn, nb_r, \
+        ts_arr, inv_ts_arr, p_idx_arr, M_slab, N, bn, nb_r, \
         lr, beta1, wd, bc1, eco_alpha, \
-        mom_mode, use_sr, use_hyst, use_nesterov, use_cautious, base_seed, step_t \
+        mom_mode, use_sr, use_hyst, use_nesterov, use_cautious, base_seed, step_t, row_off \
     ); \
 }
 

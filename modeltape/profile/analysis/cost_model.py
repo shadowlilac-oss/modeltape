@@ -117,7 +117,7 @@ def _resolve_node_precision(nd: Node, graph: IRGraph) -> tuple[str, str]:
 
 
 def _op_category(op: OpKind) -> str:
-    if op in (OpKind.GEMM, OpKind.BWD_GEMM):
+    if op in (OpKind.GEMM, OpKind.GEMM_HORIZ, OpKind.BWD_GEMM):
         return "GEMM"
     if op in (OpKind.ATTN, OpKind.BWD_ATTN, OpKind.SPARSE_INDEX, OpKind.SPARSE_INDEX_KL, OpKind.BWD_SPARSE_INDEX_KL):
         return "Attention"
@@ -153,11 +153,11 @@ def _op_category(op: OpKind) -> str:
 
 def _default_kernel_resources(op: OpKind, precision: str) -> tuple[str, int, int, int, int]:
     """Canonical SM121A kernel name & fallback resource info (overridden by live cubin ptxas metadata)."""
-    if op in (OpKind.GEMM, OpKind.BWD_GEMM):
+    if op in (OpKind.GEMM, OpKind.GEMM_HORIZ, OpKind.BWD_GEMM):
         if precision == "nvfp4_sparse":
             return "mt_gemm_nvfp4_sp_256_tma", 168, 0, 0, 92160
         if precision == "nvfp4":
-            return "mt_gemm_nvfp4_d_256_stg", 168, 0, 0, 86016
+            return "mt_gemm_nvfp4_d_256_tma", 168, 0, 0, 99496
         if precision == "mxfp8_sparse":
             return "mt_gemm_mxfp8_sp_256_tma", 160, 0, 0, 88064
         if precision == "mxfp8":
@@ -243,6 +243,13 @@ def _gemm_bytes(M: int, N: int, K: int, prec: str) -> tuple[int, int]:
 
 
 def _gemm_cost(nd: Node, precision: str) -> tuple[int, int, int] | None:
+    if nd.op == OpKind.GEMM_HORIZ and len(nd.inputs) >= 3:
+        x = nd.inputs[0]
+        M = numel(x.shape[:-1]) if x.shape else 1
+        K = x.shape[-1] if x.shape else 1
+        N = sum(w.shape[0] for w in nd.inputs[1:])
+        br, bw = _gemm_bytes(M, N, K, precision)
+        return 2 * M * N * K, br, bw
     if nd.op == OpKind.GEMM and len(nd.inputs) >= 2:
         x, w = nd.inputs[0], nd.inputs[1]
         M = numel(x.shape[:-1]) if x.shape else 1

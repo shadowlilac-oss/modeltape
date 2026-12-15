@@ -1,4 +1,4 @@
-"""User-facing Model('./path/to/model.tape') entry point — zero PyTorch, end-to-end compile & run."""
+"""User-facing Model('./path/to/model.tape') entry point - zero PyTorch, end-to-end compile & run."""
 
 from __future__ import annotations
 
@@ -11,7 +11,9 @@ from modeltape.dist.spec import DistConfig
 from modeltape.dsl.parser import parse_tape
 from modeltape.ir.autodiff import build_backward
 from modeltape.ir.passes.distribute import apply_distributed_pass
+from modeltape.ir.passes.fuse_bwd_accum import fuse_bwd_gemm_accum
 from modeltape.ir.passes.fuse_elemwise import fuse_elementwise_chains
+from modeltape.ir.passes.fuse_horiz_gemm import fuse_horiz_gemms
 from modeltape.ir.passes.fuse_macro import fuse_macro_patterns
 from modeltape.ir.passes.quant_share import plan_quant_sharing
 from modeltape.ir.graph import IRGraph
@@ -129,6 +131,8 @@ class Model:
         if enable_autodiff:
             build_backward(graph)
         if enable_fusion:
+            fuse_bwd_gemm_accum(graph)
+            fuse_horiz_gemms(graph)
             plan_quant_sharing(graph)
         apply_distributed_pass(graph, self.dist)
 
@@ -149,6 +153,7 @@ class Model:
                 verify_sass=verify_sass,
                 seed=seed,
                 init=init,
+                enable_weight_cache=enable_fusion,
             )
 
     def forward(self, **inputs: Any) -> GpuTensor | tuple[GpuTensor, ...]:

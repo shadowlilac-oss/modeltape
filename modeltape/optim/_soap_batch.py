@@ -215,7 +215,8 @@ def launch_batch_fused_step(
     bc1: float,
     bc2: float,
     eff_eco: float,
-    refresh_q: bool,
+    run_gram: bool,
+    gram_beta: float,
     fn_gl_b: ctypes.c_void_p,
     fn_gr_b: ctypes.c_void_p,
     fn_rl_t: ctypes.c_void_p,
@@ -239,8 +240,8 @@ def launch_batch_fused_step(
         o8 = p_off * 8
         o4 = p_off * 4
 
-        if not refresh_q:
-            launch_batch_gram_ema(drv, st_s, batch, p_off, c, opt.shampoo_beta, fn_gl_b, fn_gr_b)
+        if run_gram:
+            launch_batch_gram_ema(drv, st_s, batch, p_off, c, gram_beta, fn_gl_b, fn_gr_b)
 
         if batch.use_left:
             assert batch.d_ql_ptrs is not None and batch.d_qr_ptrs is not None
@@ -249,7 +250,7 @@ def launch_batch_fused_step(
                 fn_rl_t, (cdiv(N, 128), cdiv(bm, 64), c * nb_l), (256, 1, 1),
                 [
                     c_ptr(batch.d_ql_ptrs.ptr + o8), c_ptr(batch.d_g_ptrs.ptr + o8),
-                    c_ptr(ws_a_ptr), c_i32(M), c_i32(N), c_i32(bm), c_i32(nb_l),
+                    c_ptr(ws_a_ptr), c_i32(M), c_i32(N), c_i32(bm), c_i32(nb_l), c_i32(0),
                 ],
                 st_s,
             )
@@ -262,7 +263,7 @@ def launch_batch_fused_step(
                     c_ptr(batch.d_idx.ptr + o4), c_ptr(ws_b_ptr),
                     c_i32(M), c_i32(N), c_i32(bn), c_i32(nb_r),
                     c_f32(opt.beta2), c_f32(opt.eps), c_f32(bc2),
-                    _c_u32(opt.base_seed), _c_u32(t),
+                    _c_u32(opt.base_seed), _c_u32(t), c_i32(0),
                 ],
                 st_s,
             )
@@ -271,7 +272,7 @@ def launch_batch_fused_step(
                 fn_rl_n, (cdiv(N, 128), cdiv(bm, 64), c * nb_l), (256, 1, 1),
                 [
                     c_ptr(batch.d_ql_ptrs.ptr + o8), c_ptr(ws_b_ptr),
-                    c_ptr(ws_a_ptr), c_i32(M), c_i32(N), c_i32(bm), c_i32(nb_l),
+                    c_ptr(ws_a_ptr), c_i32(M), c_i32(N), c_i32(bm), c_i32(nb_l), c_i32(0),
                 ],
                 st_s,
             )
@@ -287,7 +288,7 @@ def launch_batch_fused_step(
                     c_ptr(batch.d_idx.ptr + o4), c_ptr(ws_a_ptr),
                     c_i32(M), c_i32(N), c_i32(bn), c_i32(nb_r),
                     c_f32(opt.beta2), c_f32(opt.eps), c_f32(bc2),
-                    _c_u32(opt.base_seed), _c_u32(t),
+                    _c_u32(opt.base_seed), _c_u32(t), c_i32(0),
                 ],
                 st_s,
             )
@@ -344,7 +345,7 @@ def launch_batch_fused_step(
                     c_f32(opt.lr), c_f32(opt.beta1), c_f32(opt.wd), c_f32(bc1), c_f32(eff_eco),
                     c_i32(opt.mom_mode), c_i32(1 if opt.use_sr else 0),
                     c_i32(1 if opt.use_hyst else 0), c_i32(1 if opt.use_nesterov else 0),
-                    c_i32(1 if opt.use_cautious else 0), _c_u32(opt.base_seed), _c_u32(t),
+                    c_i32(1 if opt.use_cautious else 0), _c_u32(opt.base_seed), _c_u32(t), c_i32(0),
                 ],
                 st_s,
             )
@@ -358,7 +359,8 @@ def step_unfused_param(
     bc1: float,
     bc2: float,
     eff_eco: float,
-    refresh_q: bool,
+    run_gram: bool,
+    gram_beta: float,
     fns: dict[str, Any],
 ) -> None:
     """Fallback per-param step for 1D AdamW, 2D diagonal BL4-ECO, left-only SOAP, or partial-grad batches."""
@@ -458,8 +460,8 @@ def step_unfused_param(
 
     assert opt._ws_a is not None and opt._ws_b is not None
     M, N, bm, bn = st.M, st.N, st.bm, st.bn
-    if not refresh_q:
-        opt._launch_gram_ema(st, g.ptr, fns["gl"], fns["gr"])
+    if run_gram:
+        opt._launch_gram_ema(st, g.ptr, fns["gl"], fns["gr"], gram_beta)
 
     cur_ptr = g.ptr
     if st.use_left:

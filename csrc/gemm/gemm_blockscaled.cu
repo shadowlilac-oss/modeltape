@@ -6,7 +6,7 @@
 // Zero spills, <= 99 KB SMEM, 2D TMA + 1D Bulk OOB + 2-slot Hardware CLC Work Stealing.
 #include "gemm_common.cuh"
 
-template <int MODE, int TILE_M, bool USE_TMA_EPI>
+template <int MODE, int TILE_M, bool USE_TMA_EPI, bool IS_SPLITK = false>
 __device__ __forceinline__ void mt_gemm_blockscaled_impl(
     const PtxTensorMap* tmap_a,
     const PtxTensorMap* tmap_b,
@@ -23,7 +23,7 @@ __device__ __forceinline__ void mt_gemm_blockscaled_impl(
     int num_m_tiles, int num_n_tiles, int total_tiles,
     int swz_grp, int sweep_m, int pol_flags, int accum_c
 ) {
-    (void)total_tiles;
+    if constexpr (!IS_SPLITK) (void)total_tiles;
     ptx_pragma_mma_throughput();
 
     constexpr bool IS_SPARSE = (MODE == 1 || MODE == 3);
@@ -103,10 +103,18 @@ __device__ __forceinline__ void mt_gemm_blockscaled_impl(
             }
 
             while (tile_id >= 0) {
+                int local_tid = tile_id;
+                int ks = k_start, ke = k_end;
+                if constexpr (IS_SPLITK) {
+                    int s_id = tile_id / total_tiles;
+                    local_tid = tile_id - s_id * total_tiles;
+                    ks = (s_id * num_k_tiles) / k_start;
+                    ke = ((s_id + 1) * num_k_tiles) / k_start;
+                }
                 int m_tile, n_tile;
-                ptx_serpentine_tile_2d(tile_id, num_m_tiles, num_n_tiles, swz_grp, sweep_m, m_tile, n_tile);
+                ptx_serpentine_tile_2d(local_tid, num_m_tiles, num_n_tiles, swz_grp, sweep_m, m_tile, n_tile);
 
-                for (int k_tile = k_start; k_tile < k_end; ++k_tile) {
+                for (int k_tile = ks; k_tile < ke; ++k_tile) {
                     if (p_cnt >= AB_STAGES) {
                         if (lane == 0) {
                             ptx_mbar_wait_parity_acquire_cta(
@@ -182,6 +190,14 @@ __device__ __forceinline__ void mt_gemm_blockscaled_impl(
     uint32_t e_r[NUM_WM];
 
     while (tile_idx >= 0) {
+        int s_id = 0, local_tid = tile_idx;
+        int ks = k_start, ke = k_end;
+        if constexpr (IS_SPLITK) {
+            s_id = tile_idx / total_tiles;
+            local_tid = tile_idx - s_id * total_tiles;
+            ks = (s_id * num_k_tiles) / k_start;
+            ke = ((s_id + 1) * num_k_tiles) / k_start;
+        }
         #pragma unroll
         for (int wm = 0; wm < NUM_WM; ++wm)
             #pragma unroll
@@ -189,7 +205,7 @@ __device__ __forceinline__ void mt_gemm_blockscaled_impl(
                 acc[wm][wn][0] = acc[wm][wn][1] = acc[wm][wn][2] = acc[wm][wn][3] = 0.0f;
 
         #pragma unroll 1
-        for (int k_tile = k_start; k_tile < k_end; ++k_tile) {
+        for (int k_tile = ks; k_tile < ke; ++k_tile) {
             ptx_mbar_wait_parity_acquire_cta(sbase + OFF_FULL_MB + static_cast<uint32_t>(c_idx) * 8u, c_par);
             uint32_t stg = ptx_smem_epoch_u32(static_cast<uint32_t>(c_idx));
 
@@ -276,13 +292,38 @@ __device__ __forceinline__ void mt_gemm_blockscaled_impl(
 
         // --- Epilogue (compute scale / tile coords / policy AFTER K-loop to minimize live K-loop regs) ---
         int m_t, n_t;
-        ptx_serpentine_tile_2d(tile_idx, num_m_tiles, num_n_tiles, swz_grp, sweep_m, m_t, n_t);
+        ptx_serpentine_tile_2d(local_tid, num_m_tiles, num_n_tiles, swz_grp, sweep_m, m_t, n_t);
         float outer_scale = outer_scale_const
             * (sA_pair ? sA_pair[0] : 1.0f)
             * (sB_pair ? sB_pair[0] : 1.0f);
         uint64_t pol_first = ptx_createpolicy_l2_evict_first();
 
-        if constexpr (USE_TMA_EPI) {
+        if constexpr (IS_SPLITK) {
+            float* dst_base = reinterpret_cast<float*>(gC) + static_cast<int64_t>(s_id) * static_cast<int64_t>(M) * N;
+            int r_tile = m_t * TILE_M + rm0;
+            int c_tile = n_t * TILE_N + cn0;
+            #pragma unroll
+            for (int wm = 0; wm < NUM_WM; ++wm) {
+                #pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    int g_row = r_tile + wm * 16 + half * 8 + g_lane;
+                    if (g_row < M) {
+                        float* rptr = dst_base + static_cast<int64_t>(g_row) * N;
+                        #pragma unroll
+                        for (int wn = 0; wn < 8; ++wn) {
+                            int g_col = c_tile + wn * 8 + t_lane * 2;
+                            float v0 = acc[wm][wn][half * 2] * outer_scale;
+                            float v1 = acc[wm][wn][half * 2 + 1] * outer_scale;
+                            if (g_col + 1 < N) {
+                                *reinterpret_cast<float2*>(rptr + g_col) = make_float2(v0, v1);
+                            } else if (g_col < N) {
+                                rptr[g_col] = v0;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if constexpr (USE_TMA_EPI) {
             int stsm_row8 = lane & 7;
             int stsm_mat  = lane >> 3;
             uint32_t off0 = static_cast<uint32_t>((stsm_row8 << 7) + ((stsm_mat ^ stsm_row8) << 4));
@@ -356,6 +397,7 @@ extern "C" __global__ __launch_bounds__(384, 1) void NAME( \
         swz_grp, sweep_m, pol_flags, accum_c); \
 }
 
+DEFINE_BS_GEMM(mt_gemm_nvfp4_d_256_tma,  0, 256, true)
 DEFINE_BS_GEMM(mt_gemm_nvfp4_d_256_stg,  0, 256, false)
 DEFINE_BS_GEMM(mt_gemm_nvfp4_d_128_stg,  0, 128, false)
 DEFINE_BS_GEMM(mt_gemm_nvfp4_sp_256_tma, 1, 256, true)
@@ -367,3 +409,66 @@ DEFINE_BS_GEMM(mt_gemm_mxfp8_d_128_stg,  2, 128, false)
 DEFINE_BS_GEMM(mt_gemm_mxfp8_sp_256_tma, 3, 256, true)
 DEFINE_BS_GEMM(mt_gemm_mxfp8_sp_256_stg, 3, 256, false)
 DEFINE_BS_GEMM(mt_gemm_mxfp8_sp_128_stg, 3, 128, false)
+
+#define DEFINE_BS_GEMM_SK(NAME, MODE, TM) \
+extern "C" __global__ __launch_bounds__(384, 1) void NAME( \
+    const __grid_constant__ PtxTensorMap tmap_a, \
+    const __grid_constant__ PtxTensorMap tmap_b, \
+    const __grid_constant__ PtxTensorMap tmap_c, \
+    const uint8_t* __restrict__ gSFA, \
+    const uint8_t* __restrict__ gSFB, \
+    const uint32_t* __restrict__ gE, \
+    __nv_bfloat16* __restrict__ gC, \
+    const float* __restrict__ sA_pair, \
+    const float* __restrict__ sB_pair, \
+    float outer_scale_const, \
+    int M, int N, int num_k_tiles, \
+    int split_k, int unused_kend, \
+    int num_m_tiles, int num_n_tiles, int total_tiles, \
+    int swz_grp, int sweep_m, int pol_flags, int accum_c \
+) { \
+    mt_gemm_blockscaled_impl<MODE, TM, false, true>( \
+        &tmap_a, &tmap_b, &tmap_c, gSFA, gSFB, gE, gC, sA_pair, sB_pair, outer_scale_const, \
+        M, N, num_k_tiles, split_k, unused_kend, num_m_tiles, num_n_tiles, total_tiles, \
+        swz_grp, sweep_m, pol_flags, accum_c); \
+}
+
+DEFINE_BS_GEMM_SK(mt_gemm_nvfp4_d_256_sk, 0, 256)
+DEFINE_BS_GEMM_SK(mt_gemm_nvfp4_d_128_sk, 0, 128)
+DEFINE_BS_GEMM_SK(mt_gemm_mxfp8_d_256_sk, 2, 256)
+DEFINE_BS_GEMM_SK(mt_gemm_mxfp8_d_128_sk, 2, 128)
+
+// Vectorized FP32 Split-K partial reduction -> BF16 (optional in-place accum_c=1).
+extern "C" __global__ void mt_splitk_reduce_f32_to_bf16(
+    const float* __restrict__ partials,
+    __nv_bfloat16* __restrict__ out,
+    int64_t MN, int split_k, int accum_c
+) {
+    int64_t idx4 = (static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x) * 4;
+    if (idx4 + 3 < MN && ((MN & 3) == 0)) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int k = 0; k < split_k; ++k) {
+            float4 v = *reinterpret_cast<const float4*>(partials + static_cast<int64_t>(k) * MN + idx4);
+            s0 += v.x; s1 += v.y; s2 += v.z; s3 += v.w;
+        }
+        uint2 dst_v;
+        if (accum_c) {
+            uint2 prev = *reinterpret_cast<const uint2*>(out + idx4);
+            float p0, p1, p2, p3;
+            bf16x2_to_f32x2(prev.x, p0, p1);
+            bf16x2_to_f32x2(prev.y, p2, p3);
+            dst_v.x = f32x2_to_bf16x2(s0 + p0, s1 + p1);
+            dst_v.y = f32x2_to_bf16x2(s2 + p2, s3 + p3);
+        } else {
+            dst_v.x = f32x2_to_bf16x2(s0, s1);
+            dst_v.y = f32x2_to_bf16x2(s2, s3);
+        }
+        *reinterpret_cast<uint2*>(out + idx4) = dst_v;
+    } else {
+        for (int64_t i = idx4; i < idx4 + 4 && i < MN; ++i) {
+            float s = accum_c ? __bfloat162float(out[i]) : 0.0f;
+            for (int k = 0; k < split_k; ++k) s += partials[static_cast<int64_t>(k) * MN + i];
+            out[i] = __float2bfloat16(s);
+        }
+    }
+}

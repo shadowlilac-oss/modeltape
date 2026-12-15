@@ -442,3 +442,84 @@ DEFINE_GA_BWD_DUAL(mt_gated_act_bwd_dual_nvfp4d_nvfp4d,   0, 0)
 DEFINE_GA_BWD_DUAL(mt_gated_act_bwd_dual_nvfp4sp_nvfp4sp, 1, 1)
 DEFINE_GA_BWD_DUAL(mt_gated_act_bwd_dual_mxfp8d_mxfp8d,   2, 2)
 DEFINE_GA_BWD_DUAL(mt_gated_act_bwd_dual_mxfp8sp_mxfp8sp, 3, 3)
+
+// 5. Single-Read Forward Gated Act -> Dual Row (fwd GEMM A) + Col (bwd dW GEMM B) Quantizer!
+//    Computes h = act(g) * u into a single 128x128 SMEM tile (34 KB), emits BOTH row-wise fwd A
+//    and col-wise bwd B in one pass, and NEVER writes or reads BF16 `h` in DRAM!
+template <int MODE>
+__device__ __forceinline__ void mt_gated_act_fwd_dual_quant_impl(
+    const __nv_bfloat16* __restrict__ g_in,
+    const __nv_bfloat16* __restrict__ u_in,
+    uint8_t* __restrict__ fwd_q, uint8_t* __restrict__ fwd_sf, const float* __restrict__ sp,
+    uint8_t* __restrict__ bwd_q, uint8_t* __restrict__ bwd_sf,
+    int M, int K,
+    int M_pad_fwd, int K_pad_fwd, int tm_fwd,
+    int K_pad_bwd, int M_pad_bwd,
+    int act_type
+) {
+    __shared__ __align__(128) uint16_t sTile[128 * 136];
+    int c_blk = blockIdx.x;
+    int r_blk = blockIdx.y;
+    int tid = threadIdx.x;
+    int c_off = (tid & 15) * 8;
+    int r0 = tid >> 4;
+    int gc0 = c_blk * 128 + c_off;
+
+    #pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        int rl = r0 + it * 16;
+        int gr = r_blk * 128 + rl;
+        uint4 vh = make_uint4(0u, 0u, 0u, 0u);
+        if (gr < M) {
+            int64_t off = static_cast<int64_t>(gr) * K + gc0;
+            uint32_t gw[4], uw[4];
+            if (gc0 + 8 <= K && (((reinterpret_cast<uintptr_t>(g_in + off) | reinterpret_cast<uintptr_t>(u_in + off)) & 15u) == 0u)) {
+                u32x4 lg = ld_global_128_ef(g_in + off); gw[0]=lg.x0; gw[1]=lg.x1; gw[2]=lg.x2; gw[3]=lg.x3;
+                u32x4 lu = ld_global_128_ef(u_in + off); uw[0]=lu.x0; uw[1]=lu.x1; uw[2]=lu.x2; uw[3]=lu.x3;
+            } else {
+                uint16_t tg[8], tu[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    int gc = gc0 + j;
+                    bool ok = (gc < K);
+                    tg[j] = ok ? __bfloat16_as_ushort(g_in[static_cast<int64_t>(gr) * K + gc]) : 0u;
+                    tu[j] = ok ? __bfloat16_as_ushort(u_in[static_cast<int64_t>(gr) * K + gc]) : 0u;
+                }
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    gw[k] = static_cast<uint32_t>(tg[k * 2]) | (static_cast<uint32_t>(tg[k * 2 + 1]) << 16);
+                    uw[k] = static_cast<uint32_t>(tu[k * 2]) | (static_cast<uint32_t>(tu[k * 2 + 1]) << 16);
+                }
+            }
+            uint32_t oh[4];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float g0, g1, u0, u1;
+                bf16x2_to_f32x2(gw[k], g0, g1);
+                bf16x2_to_f32x2(uw[k], u0, u1);
+                oh[k] = f32x2_to_bf16x2(mt_glu_eval_fwd(g0, act_type) * u0, mt_glu_eval_fwd(g1, act_type) * u1);
+            }
+            vh = make_uint4(oh[0], oh[1], oh[2], oh[3]);
+        }
+        *reinterpret_cast<uint4*>(&sTile[rl * 136 + c_off]) = vh;
+    }
+    __syncthreads();
+
+    dual_emit_dx_row<MODE, false>(sTile, fwd_q, fwd_sf, nullptr, sp, M_pad_fwd, K_pad_fwd, tm_fwd, r_blk, c_blk, 0u);
+    dual_emit_dw_col<MODE, false>(sTile, bwd_q, bwd_sf, nullptr, sp, K_pad_bwd, M_pad_bwd, 128, r_blk, c_blk, 0u);
+}
+
+#define DEFINE_GA_FWD_DUAL(NAME, MODE_C) \
+extern "C" __global__ void NAME( \
+    const __nv_bfloat16* g, const __nv_bfloat16* u, \
+    uint8_t* fwd_q, uint8_t* fwd_sf, const float* sp, \
+    uint8_t* bwd_q, uint8_t* bwd_sf, \
+    int M, int K, int M_pad_fwd, int K_pad_fwd, int tm_fwd, int K_pad_bwd, int M_pad_bwd, int act_type \
+) { \
+    mt_gated_act_fwd_dual_quant_impl<MODE_C>( \
+        g, u, fwd_q, fwd_sf, sp, bwd_q, bwd_sf, \
+        M, K, M_pad_fwd, K_pad_fwd, tm_fwd, K_pad_bwd, M_pad_bwd, act_type); \
+}
+
+DEFINE_GA_FWD_DUAL(mt_gated_act_fwd_dual_q_nvfp4_d, 0)
+DEFINE_GA_FWD_DUAL(mt_gated_act_fwd_dual_q_mxfp8_d, 2)
