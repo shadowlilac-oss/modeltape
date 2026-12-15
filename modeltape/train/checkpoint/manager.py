@@ -17,16 +17,17 @@ from typing import Any
 
 from modeltape.runtime.cuda_driver import CudaDriver
 from modeltape.train.checkpoint.format import (
-    CheckpointSnapshot,
+    StagedCheckpoint,
+    abort_staged_checkpoint,
+    finalize_staged_checkpoint,
     find_latest_checkpoint,
     from_json_safe,
     restore_rng_state,
-    write_snapshot_to_disk,
 )
 from modeltape.train.checkpoint.state import (
     restore_model_state,
     restore_optimizer_state,
-    snapshot_training_state,
+    stage_training_state,
 )
 
 
@@ -42,8 +43,8 @@ def save_checkpoint(
     extra: Mapping[str, Any] | None = None,
     max_shard_bytes: int = 5 * 1024 * 1024 * 1024,
 ) -> Path:
-    """Atomically save complete resumable training state to `ckpt_dir`."""
-    snap = snapshot_training_state(
+    """Atomically save complete resumable training state to `ckpt_dir` (<= 16 MiB host RAM)."""
+    staged = stage_training_state(
         ckpt_dir,
         model=model,
         optimizer=optimizer,
@@ -54,7 +55,7 @@ def save_checkpoint(
         extra=extra,
         max_shard_bytes=max_shard_bytes,
     )
-    return write_snapshot_to_disk(snap)
+    return finalize_staged_checkpoint(staged)
 
 
 def load_checkpoint(
@@ -130,13 +131,16 @@ def load_checkpoint(
 
 
 class AsyncCheckpointer:
-    """Non-blocking background NVMe checkpoint writer with bounded host RAM and error propagation.
+    """Two-phase streaming NVMe checkpointer with O(1) (<= 16 MiB) host RAM and async finalization.
 
     On `save(...)`:
-      1. Waits if a previous background write is still active (bounds peak host snapshot memory).
-      2. Captures a fast, coherent D2H + metadata snapshot on the hot thread (zero data races).
-      3. Hands the immutable snapshot to a dedicated writer thread that streams safetensors to NVMe
-         with `POSIX_FADV_DONTNEED`, fsyncs, atomically swaps into place, and prunes old checkpoints.
+      1. Waits if a previous background finalization is still active.
+      2. Streams GPU tensors directly into temporary NVMe shard `.body` files using a single
+         16 MiB scratch buffer with periodic `fdatasync + POSIX_FADV_DONTNEED` (zero data races,
+         zero unified-memory RAM spike even when GPU memory is >90% full!).
+      3. Hands the disk-backed `StagedCheckpoint` to a dedicated worker thread that asynchronously
+         prepends headers via `sendfile`, fsyncs `train_state.json`, atomically swaps into place,
+         and prunes old checkpoints while training immediately resumes.
     """
 
     def __init__(
@@ -150,7 +154,7 @@ class AsyncCheckpointer:
         self.max_to_keep = max_to_keep
         self.max_shard_bytes = max(1, int(max_shard_bytes))
 
-        self._q: queue.Queue[CheckpointSnapshot | None] = queue.Queue(maxsize=1)
+        self._q: queue.Queue[StagedCheckpoint | None] = queue.Queue(maxsize=1)
         self._lock = threading.Lock()
         self._idle = threading.Event()
         self._idle.set()
@@ -175,13 +179,13 @@ class AsyncCheckpointer:
 
     def _worker_loop(self) -> None:
         while True:
-            snap = self._q.get()
-            if snap is None:
+            staged = self._q.get()
+            if staged is None:
                 self._q.task_done()
                 return
             t0 = time.perf_counter()
             try:
-                out_dir = write_snapshot_to_disk(snap)
+                out_dir = finalize_staged_checkpoint(staged)
                 dt_ms = (time.perf_counter() - t0) * 1000.0
                 with self._lock:
                     self.last_saved = out_dir
@@ -195,11 +199,10 @@ class AsyncCheckpointer:
                             if old != out_dir and old.exists():
                                 shutil.rmtree(old, ignore_errors=True)
             except BaseException as exc:
+                abort_staged_checkpoint(staged)
                 with self._lock:
                     self._error = exc
             finally:
-                snap.model_blobs.clear()
-                snap.optim_blobs.clear()
                 self._q.task_done()
                 if self._q.empty():
                     self._idle.set()
@@ -228,13 +231,13 @@ class AsyncCheckpointer:
         rng: Any = None,
         extra: Mapping[str, Any] | None = None,
     ) -> Path:
-        """Stage immutable training snapshot on hot thread and enqueue async NVMe write."""
+        """Stream GPU tensors to NVMe `.body` shards (<= 16 MiB RAM) and enqueue async finalization."""
         if self._closed:
             raise RuntimeError("AsyncCheckpointer has been closed")
         self.wait()
 
         t0 = time.perf_counter()
-        snap = snapshot_training_state(
+        staged = stage_training_state(
             ckpt_dir,
             model=model,
             optimizer=optimizer,
@@ -247,8 +250,8 @@ class AsyncCheckpointer:
         )
         self.last_stage_ms = (time.perf_counter() - t0) * 1000.0
         self._idle.clear()
-        self._q.put(snap)
-        return snap.ckpt_dir
+        self._q.put(staged)
+        return staged.ckpt_dir
 
     def close(self) -> None:
         if self._closed:

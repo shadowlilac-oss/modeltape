@@ -283,12 +283,15 @@ def test_5_full_checkpoint_and_async_resume() -> None:
         assert opt_p1._state[id(p_q)].adopted_master is True
 
         save_checkpoint(Path(td) / "packed", model=m_p1, optimizer=opt_p1, step=7)
+        packed_meta = json.loads((Path(td) / "packed" / "train_state.json").read_text(encoding="utf-8"))
+        assert packed_meta["model_params"]["w_q"]["has_raw"] is False
 
         m_p2 = Model.from_source(_CKPT_TAPE_SRC, cudagraph=True, seed=99)
         opt_p2 = QSOAP(m_p2.params(), lr=1e-3, wd=0.01, master_dtype="fp4", seed=1)
         load_checkpoint(Path(td) / "packed", model=m_p2, optimizer=opt_p2)
         p_q2 = m_p2.param_dict()["w_q"]
         assert p_q2.q_data is not None and p_q2.q_scale is not None
+        assert p_q2.dtype == "bf16" and p_q2.ptr != p_q2.q_data.ptr
         assert np.array_equal(p_q2.q_data.to_numpy(), qd_arr)
         assert np.array_equal(p_q2.q_scale.to_numpy(), qs_arr)
         assert abs(p_q2.tensor_scale - 0.015625) < 1e-7
@@ -298,6 +301,35 @@ def test_5_full_checkpoint_and_async_resume() -> None:
         opt_p2.close()
         m_p1.close()
         m_p2.close()
+
+    # Verify O(1) bounded host RSS (<= 64 MiB delta) when streaming a 384 MiB checkpoint on Linux/GB10
+    status_p = Path("/proc/self/status")
+    if status_p.is_file():
+        from modeltape.train.checkpoint import AsyncCheckpointer
+
+        def _rss_mb() -> float:
+            for ln in status_p.read_text(encoding="utf-8").splitlines():
+                if ln.startswith("VmRSS:"):
+                    return int(ln.split()[1]) / 1024.0
+            return 0.0
+
+        big_src = (
+            "model BigCkpt:\n"
+            + "".join(f"    param w{i}: bf16[8192, 4096]\n" for i in range(6))
+            + "    def forward() -> f32[]:\n        return mean(w0 + w1 + w2 + w3 + w4 + w5)\n"
+        )
+        m_big = Model.from_source(big_src, cudagraph=False, enable_autodiff=False)
+        with tempfile.TemporaryDirectory(prefix="mt_ckpt_rss_") as td:
+            rss0 = _rss_mb()
+            with AsyncCheckpointer(max_shard_bytes=128 * 1024 * 1024) as ac:
+                ac.save(Path(td) / "big_step1", model=m_big, step=1)
+                rss_mid = _rss_mb()
+                ac.wait()
+                rss_end = _rss_mb()
+            rss_delta = max(rss_mid, rss_end) - rss0
+            assert rss_delta < 64.0, f"Streaming checkpoint host RSS grew by {rss_delta:.1f} MiB (expected < 64 MiB)"
+            print(f"  [PASS] Streaming 384 MiB ckpt RSS delta={rss_delta:.1f} MiB (<= 64 MiB cap)")
+        m_big.close()
 
     print("[PASS] Gate 5: Full save_checkpoint + AsyncCheckpointer + packed __qdata/__qscale/__tscale bit-exact resume PASS!")
 

@@ -123,24 +123,18 @@ def restore_rng_state(state: dict[str, Any], rng: Any = None) -> None:
 
 
 # ============================================================================
-# Immutable Snapshot Payload & Atomic NVMe Directory Writer
+# Streaming Staged Payload & Atomic NVMe Directory Finalizer
 # ============================================================================
 
 @dataclass
-class TensorBlob:
-    key: str
-    st_dtype: str
-    shape: tuple[int, ...]
-    raw: bytes
+class StagedCheckpoint:
+    """Disk-backed checkpoint whose GPU tensors have already streamed to NVMe `.body` shards (<= 16 MiB RAM)."""
 
-
-@dataclass
-class CheckpointSnapshot:
     ckpt_dir: Path
-    model_blobs: list[TensorBlob]
-    optim_blobs: list[TensorBlob]
+    tmp_dir: Path
+    model_writer: ShardedSafeTensorsWriter | None
+    optim_writer: ShardedSafeTensorsWriter | None
     train_state: dict[str, Any]
-    max_shard_bytes: int
 
 
 def _fsync_file(path: Path) -> None:
@@ -171,43 +165,47 @@ def atomic_commit_dir(tmp_dir: Path, dst_dir: Path) -> None:
     shutil.rmtree(backup_dir, ignore_errors=True)
 
 
-def write_snapshot_to_disk(snap: CheckpointSnapshot) -> Path:
-    """Write an immutable `CheckpointSnapshot` to disk atomically (safe on background thread)."""
-    dst_dir = snap.ckpt_dir
-    dst_dir.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dir = dst_dir.parent / f".{dst_dir.name}.tmp.{os.getpid()}.{threading.get_ident()}"
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-    tmp_dir.mkdir(parents=True, exist_ok=True)
+def abort_staged_checkpoint(staged: StagedCheckpoint) -> None:
+    """Clean up temporary shard files and staging directory on error or shutdown."""
+    if staged.model_writer is not None:
+        try:
+            staged.model_writer.abort()
+        except Exception:
+            pass
+        staged.model_writer = None
+    if staged.optim_writer is not None:
+        try:
+            staged.optim_writer.abort()
+        except Exception:
+            pass
+        staged.optim_writer = None
+    shutil.rmtree(staged.tmp_dir, ignore_errors=True)
 
-    model_writer: ShardedSafeTensorsWriter | None = None
-    optim_writer: ShardedSafeTensorsWriter | None = None
+
+def finalize_staged_checkpoint(staged: StagedCheckpoint) -> Path:
+    """Finalize streamed NVMe shards, write `train_state.json`, and atomically swap into place."""
+    dst_dir = staged.ckpt_dir
+    tmp_dir = staged.tmp_dir
 
     try:
-        if snap.model_blobs:
-            model_writer = ShardedSafeTensorsWriter(
-                tmp_dir / "model",
-                max_shard_bytes=snap.max_shard_bytes,
-                metadata={"format": "modeltape_checkpoint", "section": "model"},
-            )
-            for b in snap.model_blobs:
-                model_writer.write_bytes(b.key, b.st_dtype, b.shape, b.raw)
-            model_writer.finalize()
-            model_writer = None
+        if staged.model_writer is not None:
+            if staged.model_writer.total_bytes > 0:
+                staged.model_writer.finalize()
+            else:
+                staged.model_writer.abort()
+                shutil.rmtree(tmp_dir / "model", ignore_errors=True)
+            staged.model_writer = None
 
-        if snap.optim_blobs:
-            optim_writer = ShardedSafeTensorsWriter(
-                tmp_dir / "optimizer",
-                max_shard_bytes=snap.max_shard_bytes,
-                metadata={"format": "modeltape_checkpoint", "section": "optimizer"},
-            )
-            for b in snap.optim_blobs:
-                optim_writer.write_bytes(b.key, b.st_dtype, b.shape, b.raw)
-            optim_writer.finalize()
-            optim_writer = None
+        if staged.optim_writer is not None:
+            if staged.optim_writer.total_bytes > 0:
+                staged.optim_writer.finalize()
+            else:
+                staged.optim_writer.abort()
+                shutil.rmtree(tmp_dir / "optimizer", ignore_errors=True)
+            staged.optim_writer = None
 
         state_path = tmp_dir / "train_state.json"
-        state_path.write_text(json.dumps(snap.train_state, indent=2), encoding="utf-8")
+        state_path.write_text(json.dumps(staged.train_state, indent=2), encoding="utf-8")
         _fsync_file(state_path)
 
         atomic_commit_dir(tmp_dir, dst_dir)
@@ -219,11 +217,7 @@ def write_snapshot_to_disk(snap: CheckpointSnapshot) -> Path:
         os.replace(str(latest_tmp), str(latest_dst))
         return dst_dir
     except Exception:
-        if model_writer is not None:
-            model_writer.abort()
-        if optim_writer is not None:
-            optim_writer.abort()
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        abort_staged_checkpoint(staged)
         raise
 
 
