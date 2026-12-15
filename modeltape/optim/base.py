@@ -10,6 +10,32 @@ from modeltape.runtime.tensor import GpuTensor
 
 MASTER_MODE_MAP = {"bf16": 0, "fp8": 1, "fp4": 2}
 
+_KERNEL_TO_CSRC: dict[str, str] = {
+    "mt_opt_amax_bf16": "optim/adamw_eco.cu",
+    "mt_opt_quant_master_init": "optim/adamw_eco.cu",
+    "mt_laprop_adamw_step": "optim/adamw_eco.cu",
+    "mt_adafactor_v_rowcol_singlepass": "optim/q_adafactor.cu",
+    "mt_adafactor_v_ema_finalize": "optim/q_adafactor.cu",
+    "mt_q_adafactor_eco_step_bf16": "optim/q_adafactor.cu",
+    "mt_q_adafactor_eco_step_fp8": "optim/q_adafactor.cu",
+    "mt_q_adafactor_eco_step_fp4": "optim/q_adafactor.cu",
+    "mt_q_adafactor_eco_step_fp6": "optim/q_adafactor.cu",
+    "mt_soap_init_eye_bf16": "optim/q_soap_gram_qr.cu",
+    "mt_soap_gram_left_ema_hmma": "optim/q_soap_gram_qr.cu",
+    "mt_soap_gram_right_ema_hmma": "optim/q_soap_gram_qr.cu",
+    "mt_soap_bmm_lq_hmma": "optim/q_soap_gram_qr.cu",
+    "mt_soap_batched_qr_rayleigh": "optim/q_soap_gram_qr.cu",
+    "mt_soap_rot_left_t_hmma": "optim/q_soap_rot_step.cu",
+    "mt_soap_rot_left_n_hmma": "optim/q_soap_rot_step.cu",
+    "mt_soap_rot_right_n_hmma": "optim/q_soap_rot_step.cu",
+    "mt_soap_rot_right_t_hmma": "optim/q_soap_rot_step.cu",
+    "mt_q_soap_bl4_laprop_step": "optim/q_soap_rot_step.cu",
+    "mt_laprop_soap_eco_step_bf16": "optim/q_soap_rot_step.cu",
+    "mt_laprop_soap_eco_step_fp8": "optim/q_soap_rot_step.cu",
+    "mt_laprop_soap_eco_step_fp4": "optim/q_soap_rot_step.cu",
+    "mt_laprop_soap_eco_step_fp6": "optim/q_soap_rot_step.cu",
+}
+
 
 class Optimizer(ABC):
     """External optimizer operating strictly on GpuTensor parameters & their .grad buffers."""
@@ -31,14 +57,24 @@ class Optimizer(ABC):
         self.master_dtype = master_dtype
         self.master_mode = MASTER_MODE_MAP[master_dtype]
         self.step_count = 0
+        self._strict_spills = bool(strict_spills)
         self.drv = CudaDriver.get()
         self.stream = self.drv.create_stream()
-        self._cubin: CompiledCubin = compile_csrc_file(
-            "optim/optimizers.cu", strict_spills=strict_spills
-        )
+        self.cubins: dict[str, CompiledCubin] = {}
 
-    def _fn(self, name: str):
-        return self.drv.get_function("optim/optimizers.cu", self._cubin.cubin_bytes, name)
+    def _get_cubin(self, rel_path: str) -> CompiledCubin:
+        cubin = self.cubins.get(rel_path)
+        if cubin is None:
+            cubin = compile_csrc_file(rel_path, strict_spills=self._strict_spills)
+            self.cubins[rel_path] = cubin
+        return cubin
+
+    def _fn(self, rel_path: str, name: str | None = None):
+        if name is None:
+            name = rel_path
+            rel_path = _KERNEL_TO_CSRC[name]
+        cubin = self._get_cubin(rel_path)
+        return self.drv.get_function(rel_path, cubin.cubin_bytes, name)
 
     @abstractmethod
     def step(self) -> None:

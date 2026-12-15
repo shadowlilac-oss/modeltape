@@ -25,6 +25,7 @@ class TokKind(Enum):
     FN = auto()
     DEF = auto()
     PARAM = auto()
+    BUFFER = auto()
     CONST = auto()
     FOR = auto()
     IN = auto()
@@ -76,6 +77,7 @@ KEYWORDS: dict[str, TokKind] = {
     "fn": TokKind.FN,
     "def": TokKind.DEF,
     "param": TokKind.PARAM,
+    "buffer": TokKind.BUFFER,
     "const": TokKind.CONST,
     "for": TokKind.FOR,
     "in": TokKind.IN,

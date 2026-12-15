@@ -1,0 +1,372 @@
+"""SM121A (Blackwell GB10) Tensor Core GEMM launchers (BF16 HMMA, NVFP4 OMMA.SF, MXFP8 QMMA.SF)."""
+
+from __future__ import annotations
+
+import ctypes
+
+from modeltape.ir.graph import Node, numel
+from modeltape.ir.ops import OpKind
+from modeltape.ops._ctx import ExecContext, cdiv, extract_bwd_parts
+from modeltape.ops.gemm.quant import (
+    CU_TENSOR_MAP_SWIZZLE_64B,
+    CU_TENSOR_MAP_SWIZZLE_128B,
+    _DUMMY_TMAP,
+    _get_workspace,
+    encode_tma_2d_u8,
+    quantize_online_operands,
+)
+from modeltape.runtime.cuda_driver import c_f32, c_i32, c_ptr
+from modeltape.runtime.tensor import GpuTensor
+
+SM121_NUM_SMS = 48
+
+
+def _choose_tile_m(M: int, N: int) -> int:
+    return 256 if (cdiv(M, 256) * cdiv(N, 128) >= 96) else 128
+
+
+def _compute_l2_swizzle(M: int, N: int, K: int, tile_m: int, tile_n: int, a_bpe: float, b_bpe: float) -> tuple[int, int]:
+    total_a = M * K * a_bpe
+    total_b = N * K * b_bpe
+    num_m = max(1, cdiv(M, tile_m))
+    num_n = max(1, cdiv(N, tile_n))
+    fits_l2 = (total_a + total_b) <= (20 * 1024 * 1024)
+
+    if total_b >= total_a:
+        sweep_m = 1
+        num_stat, num_sweep = num_n, num_m
+        bytes_per_stat = max(1, int(tile_n * K * b_bpe))
+    else:
+        sweep_m = 0
+        num_stat, num_sweep = num_m, num_n
+        bytes_per_stat = max(1, int(tile_m * K * a_bpe))
+
+    if fits_l2:
+        wave_stat = max(4, cdiv(SM121_NUM_SMS, num_sweep))
+        grp = max(4, min(num_stat, min(8, wave_stat)))
+    else:
+        l2_fit = (8 * 1024 * 1024) // bytes_per_stat
+        grp = max(4, min(num_stat, min(8, max(4, l2_fit))))
+    return max(1, grp), sweep_m
+
+
+def _bs_smem_bytes(mode: int, tile_m: int, use_tma_epi: bool) -> int:
+    is_sparse = mode in (1, 3)
+    is_mxfp8 = mode in (2, 3)
+    a_kb = 64
+    b_kb = 128 if is_sparse else 64
+    sf_b = 4 if is_mxfp8 else 8
+    e_b = 16 if is_sparse else 0
+    stages = (2 if tile_m == 256 else 3) if is_sparse else (3 if tile_m == 256 else 4)
+    sc_b = 16384 if use_tma_epi else 8192
+    raw = (
+        stages * (tile_m * a_kb + 128 * b_kb + tile_m * sf_b + 128 * sf_b + tile_m * e_b)
+        + sc_b
+        + 512
+    )
+    return ((raw + 127) // 128) * 128
+
+
+def _hmma_smem_bytes(tile_m: int) -> int:
+    stages = 3 if tile_m == 256 else 4
+    raw = stages * (tile_m * 64 + 128 * 64) + 8192 + 512
+    return ((raw + 127) // 128) * 128
+
+
+def launch_gemm_bf16_hmma(
+    ctx: ExecContext,
+    a_ptr: int,
+    b_ptr: int,
+    c_ptr_addr: int,
+    M: int,
+    N: int,
+    K: int,
+    op_mode: int,
+    stream: ctypes.c_void_p,
+) -> None:
+    """Launch persistent warp-spec SM121A BF16 HMMA.16816.F32 (op_mode: 0=NT, 1=NN, 2=TN)."""
+    drv = ctx.drv
+    a_inner_bytes = (M * 2) if (op_mode == 2) else (K * 2)
+    b_inner_bytes = (K * 2) if (op_mode == 0) else (N * 2)
+    use_tma = (
+        (a_inner_bytes % 16 == 0)
+        and (b_inner_bytes % 16 == 0)
+        and (a_ptr % 16 == 0)
+        and (b_ptr % 16 == 0)
+    )
+    tile_m = _choose_tile_m(M, N) if use_tma else 128
+    num_m_tiles = cdiv(M, tile_m)
+    num_n_tiles = cdiv(N, 128)
+    total_tiles = num_m_tiles * num_n_tiles
+    swz_grp, sweep_m = _compute_l2_swizzle(M, N, K, tile_m, 128, 2.0, 2.0)
+
+    mode_str = ("nt", "nn", "tn")[op_mode]
+    if use_tma:
+        fn_name = f"mt_gemm_{mode_str}_bf16_{tile_m}_tma"
+        if op_mode == 2:
+            tmap_a = encode_tma_2d_u8(drv, a_ptr, K, M * 2, 128, 32, CU_TENSOR_MAP_SWIZZLE_128B)
+        else:
+            tmap_a = encode_tma_2d_u8(drv, a_ptr, M, K * 2, 64, tile_m, CU_TENSOR_MAP_SWIZZLE_64B)
+        if op_mode == 0:
+            tmap_b = encode_tma_2d_u8(drv, b_ptr, N, K * 2, 64, 128, CU_TENSOR_MAP_SWIZZLE_64B)
+        else:
+            tmap_b = encode_tma_2d_u8(drv, b_ptr, K, N * 2, 128, 32, CU_TENSOR_MAP_SWIZZLE_128B)
+    else:
+        fn_name = f"mt_gemm_{mode_str}_bf16_128_gen"
+        tmap_a = _DUMMY_TMAP
+        tmap_b = _DUMMY_TMAP
+
+    fn = ctx.get_csrc_fn("gemm/gemm_bf16.cu", fn_name)
+    drv.launch(
+        fn,
+        (total_tiles, 1, 1),
+        (384, 1, 1),
+        [
+            tmap_a, tmap_b,
+            c_ptr(a_ptr), c_ptr(b_ptr), c_ptr(c_ptr_addr),
+            c_i32(M), c_i32(N), c_i32(K),
+            c_i32(num_m_tiles), c_i32(num_n_tiles), c_i32(total_tiles),
+            c_i32(swz_grp), c_i32(sweep_m),
+        ],
+        stream,
+        smem_bytes=_hmma_smem_bytes(tile_m),
+    )
+
+
+def launch_gemm_raw_blockscaled(
+    ctx: ExecContext,
+    mode: int,
+    a_ptr: int,
+    b_ptr: int,
+    sfa_ptr: int,
+    sfb_ptr: int,
+    e_ptr: int,
+    c_ptr_addr: int,
+    M: int,
+    N: int,
+    K_pad: int,
+    stream: ctypes.c_void_p,
+    *,
+    outer_scale: float = 1.0,
+    sA_pair_ptr: int = 0,
+    sB_pair_ptr: int = 0,
+    tile_m: int | None = None,
+    m_rows_phys: int | None = None,
+    n_rows_phys: int | None = None,
+) -> None:
+    """Direct persistent SM121A block-scaled GEMM launcher (modes: 0=NVFP4_D, 1=NVFP4_SP48, 2=MXFP8_D, 3=MXFP8_SP24)."""
+    drv = ctx.drv
+    tm = _choose_tile_m(M, N) if tile_m is None else int(tile_m)
+    is_sparse = mode in (1, 3)
+    is_mxfp8 = mode in (2, 3)
+
+    tile_k = (128 if is_mxfp8 else 256) if is_sparse else (64 if is_mxfp8 else 128)
+    a_kb = 64
+    b_kb = 128 if is_sparse else 64
+    k_phys_a = K_pad // (2 if is_mxfp8 else 4) if is_sparse else (K_pad if is_mxfp8 else K_pad // 2)
+    k_phys_b = K_pad if is_mxfp8 else (K_pad // 2)
+
+    num_m_tiles = cdiv(M, tm)
+    num_n_tiles = cdiv(N, 128)
+    num_k_tiles = K_pad // tile_k
+    total_tiles = num_m_tiles * num_n_tiles
+
+    a_bpe = (0.640625 if is_mxfp8 else 0.34375) if is_sparse else (1.03125 if is_mxfp8 else 0.5625)
+    b_bpe = (1.015625 if is_mxfp8 else 0.53125) if is_sparse else (1.03125 if is_mxfp8 else 0.5625)
+    swz_grp, sweep_m = _compute_l2_swizzle(M, N, K_pad, tm, 128, a_bpe, b_bpe)
+
+    use_tma_epi = (
+        tm == 256
+        and mode in (1, 2, 3)
+        and (N % 8 == 0)
+        and (c_ptr_addr % 16 == 0)
+    )
+    a_rows = M if m_rows_phys is None else m_rows_phys
+    b_rows = N if n_rows_phys is None else n_rows_phys
+    tmap_a = encode_tma_2d_u8(drv, a_ptr, a_rows, k_phys_a, a_kb, tm, CU_TENSOR_MAP_SWIZZLE_64B)
+    tmap_b = encode_tma_2d_u8(
+        drv, b_ptr, b_rows, k_phys_b, b_kb, 128,
+        CU_TENSOR_MAP_SWIZZLE_128B if is_sparse else CU_TENSOR_MAP_SWIZZLE_64B,
+    )
+    tmap_c = (
+        encode_tma_2d_u8(drv, c_ptr_addr, M, N * 2, 128, 8, CU_TENSOR_MAP_SWIZZLE_128B)
+        if use_tma_epi
+        else _DUMMY_TMAP
+    )
+
+    fn_map = {
+        (0, 256, False): "mt_gemm_nvfp4_d_256_stg",
+        (0, 128, False): "mt_gemm_nvfp4_d_128_stg",
+        (1, 256, True):  "mt_gemm_nvfp4_sp_256_tma",
+        (1, 256, False): "mt_gemm_nvfp4_sp_256_stg",
+        (1, 128, False): "mt_gemm_nvfp4_sp_128_stg",
+        (2, 256, True):  "mt_gemm_mxfp8_d_256_tma",
+        (2, 256, False): "mt_gemm_mxfp8_d_256_stg",
+        (2, 128, False): "mt_gemm_mxfp8_d_128_stg",
+        (3, 256, True):  "mt_gemm_mxfp8_sp_256_tma",
+        (3, 256, False): "mt_gemm_mxfp8_sp_256_stg",
+        (3, 128, False): "mt_gemm_mxfp8_sp_128_stg",
+    }
+    fn = ctx.get_csrc_fn("gemm/gemm_blockscaled.cu", fn_map[(mode, tm, use_tma_epi)])
+    drv.launch(
+        fn,
+        (total_tiles, 1, 1),
+        (384, 1, 1),
+        [
+            tmap_a, tmap_b, tmap_c,
+            c_ptr(sfa_ptr), c_ptr(sfb_ptr), c_ptr(e_ptr), c_ptr(c_ptr_addr),
+            c_ptr(sA_pair_ptr), c_ptr(sB_pair_ptr), c_f32(outer_scale),
+            c_i32(M), c_i32(N), c_i32(num_k_tiles),
+            c_i32(num_m_tiles), c_i32(num_n_tiles), c_i32(total_tiles),
+            c_i32(swz_grp), c_i32(sweep_m),
+        ],
+        stream,
+        smem_bytes=_bs_smem_bytes(mode, tm, use_tma_epi),
+    )
+
+
+def _launch_online_blockscaled(
+    ctx: ExecContext,
+    mode: int,
+    a_ptr: int,
+    b_ptr: int,
+    c_ptr_addr: int,
+    M: int,
+    N: int,
+    K: int,
+    op_mode: int,
+    stream: ctypes.c_void_p,
+    *,
+    use_sr_a: bool = False,
+    sr_seed: int = 12345,
+) -> None:
+    """Online BF16 -> NVFP4/MXFP8 quant (with optional SR) + persistent SM121A OMMA.SF/QMMA.SF GEMM."""
+    tm = _choose_tile_m(M, N)
+    a_q_ptr, b_q_ptr, sfa_ptr, sfb_ptr, e_ptr, sA_pair_ptr, sB_pair_ptr, M_pad, N_pad, K_pad = (
+        quantize_online_operands(
+            ctx, mode, a_ptr, b_ptr, M, N, K, tm, op_mode, stream,
+            use_sr_a=use_sr_a, sr_seed=sr_seed,
+        )
+    )
+    launch_gemm_raw_blockscaled(
+        ctx, mode,
+        a_q_ptr, b_q_ptr, sfa_ptr, sfb_ptr, e_ptr, c_ptr_addr,
+        M, N, K_pad, stream,
+        outer_scale=1.0,
+        sA_pair_ptr=sA_pair_ptr,
+        sB_pair_ptr=sB_pair_ptr,
+        tile_m=tm,
+        m_rows_phys=M_pad,
+        n_rows_phys=N_pad,
+    )
+
+
+def _resolve_precision(node: Node, M: int, N: int, K: int) -> str:
+    prec = str(node.attrs.get("precision", "auto")).lower()
+    sparse = bool(node.attrs.get("sparse", False))
+    if prec == "auto":
+        if min(M, N, K) < 128:
+            return "bf16"
+        return "nvfp4_sparse" if sparse else "nvfp4"
+    if prec == "nvfp4" and sparse:
+        return "nvfp4_sparse"
+    if prec == "mxfp8" and sparse:
+        return "mxfp8_sparse"
+    return prec
+
+
+def prepare_gemm(ctx: ExecContext, node: Node) -> None:
+    """Optional eager workspace pre-allocation for GEMM nodes (auto-warmed before CUDA Graph capture)."""
+    if node.op == OpKind.GEMM:
+        x, w = node.inputs[0], node.inputs[1]
+        M, K, N = numel(x.shape[:-1]), x.shape[-1], w.shape[0]
+        dims = [(M, N, K)]
+    elif node.op == OpKind.BWD_GEMM:
+        n_dy = int(node.attrs["n_out_grads"])
+        x, w = node.inputs[n_dy], node.inputs[n_dy + 1]
+        M, K, N = numel(x.shape[:-1]), x.shape[-1], w.shape[0]
+        dims = [(M, K, N), (N, K, M)]
+    else:
+        return
+    for mm, nn, kk in dims:
+        prec = _resolve_precision(node, mm, nn, kk)
+        if prec == "bf16":
+            continue
+        mode = {"nvfp4": 0, "nvfp4_sparse": 1, "mxfp8": 2, "mxfp8_sparse": 3}[prec]
+        is_sparse = mode in (1, 3)
+        is_mxfp8 = mode in (2, 3)
+        tm = _choose_tile_m(mm, nn)
+        tk = (128 if is_mxfp8 else 256) if is_sparse else (64 if is_mxfp8 else 128)
+        mp, np_, kp = cdiv(mm, tm) * tm, cdiv(nn, 128) * 128, cdiv(kk, tk) * tk
+        kpa = kp // (2 if is_mxfp8 else 4) if is_sparse else (kp if is_mxfp8 else kp // 2)
+        kpb = kp if is_mxfp8 else (kp // 2)
+        sfb = 4 if is_mxfp8 else 8
+        st = ctx.streams.get(node.stream)
+        _get_workspace(ctx, st, "aq", mp * kpa)
+        _get_workspace(ctx, st, "bq", np_ * kpb)
+        _get_workspace(ctx, st, "sfa", (mp // tm) * (kp // tk) * tm * sfb)
+        _get_workspace(ctx, st, "sfb", (np_ // 128) * (kp // tk) * 128 * sfb)
+        if is_sparse:
+            _get_workspace(ctx, st, "e", (mp // tm) * (kp // tk) * tm * 16)
+        if not is_mxfp8:
+            _get_workspace(ctx, st, "scales", 32)
+
+
+def _dispatch_one_gemm(
+    ctx: ExecContext,
+    node: Node,
+    a_ptr: int,
+    b_ptr: int,
+    c_ptr_addr: int,
+    M: int,
+    N: int,
+    K: int,
+    op_mode: int,
+    stream: ctypes.c_void_p,
+    *,
+    is_bwd: bool,
+) -> None:
+    prec = _resolve_precision(node, M, N, K)
+    if prec == "bf16":
+        launch_gemm_bf16_hmma(ctx, a_ptr, b_ptr, c_ptr_addr, M, N, K, op_mode, stream)
+        return
+    mode_map = {"nvfp4": 0, "nvfp4_sparse": 1, "mxfp8": 2, "mxfp8_sparse": 3}
+    if prec not in mode_map:
+        raise ValueError(f"Unsupported GEMM precision={prec!r} (expected bf16|mxfp8|mxfp8_sparse|nvfp4|nvfp4_sparse|auto)")
+    seed = (int(node.id) * 2654435761 + op_mode * 9973) & 0x7FFFFFFF
+    _launch_online_blockscaled(
+        ctx, mode_map[prec], a_ptr, b_ptr, c_ptr_addr, M, N, K, op_mode, stream,
+        use_sr_a=is_bwd, sr_seed=seed,
+    )
+
+
+def launch_gemm(
+    ctx: ExecContext, node: Node, ins: list[GpuTensor], outs: list[GpuTensor], stream: ctypes.c_void_p
+) -> None:
+    if node.op == OpKind.GEMM:
+        x, w = ins[0], ins[1]
+        y = outs[0]
+        M = numel(x.shape[:-1])
+        K = x.shape[-1]
+        N = w.shape[0]
+        _dispatch_one_gemm(ctx, node, x.ptr, w.ptr, y.ptr, M, N, K, 0, stream, is_bwd=False)
+        return
+
+    if node.op == OpKind.BWD_GEMM:
+        dys, fwd_ins, _, grad_map, _ = extract_bwd_parts(node, ins, outs)
+        dy = dys[0]
+        x, w = fwd_ins[0], fwd_ins[1]
+        M = numel(x.shape[:-1])
+        K = x.shape[-1]
+        N = w.shape[0]
+
+        if 0 in grad_map:
+            dx = grad_map[0]
+            _dispatch_one_gemm(ctx, node, dy.ptr, w.ptr, dx.ptr, M, K, N, 1, stream, is_bwd=True)
+
+        if 1 in grad_map:
+            dw = grad_map[1]
+            _dispatch_one_gemm(ctx, node, dy.ptr, x.ptr, dw.ptr, N, K, M, 2, stream, is_bwd=True)
+        return
+
+    raise NotImplementedError(f"launch_gemm cannot handle {node.op}")

@@ -43,10 +43,11 @@ def _launch_collective(
 
 
 _CORE_OPS = {
-    OpKind.VIEW, OpKind.CONSTANT, OpKind.CAST, OpKind.GRAD_ACCUM,
+    OpKind.VIEW, OpKind.STOP_GRAD, OpKind.CONSTANT, OpKind.CAST, OpKind.GRAD_ACCUM,
     OpKind.EMBED, OpKind.BWD_EMBED,
-    OpKind.ADD, OpKind.SUB, OpKind.MUL, OpKind.SCALE, OpKind.NEG,
+    OpKind.ADD, OpKind.SUB, OpKind.MUL, OpKind.DIV, OpKind.SCALE, OpKind.NEG,
     OpKind.SILU, OpKind.GELU, OpKind.RELU, OpKind.SIGMOID, OpKind.TANH,
+    OpKind.REDUCE_SUM, OpKind.REDUCE_MEAN, OpKind.BWD_REDUCE_SUM, OpKind.BWD_REDUCE_MEAN,
     OpKind.BWD_ELEMENTWISE, OpKind.SPLIT, OpKind.CONCAT, OpKind.SLICE, OpKind.BWD_SLICE,
 }
 _ELEM_OPS = {
@@ -58,7 +59,10 @@ _ELEM_OPS = {
     OpKind.FUSED_GATED_ACT, OpKind.BWD_FUSED_GATED_ACT,
 }
 _GEMM_OPS = {OpKind.GEMM, OpKind.BWD_GEMM}
-_ATTN_OPS = {OpKind.ATTN, OpKind.BWD_ATTN, OpKind.SPARSE_INDEX}
+_ATTN_OPS = {
+    OpKind.ATTN, OpKind.BWD_ATTN, OpKind.SPARSE_INDEX,
+    OpKind.SPARSE_INDEX_KL, OpKind.BWD_SPARSE_INDEX_KL,
+}
 _LA_OPS = {
     OpKind.CONV1D, OpKind.BWD_CONV1D,
     OpKind.CAUSAL_CONV1D_SILU, OpKind.BWD_CAUSAL_CONV1D_SILU,

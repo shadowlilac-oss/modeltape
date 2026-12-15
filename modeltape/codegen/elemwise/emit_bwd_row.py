@@ -1,0 +1,399 @@
+"""Row-reduction persistent-CTA CUDA backward emitter (RMSNorm & 1D broadcast weight grads)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from modeltape.codegen.elemwise.compile import COMMON_EW_HELPERS, GeneratedElemwiseKernel
+from modeltape.codegen.elemwise.expr_ir import (
+    cuda_load_scalar_expr,
+    dy_unpack,
+    dy_vec_decl,
+    emit_dot_pairs,
+    emit_pointwise_bwd,
+    emit_pointwise_fwd,
+    emit_sq_pairs,
+    emit_two_lane_eval,
+    unpack_pair_lines,
+    vec_load_decl,
+)
+from modeltape.ir.fuse_elemwise import SubOp
+from modeltape.ir.ops import OpKind
+
+
+@dataclass(frozen=True)
+class BwdSpec:
+    kname: str
+    in_params: str
+    out_params: str
+    dy_dtype: str
+    sub_ops: list[SubOp]
+    out_slot: int
+    has_rn: bool
+    diff_indices: list[int]
+    in_kinds: list[str]
+    in_dtypes: list[str]
+    full_grads: list[int]
+    row1d_grads: list[int]
+    g_init_lines: list[str]
+
+    @property
+    def all_in_idx(self) -> list[int]:
+        return list(range(len(self.in_kinds)))
+
+    @property
+    def dy_scalar_load(self) -> str:
+        return "dy[pos]" if self.dy_dtype == "f32" else "__bfloat162float(dy[pos])"
+
+
+def _build_rn_bwd_bodies(
+    spec: BwdSpec,
+) -> tuple[float, str, list[str], list[str], list[str]]:
+    """Build (eps, rn_x, pre_fwd_lines, dot_body, full_bwd_body) for row-reduction backward."""
+    if not spec.has_rn:
+        full_bwd_body = (
+            [emit_pointwise_fwd(s) for s in spec.sub_ops]
+            + spec.g_init_lines
+            + [f"g{spec.out_slot} = _dy_v;"]
+            + [ln for s in reversed(spec.sub_ops) for ln in emit_pointwise_bwd(s)]
+        )
+        return 1e-6, "", [], [], full_bwd_body
+
+    rn_idx = next(i for i, s in enumerate(spec.sub_ops) if s.op == OpKind.RMSNORM)
+    pre_ops = spec.sub_ops[:rn_idx]
+    rn_op = spec.sub_ops[rn_idx]
+    post_ops = spec.sub_ops[rn_idx + 1 :]
+    eps = float(rn_op.attrs.get("eps", 1e-6))
+    rn_x = f"v{rn_op.in_slots[0]}"
+    rn_w = f"v{rn_op.in_slots[1]}" if len(rn_op.in_slots) > 1 else "1.0f"
+    rn_out = f"v{rn_op.out_slot}"
+    pre_fwd_lines = [emit_pointwise_fwd(s) for s in pre_ops]
+    post_fwd_lines = [emit_pointwise_fwd(s) for s in post_ops]
+    post_bwd_lines = [ln for s in reversed(post_ops) for ln in emit_pointwise_bwd(s)]
+    pre_bwd_lines = [ln for s in reversed(pre_ops) for ln in emit_pointwise_bwd(s)]
+    rn_w_grad_line = (
+        [f"g{rn_op.in_slots[1]} += g{rn_op.out_slot} * ({rn_x} * rstd);"]
+        if len(rn_op.in_slots) > 1
+        else []
+    )
+    dot_body = (
+        pre_fwd_lines
+        + [f"float {rn_out} = {rn_x} * rstd * {rn_w};"]
+        + post_fwd_lines
+        + spec.g_init_lines
+        + [f"g{spec.out_slot} = _dy_v;"]
+        + post_bwd_lines
+        + [f"float _dot_term = (g{rn_op.out_slot} * {rn_w}) * ({rn_x} * rstd);"]
+    )
+    full_bwd_body = (
+        pre_fwd_lines
+        + [f"float {rn_out} = {rn_x} * rstd * {rn_w};"]
+        + post_fwd_lines
+        + spec.g_init_lines
+        + [f"g{spec.out_slot} = _dy_v;"]
+        + post_bwd_lines
+        + [f"g{rn_op.in_slots[0]} += rstd * (g{rn_op.out_slot} * {rn_w} - ({rn_x} * rstd) * mean_dot);"]
+        + rn_w_grad_line
+        + pre_bwd_lines
+    )
+    return eps, rn_x, pre_fwd_lines, dot_body, full_bwd_body
+
+
+def _emit_1d_vec_accum(k: int, slot_i: int, col_var: str, indent: str) -> str:
+    return f"""{indent}if (use_smem_dw) {{
+{indent}    float* _sp = s_g1d + {slot_i} * D + {col_var};
+{indent}    #pragma unroll
+{indent}    for (int _q = 0; _q < 16; ++_q) _sp[_q] += f_g1d_{k}[_q];
+{indent}}} else {{
+{indent}    float* _gp = grad_{k} + {col_var};
+{indent}    red_global_add_f32x4(_gp + 0,  f_g1d_{k}[0],  f_g1d_{k}[1],  f_g1d_{k}[2],  f_g1d_{k}[3]);
+{indent}    red_global_add_f32x4(_gp + 4,  f_g1d_{k}[4],  f_g1d_{k}[5],  f_g1d_{k}[6],  f_g1d_{k}[7]);
+{indent}    red_global_add_f32x4(_gp + 8,  f_g1d_{k}[8],  f_g1d_{k}[9],  f_g1d_{k}[10], f_g1d_{k}[11]);
+{indent}    red_global_add_f32x4(_gp + 12, f_g1d_{k}[12], f_g1d_{k}[13], f_g1d_{k}[14], f_g1d_{k}[15]);
+{indent}}}"""
+
+
+def _emit_bwd_vec_block(
+    spec: BwdSpec,
+    full_bwd_body: list[str],
+    indent: str,
+    load_all: bool,
+    row1d_preloaded: bool,
+    col_var: str,
+    pos_var: str,
+) -> str:
+    """Emit a 16-lane backward evaluation, store, and 1D weight-grad accumulation block."""
+    all_in_idx = spec.all_in_idx
+    lines: list[str] = []
+    if load_all:
+        lines.append(dy_vec_decl(spec.dy_dtype, pos_var, indent))
+        for i in all_in_idx:
+            if row1d_preloaded and spec.in_kinds[i] == "row1d":
+                continue
+            lines.append(vec_load_decl(i, spec.in_dtypes[i], spec.in_kinds[i], pos_var, col_var, indent))
+    for k in spec.full_grads:
+        lines.append(f"{indent}float f_g{k}[16];" if spec.in_dtypes[k] == "f32" else f"{indent}u32x8 pk_g{k};")
+    for k in spec.row1d_grads:
+        lines.append(f"{indent}float f_g1d_{k}[16];")
+    for p in range(8):
+        fld = f"x{p}"
+        i0, i1 = 2 * p, 2 * p + 1
+        lines.append(f"{indent}{{")
+        lines.append(dy_unpack(spec.dy_dtype, fld, i0, i1, indent + "    "))
+        lines.extend(unpack_pair_lines(all_in_idx, spec.in_dtypes, spec.in_kinds, fld, i0, i1, indent + "    "))
+        for k in spec.diff_indices:
+            lines.append(f"{indent}    float _ga{k}, _gb{k};")
+        caps = [(f"g{k}", f"_ga{k}", f"_gb{k}") for k in spec.diff_indices]
+        lines.extend(
+            emit_two_lane_eval(
+                all_in_idx,
+                full_bwd_body,
+                caps,
+                indent + "    ",
+                extra_a=["float _dy_v = _dya;"],
+                extra_b=["float _dy_v = _dyb;"],
+            )
+        )
+        for k in spec.full_grads:
+            if spec.in_dtypes[k] == "f32":
+                lines.append(f"{indent}    f_g{k}[{i0}] = _ga{k}; f_g{k}[{i1}] = _gb{k};")
+            else:
+                lines.append(f"{indent}    pk_g{k}.{fld} = f32x2_to_bf16x2(_ga{k}, _gb{k});")
+        for k in spec.row1d_grads:
+            lines.append(f"{indent}    f_g1d_{k}[{i0}] = _ga{k}; f_g1d_{k}[{i1}] = _gb{k};")
+        lines.append(f"{indent}}}")
+    for k in spec.full_grads:
+        if spec.in_dtypes[k] == "f32":
+            lines.append(f"{indent}ew_store_f32_16(grad_{k} + {pos_var}, f_g{k});")
+        else:
+            lines.append(f"{indent}ew_store_bf16_16_pk(grad_{k} + {pos_var}, pk_g{k});")
+    for slot_i, k in enumerate(spec.row1d_grads):
+        lines.append(_emit_1d_vec_accum(k, slot_i, col_var, indent))
+    return "\n".join(lines)
+
+
+def _emit_row_reg_cache_bwd(
+    spec: BwdSpec,
+    eps: float,
+    rn_x: str,
+    pre_fwd_lines: list[str],
+    dot_body: list[str],
+    full_bwd_body: list[str],
+    smem_flush: str,
+) -> str:
+    """Emit 1-pass register-cached persistent CTA backward path for D <= 4096 (D % 16 == 0)."""
+    all_in_idx = spec.all_in_idx
+    full_ins = [i for i in all_in_idx if spec.in_kinds[i] == "full"]
+    row1d_ins = [i for i in all_in_idx if spec.in_kinds[i] == "row1d"]
+    scalar_ins = [i for i in all_in_idx if spec.in_kinds[i] == "scalar"]
+    can_bwd_reg_cache = (
+        spec.dy_dtype == "bf16"
+        and all(spec.in_dtypes[i] == "bf16" for i in full_ins)
+        and all(spec.in_dtypes[i] == "bf16" for i in row1d_ins)
+        and len(full_ins) <= 4
+        and len(row1d_ins) <= 2
+    )
+    if not can_bwd_reg_cache:
+        return ""
+
+    # Load row1d and scalar inputs ONCE outside persistent row loop!
+    outer_in_decls = []
+    outer_in_loads = []
+    for i in scalar_ins:
+        expr = f"in{i}[0]" if spec.in_dtypes[i] == "f32" else f"__bfloat162float(in{i}[0])"
+        outer_in_decls.append(f"        float s_in{i} = {expr};")
+    for i in row1d_ins:
+        outer_in_decls.append(f"        u32x8 pk_in{i};")
+        outer_in_loads.append(f"            pk_in{i} = ew_load_bf16_16_pk(in{i} + (tid << 4));")
+
+    row_decls = ["            u32x8 pk_dy;"] + [f"            u32x8 pk_in{i};" for i in full_ins]
+    row_loads = ["                pk_dy = ew_load_bf16_16_pk(dy + pos0);"] + [
+        f"                pk_in{i} = ew_load_bf16_16_pk(in{i} + pos0);" for i in full_ins
+    ]
+
+    if spec.has_rn:
+        sq_pairs = emit_sq_pairs(all_in_idx, spec.in_dtypes, spec.in_kinds, pre_fwd_lines, rn_x, "                ")
+        dot_pairs = emit_dot_pairs(all_in_idx, spec.in_dtypes, spec.in_kinds, spec.dy_dtype, dot_body, "                ")
+        rn_reg_passes = f"""            float sq = 0.0f;
+            if (tid < n_blk) {{
+{chr(10).join(sq_pairs)}
+            }}
+            sq = block_reduce_sum_256(sq);
+            float rstd = fast_rsqrt_f32(sq / (float)D + {eps:.9g}f);
+
+            float dot = 0.0f;
+            if (tid < n_blk) {{
+{chr(10).join(dot_pairs)}
+            }}
+            dot = block_reduce_sum_256(dot);
+            float mean_dot = dot / (float)D;
+"""
+    else:
+        rn_reg_passes = ""
+
+    p3_body = _emit_bwd_vec_block(
+        spec, full_bwd_body, "                ", load_all=False, row1d_preloaded=True, col_var="c0", pos_var="pos0"
+    )
+    return f"""    if (n_blk <= 256 && rem_start == D) {{
+{chr(10).join(outer_in_decls)}
+        if (tid < n_blk) {{
+{chr(10).join(outer_in_loads)}
+        }}
+        for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {{
+            int64_t row_off = row * (int64_t)D;
+            int c0 = tid << 4;
+            int64_t pos0 = row_off + c0;
+{chr(10).join(row_decls)}
+            if (tid < n_blk) {{
+{chr(10).join(row_loads)}
+            }}
+{rn_reg_passes}            if (tid < n_blk) {{
+{p3_body}
+            }}
+        }}
+{smem_flush}
+        return;
+    }}
+"""
+
+
+def _emit_row_general_rn_passes(
+    spec: BwdSpec,
+    eps: float,
+    rn_x: str,
+    pre_fwd_lines: list[str],
+    dot_body: list[str],
+    sc_loads_all: str,
+) -> str:
+    """Emit general streaming rstd + mean_dot passes for rows where D > 4096 or D % 16 != 0."""
+    if not spec.has_rn:
+        return ""
+    all_in_idx = spec.all_in_idx
+    gen_sq_loads = "\n".join(
+        vec_load_decl(i, spec.in_dtypes[i], spec.in_kinds[i], "pos0", "c0", "            ") for i in all_in_idx
+    )
+    gen_sq_pairs = emit_sq_pairs(all_in_idx, spec.in_dtypes, spec.in_kinds, pre_fwd_lines, rn_x, "            ")
+
+    gen_dot_loads = "\n".join(
+        [dy_vec_decl(spec.dy_dtype, "pos0", "            ")]
+        + [vec_load_decl(i, spec.in_dtypes[i], spec.in_kinds[i], "pos0", "c0", "            ") for i in all_in_idx]
+    )
+    gen_dot_pairs = emit_dot_pairs(all_in_idx, spec.in_dtypes, spec.in_kinds, spec.dy_dtype, dot_body, "            ")
+
+    sc_pre_lines = "\n".join("            " + ln for ln in pre_fwd_lines)
+    sc_dot_lines = "\n".join(
+        [f"            float _dy_v = {spec.dy_scalar_load};"] + ["            " + ln for ln in dot_body]
+    )
+    return f"""        float sq = 0.0f;
+        for (int blk = tid; blk < n_blk; blk += 256) {{
+            int c0 = blk << 4;
+            int64_t pos0 = row_off + c0;
+{gen_sq_loads}
+{chr(10).join(gen_sq_pairs)}
+        }}
+        for (int c = rem_start + tid; c < D; c += 256) {{
+            int64_t pos = row_off + c;
+{sc_loads_all}
+{sc_pre_lines}
+            sq = __fmaf_rn({rn_x}, {rn_x}, sq);
+        }}
+        sq = block_reduce_sum_256(sq);
+        float rstd = fast_rsqrt_f32(sq / (float)D + {eps:.9g}f);
+
+        float dot = 0.0f;
+        for (int blk = tid; blk < n_blk; blk += 256) {{
+            int c0 = blk << 4;
+            int64_t pos0 = row_off + c0;
+{gen_dot_loads}
+{chr(10).join(gen_dot_pairs)}
+        }}
+        for (int c = rem_start + tid; c < D; c += 256) {{
+            int64_t pos = row_off + c;
+{sc_loads_all}
+{sc_dot_lines}
+            dot += _dot_term;
+        }}
+        dot = block_reduce_sum_256(dot);
+        float mean_dot = dot / (float)D;
+"""
+
+
+def emit_row_reduce_bwd(spec: BwdSpec) -> GeneratedElemwiseKernel:
+    """Persistent CTA row-reduction backward with SMEM + PTX 9.5 TMA UBLKRED / red_global_add_f32x4."""
+    eps, rn_x, pre_fwd_lines, dot_body, full_bwd_body = _build_rn_bwd_bodies(spec)
+    n_1d = len(spec.row1d_grads)
+
+    smem_decl = "    extern __shared__ __align__(16) float s_g1d[];" if n_1d > 0 else ""
+    smem_zero = (
+        f"""    if (use_smem_dw) {{
+        for (int i = tid; i < {n_1d} * D; i += 256) s_g1d[i] = 0.0f;
+        __syncthreads();
+    }}"""
+        if n_1d > 0
+        else ""
+    )
+    tma_flush_lines = [
+        f"        ew_tma_reduce_add_f32_cta(grad_{k}, s_g1d + {slot_i} * D, (uint32_t)D * sizeof(float));"
+        for slot_i, k in enumerate(spec.row1d_grads)
+    ]
+    smem_flush = (
+        f"""    if (use_smem_dw) {{
+{chr(10).join(tma_flush_lines)}
+    }}"""
+        if n_1d > 0
+        else ""
+    )
+
+    reg_cache_bwd_code = _emit_row_reg_cache_bwd(
+        spec, eps, rn_x, pre_fwd_lines, dot_body, full_bwd_body, smem_flush
+    )
+
+    sc_loads_all = "\n".join(
+        f"            float v{i} = {cuda_load_scalar_expr(i, spec.in_dtypes[i], spec.in_kinds[i])};"
+        for i in spec.all_in_idx
+    )
+    sc_stores_all = []
+    for k in spec.full_grads:
+        if spec.in_dtypes[k] == "f32":
+            sc_stores_all.append(f"            grad_{k}[pos] = g{k};")
+        else:
+            sc_stores_all.append(f"            grad_{k}[pos] = __float2bfloat16(g{k});")
+    for slot_i, k in enumerate(spec.row1d_grads):
+        sc_stores_all.append(
+            f"            if (use_smem_dw) s_g1d[{slot_i} * D + c] += g{k}; else atomicAdd(&grad_{k}[c], g{k});"
+        )
+
+    gen_rn_passes = _emit_row_general_rn_passes(spec, eps, rn_x, pre_fwd_lines, dot_body, sc_loads_all)
+    gen_p3_vec = _emit_bwd_vec_block(
+        spec, full_bwd_body, "            ", load_all=True, row1d_preloaded=False, col_var="c0", pos_var="pos0"
+    )
+    sc_p3_lines = "\n".join(
+        [f"            float _dy_v = {spec.dy_scalar_load};"] + ["            " + ln for ln in full_bwd_body]
+    )
+
+    src = f"""{COMMON_EW_HELPERS}
+extern "C" __global__ void {spec.kname}({spec.in_params}, {spec.out_params}, int64_t rows, int D, int use_smem_dw) {{
+{smem_decl}
+    int tid = threadIdx.x;
+    int n_blk = D >> 4;
+    int rem_start = n_blk << 4;
+{smem_zero}
+{reg_cache_bwd_code}    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {{
+        int64_t row_off = row * (int64_t)D;
+{gen_rn_passes}        for (int blk = tid; blk < n_blk; blk += 256) {{
+            int c0 = blk << 4;
+            int64_t pos0 = row_off + c0;
+{gen_p3_vec}
+        }}
+        for (int c = rem_start + tid; c < D; c += 256) {{
+            int64_t pos = row_off + c;
+{sc_loads_all}
+{sc_p3_lines}
+{chr(10).join(sc_stores_all)}
+        }}
+        __syncthreads();
+    }}
+{smem_flush}
+}}
+"""
+    return GeneratedElemwiseKernel(spec.kname, src, is_row_reduce=True)

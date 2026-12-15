@@ -1,0 +1,147 @@
+/* ============================================================================
+   ModelTape XProf — Material Design 3 Design Tokens (Faithful to openxla/xprof)
+   Canonical --mat-sys-* Light & Dark theme tokens with zero hex leaks.
+   ============================================================================ */
+
+:root,
+[data-theme="light"] {
+  /* 1. Brand Accents */
+  --mat-sys-primary: #0b57d0;
+  --mat-sys-on-primary: #ffffff;
+  --mat-sys-primary-container: #d3e3fd;
+  --mat-sys-on-primary-container: #041e49;
+
+  --mat-sys-secondary: #00639b;
+  --mat-sys-on-secondary: #ffffff;
+  --mat-sys-secondary-container: #c2e7ff;
+  --mat-sys-on-secondary-container: #004a77;
+
+  --mat-sys-tertiary: #146c2e;
+  --mat-sys-on-tertiary: #ffffff;
+  --mat-sys-tertiary-container: #c4eed0;
+  --mat-sys-on-tertiary-container: #072711;
+
+  /* 2. Surfaces & Backgrounds */
+  --mat-sys-surface: #ffffff;
+  --mat-sys-on-surface: #1f1f1f;
+  --mat-sys-surface-variant: #e1e3e1;
+  --mat-sys-on-surface-variant: #444746;
+  --mat-sys-background: #f8fafd;
+  --mat-sys-on-background: #1f1f1f;
+  --mat-sys-surface-container-lowest: #ffffff;
+  --mat-sys-surface-container-low: #f8fafd;
+  --mat-sys-surface-container: #f0f4f9;
+  --mat-sys-surface-container-high: #e9eef6;
+  --mat-sys-surface-container-highest: #dde3ea;
+
+  /* 3. Outlines & Elevation */
+  --mat-sys-outline: #747775;
+  --mat-sys-outline-variant: #d4d9e1;
+  --elevation-1: 0 1px 2px rgba(0, 0, 0, 0.08), 0 1px 3px 1px rgba(0, 0, 0, 0.04);
+  --elevation-2: 0 2px 6px rgba(0, 0, 0, 0.12), 0 1px 2px rgba(0, 0, 0, 0.08);
+
+  /* 4. Semantic Status */
+  --mat-sys-error: #b3261e;
+  --mat-sys-error-container: #f9dedc;
+  --mat-sys-on-error-container: #410e0b;
+  --mat-sys-warning: #b06000;
+  --mat-sys-warning-container: #ffdf9e;
+  --mat-sys-on-warning-container: #2f1400;
+  --mat-sys-success: #146c2e;
+  --mat-sys-success-container: #c4eed0;
+  --mat-sys-on-success-container: #072711;
+  --mat-sys-info: #0b57d0;
+  --mat-sys-info-container: #d3e3fd;
+  --mat-sys-on-info-container: #041e49;
+
+  /* 5. Chart Grid / Canvas Helpers */
+  --chart-grid: #e3e8ef;
+  --chart-axis: #5f6368;
+  --chart-bg: #ffffff;
+  --chart-band-recomp: rgba(242, 153, 0, 0.11);
+  --chart-band-bwd: rgba(11, 87, 208, 0.045);
+  --tooltip-bg: #1f2329;
+  --tooltip-fg: #f5f7fa;
+
+  /* 6. Typography */
+  --font-brand: 'Google Sans Flex', 'Google Sans', 'Segoe UI', Roboto, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-plain: 'Google Sans Text', 'Segoe UI', Roboto, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'Roboto Mono', 'Cascadia Code', Consolas, ui-monospace, monospace;
+}
+
+[data-theme="dark"] {
+  --mat-sys-primary: #a8c7fa;
+  --mat-sys-on-primary: #041e49;
+  --mat-sys-primary-container: #0842a0;
+  --mat-sys-on-primary-container: #d3e3fd;
+
+  --mat-sys-secondary: #7fcfff;
+  --mat-sys-on-secondary: #003453;
+  --mat-sys-secondary-container: #004b75;
+  --mat-sys-on-secondary-container: #c2e7ff;
+
+  --mat-sys-tertiary: #6ddb7d;
+  --mat-sys-on-tertiary: #003910;
+  --mat-sys-tertiary-container: #00531b;
+  --mat-sys-on-tertiary-container: #c4eed0;
+
+  --mat-sys-surface: #1b1e23;
+  --mat-sys-on-surface: #e6e1e5;
+  --mat-sys-surface-variant: #383b42;
+  --mat-sys-on-surface-variant: #b8bdc7;
+  --mat-sys-background: #121418;
+  --mat-sys-on-background: #e6e1e5;
+  --mat-sys-surface-container-lowest: #0e1014;
+  --mat-sys-surface-container-low: #17191e;
+  --mat-sys-surface-container: #1f2228;
+  --mat-sys-surface-container-high: #282c34;
+  --mat-sys-surface-container-highest: #333741;
+
+  --mat-sys-outline: #8e918f;
+  --mat-sys-outline-variant: #343842;
+  --elevation-1: 0 1px 3px rgba(0, 0, 0, 0.45), 0 1px 2px rgba(0, 0, 0, 0.3);
+  --elevation-2: 0 4px 12px rgba(0, 0, 0, 0.55);
+
+  --mat-sys-error: #f2b8b5;
+  --mat-sys-error-container: #691b18;
+  --mat-sys-on-error-container: #f9dedc;
+  --mat-sys-warning: #ffb866;
+  --mat-sys-warning-container: #5c3200;
+  --mat-sys-on-warning-container: #ffdf9e;
+  --mat-sys-success: #6ddb7d;
+  --mat-sys-success-container: #0e4a22;
+  --mat-sys-on-success-container: #c4eed0;
+  --mat-sys-info: #a8c7fa;
+  --mat-sys-info-container: #0842a0;
+  --mat-sys-on-info-container: #d3e3fd;
+
+  --chart-grid: #2c313b;
+  --chart-axis: #9aa0a6;
+  --chart-bg: #171a20;
+  --chart-band-recomp: rgba(255, 184, 102, 0.12);
+  --chart-band-bwd: rgba(168, 199, 250, 0.06);
+  --tooltip-bg: #0b0d11;
+  --tooltip-fg: #f1f3f4;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--mat-sys-background);
+  color: var(--mat-sys-on-background);
+  font-family: var(--font-plain);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}

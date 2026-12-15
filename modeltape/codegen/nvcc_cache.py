@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -85,16 +86,39 @@ def _parse_ptxas_log(log: str) -> tuple[KernelResourceInfo, ...]:
     return tuple(out)
 
 
-def _hash_with_headers(source: str, include_dirs: list[Path]) -> str:
-    h = hashlib.sha256()
-    h.update(source.encode("utf-8"))
-    # Hash shared csrc/common headers so header edits automatically invalidate .cubin cache!
+def _collect_header_paths(include_dirs: Sequence[Path]) -> list[Path]:
+    """Collect deduplicated .cuh headers from csrc/common and every dir in include_dirs."""
+    root_resolved = csrc_root().resolve()
+    seen: dict[Path, Path] = {}
     for inc in include_dirs:
+        if not inc.is_dir():
+            continue
         common = inc / "common"
         if common.is_dir():
-            for p in sorted(common.glob("*.cuh")):
-                h.update(p.name.encode("utf-8"))
-                h.update(p.read_bytes())
+            for p in common.rglob("*.cuh"):
+                seen.setdefault(p.resolve(), p)
+        if inc.resolve() == root_resolved:
+            for p in inc.glob("*.cuh"):
+                seen.setdefault(p.resolve(), p)
+        else:
+            for p in inc.rglob("*.cuh"):
+                seen.setdefault(p.resolve(), p)
+    return [seen[k] for k in sorted(seen.keys(), key=lambda x: x.as_posix())]
+
+
+def _hash_with_headers(source: str, include_dirs: Sequence[Path]) -> str:
+    h = hashlib.sha256()
+    h.update(source.encode("utf-8"))
+    # Hash BOTH csrc/common/*.cuh AND all *.cuh inside every dir in include_dirs
+    # so edits to shared or subsystem-local headers automatically invalidate .cubin caches.
+    for p in _collect_header_paths(include_dirs):
+        data = p.read_bytes()
+        h.update(b"\0")
+        h.update(p.name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(str(len(data)).encode("ascii"))
+        h.update(b"\0")
+        h.update(data)
     return h.hexdigest()[:16]
 
 

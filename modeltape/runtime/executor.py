@@ -57,11 +57,13 @@ class Executor:
         strict_spills: bool = True,
         verify_sass: bool = False,
         seed: int = 42,
+        init: bool = True,
     ) -> None:
         self.graph = graph
         self.mem_plan = mem_plan
         self.dist = dist or DistConfig()
         self.use_cudagraph = cudagraph
+        self.seed = seed
         self.drv = CudaDriver.get()
 
         # Multi-stream setup (COMPUTE primary + COMM + IO)
@@ -81,14 +83,25 @@ class Executor:
             verify_sass=verify_sass,
         )
 
-        # 1. Allocate persistent Params & Inputs
+        # 1. Allocate persistent Params (or deferred 0-byte shells when init=False!) & Inputs
         self.params: dict[str, GpuTensor] = {}
         self.inputs: dict[str, GpuTensor] = {}
         self.val_tensors: dict[int, GpuTensor] = {}
 
         for pname, p in graph.params.items():
-            t = GpuTensor.alloc(p.local_shape, p.dtype, name=pname, shard=p.shard)
-            t.copy_from_numpy(_init_param_numpy(p, seed))
+            if init:
+                t = GpuTensor.alloc(p.local_shape, p.dtype, name=pname, shard=p.shard)
+                t.copy_from_numpy(_init_param_numpy(p, seed))
+            else:
+                # Zero param GPU memory up front (allocated per-param in target precision inside weight_loader!)
+                t = GpuTensor(
+                    ptr=0,
+                    shape=p.local_shape,
+                    dtype=p.dtype,
+                    owns_memory=False,
+                    name=pname,
+                    shard=p.shard,
+                )
             self.params[pname] = t
             self.val_tensors[graph.param_values[pname].id] = t
 
@@ -102,11 +115,13 @@ class Executor:
         self.val_tensors.update(self.arena.tensors)
 
         # Resolve zero-copy VIEW aliases pointing back to persistent Params or Inputs
+        self._param_views: list[tuple[int, int]] = []
         for nd in graph.nodes:
             if nd.op in VIEW_OPS and nd.inputs and nd.outputs:
                 ov = nd.outputs[0]
                 if ov.id not in self.val_tensors:
-                    src_t = self.val_tensors[nd.inputs[0].id]
+                    src_id = nd.inputs[0].id
+                    src_t = self.val_tensors[src_id]
                     self.val_tensors[ov.id] = GpuTensor(
                         ptr=src_t.ptr,
                         shape=ov.shape,
@@ -114,6 +129,7 @@ class Executor:
                         owns_memory=False,
                         name=ov.name,
                     )
+                    self._param_views.append((ov.id, src_id))
 
         # Wire Param.grad directly to its arena slot (0 extra copies!)
         for pname, gv in graph.param_grads.items():
@@ -137,22 +153,37 @@ class Executor:
         self._sync_events = [self.drv.create_event() for _ in range(n_transitions)]
 
         self._graph_runner = CudaGraphRunner(self.streams[StreamId.COMPUTE])
+        self._profiler: Any = None
 
-    def _run_node_list(self, nodes: list[Node]) -> None:
+    def _run_node_list(self, nodes: list[Node], profiler: Any = None) -> None:
         primary = self.streams[StreamId.COMPUTE]
         ev_idx = 0
         prev_stream = StreamId.COMPUTE
 
-        for nd in nodes:
-            cur_sid = nd.stream
-            cur_stream = self.streams[cur_sid]
-            if cur_sid != prev_stream:
-                ev = self._sync_events[ev_idx]
-                ev_idx += 1
-                self.drv.event_record(ev, self.streams[prev_stream])
-                self.drv.stream_wait_event(cur_stream, ev)
-                prev_stream = cur_sid
-            launch_node(self.ctx, nd, self._node_ins[nd.id], self._node_outs[nd.id], cur_stream)
+        if profiler is None:
+            for nd in nodes:
+                cur_sid = nd.stream
+                cur_stream = self.streams[cur_sid]
+                if cur_sid != prev_stream:
+                    ev = self._sync_events[ev_idx]
+                    ev_idx += 1
+                    self.drv.event_record(ev, self.streams[prev_stream])
+                    self.drv.stream_wait_event(cur_stream, ev)
+                    prev_stream = cur_sid
+                launch_node(self.ctx, nd, self._node_ins[nd.id], self._node_outs[nd.id], cur_stream)
+        else:
+            for nd in nodes:
+                cur_sid = nd.stream
+                cur_stream = self.streams[cur_sid]
+                if cur_sid != prev_stream:
+                    ev = self._sync_events[ev_idx]
+                    ev_idx += 1
+                    self.drv.event_record(ev, self.streams[prev_stream])
+                    self.drv.stream_wait_event(cur_stream, ev)
+                    prev_stream = cur_sid
+                profiler.before_node(nd, cur_stream)
+                launch_node(self.ctx, nd, self._node_ins[nd.id], self._node_outs[nd.id], cur_stream)
+                profiler.after_node(nd, cur_stream)
 
         # Always join back onto primary COMPUTE stream so CUDA Graph capture terminates cleanly!
         if prev_stream != StreamId.COMPUTE:
@@ -170,15 +201,91 @@ class Executor:
             else:
                 dst.copy_from_numpy(val)
 
+    def refresh_param_views(self) -> None:
+        """Update zero-copy VIEW alias pointers after deferred param allocation or weight loading."""
+        for ov_id, src_id in self._param_views:
+            self.val_tensors[ov_id].ptr = self.val_tensors[src_id].ptr
+
+    def invalidate_cudagraph(self) -> None:
+        """Release any previously captured CUDA Graph (next fwd_bwd() will re-capture lazily)."""
+        self._graph_runner.release()
+
+    def param_allocated_bytes(self) -> int:
+        """Return total GPU bytes currently allocated across all model parameters (0 right after init=False)."""
+        return sum(t.allocated_gpu_bytes() for t in self.params.values())
+
+    def init_unallocated_buffers(self) -> bool:
+        """Allocate & initialize any unloaded `requires_grad=False` buffers (e.g. MoE dynamic bias `b_rtr`)."""
+        changed = False
+        for pname, p in self.graph.params.items():
+            if p.requires_grad:
+                continue
+            t = self.params[pname]
+            if not t.ptr and t.q_data is None and t.nvme_path is None:
+                nb = max(16, t.nbytes)
+                t.ptr = self.drv.alloc(nb)
+                t.owns_memory = True
+                t.dtype = p.dtype
+                t.master_dtype = p.dtype
+                t.copy_from_numpy(_init_param_numpy(p, self.seed))
+                changed = True
+        return changed
+
+    def ensure_compute_weights(self) -> None:
+        """Verify all params are loaded and lazily materialize BF16 compute buffers from packed fp4/fp6/fp8 if needed."""
+        changed = self.init_unallocated_buffers()
+        for pname, t in self.params.items():
+            if t.nvme_path is not None:
+                continue
+            if not t.ptr and t.q_data is None:
+                raise RuntimeError(
+                    f"Parameter {pname!r} is uninitialized (Model created with init=False). "
+                    f"Load weights inside `with model.weight_loader(...) as wl:` before running."
+                )
+            ir_dt = self.graph.params[pname].dtype
+            if t.master_dtype in ("fp4", "mxfp4", "fp6", "fp8", "mxfp8") and t.dtype != ir_dt and ir_dt == "bf16":
+                from modeltape.runtime.weight_loader import dequant_param_to_bf16_gpu
+
+                dequant_param_to_bf16_gpu(
+                    self.drv, t, self.streams[StreamId.COMPUTE], strict_spills=self.ctx.strict_spills
+                )
+                changed = True
+        if changed:
+            self.refresh_param_views()
+            self.invalidate_cudagraph()
+
     def forward(self, **feed: Any) -> list[GpuTensor]:
         """Run forward pass only (returns output GpuTensors)."""
+        self.ensure_compute_weights()
+        prof = self._profiler
+        if prof is not None and prof.should_profile_current_step():
+            prof.begin_step(self.streams[StreamId.COMPUTE], feed)
+            self._load_inputs(feed)
+            self._run_node_list(self._fwd_nodes, profiler=prof)
+            self.drv.stream_sync(self.streams[StreamId.COMPUTE])
+            outs = [self.val_tensors[o.id] for o in self.graph.outputs]
+            prof.end_step(outs)
+            return outs
         self._load_inputs(feed)
         self._run_node_list(self._fwd_nodes)
         self.drv.stream_sync(self.streams[StreamId.COMPUTE])
+        if prof is not None:
+            prof.on_unprofiled_step()
         return [self.val_tensors[o.id] for o in self.graph.outputs]
 
     def fwd_bwd(self, **feed: Any) -> list[GpuTensor]:
         """Run full forward + backward pass (automatically CUDA-graphed when enabled!)."""
+        self.ensure_compute_weights()
+        prof = self._profiler
+        if prof is not None and prof.should_profile_current_step():
+            prof.begin_step(self.streams[StreamId.COMPUTE], feed)
+            self._load_inputs(feed)
+            # Profiled step runs direct per-node cuEvent path without touching captured CUDA Graph!
+            self._run_node_list(self._all_nodes, profiler=prof)
+            self.drv.stream_sync(self.streams[StreamId.COMPUTE])
+            outs = [self.val_tensors[o.id] for o in self.graph.outputs]
+            prof.end_step(outs)
+            return outs
         self._load_inputs(feed)
         if self.use_cudagraph:
             if not self._graph_runner.is_captured:
@@ -187,6 +294,8 @@ class Executor:
         else:
             self._run_node_list(self._all_nodes)
         self.drv.stream_sync(self.streams[StreamId.COMPUTE])
+        if prof is not None:
+            prof.on_unprofiled_step()
         return [self.val_tensors[o.id] for o in self.graph.outputs]
 
     def close(self) -> None:

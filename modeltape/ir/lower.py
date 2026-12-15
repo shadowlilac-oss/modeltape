@@ -2,56 +2,30 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from typing import Any
 
 from modeltape.dsl.ast_nodes import (
     AssignStmt,
-    Attr,
-    BinOp,
     BlockDef,
-    BoolLit,
     Call,
-    Decorator,
     Expr,
     ExprStmt,
-    FloatLit,
     ForStmt,
     IfStmt,
-    Index,
-    IntLit,
     ListComp,
     ListLit,
     MethodDef,
-    NoneLit,
     Program,
     RangeExpr,
     ReturnStmt,
-    SliceExpr,
     Stmt,
-    StrLit,
     TensorType,
     Ternary,
-    TupleLit,
-    UnaryOp,
     Var,
 )
 from modeltape.ir.graph import IRGraph, Value
-from modeltape.ir.ops import BUILTIN_CALL_MAP, OpKind
-
-
-class LowerError(RuntimeError):
-    pass
-
-
-@dataclass
-class BlockInstance:
-    """Instantiated stateful block owning concrete parameter Values (reused across loops!)."""
-    block_def: BlockDef
-    prefix: str
-    tparams: dict[str, Any]
-    params: dict[str, Value] = field(default_factory=dict)
-    fields: dict[str, Any] = field(default_factory=dict)
+from modeltape.ir.lower_builtins import BlockInstance, LowerError, emit_builtin
+from modeltape.ir.lower_expr import emit_binop, eval_call, eval_expr
 
 
 class _Lowerer:
@@ -91,12 +65,20 @@ class _Lowerer:
         # 3. Find forward method & bind symbolic inputs
         fwd = self._find_method(mdef, "forward")
         env: dict[str, Any] = {**self.consts, **model_inst.tparams, **model_inst.params, **model_inst.fields}
-        # Populate symbolic input dimension overrides (e.g. T=4096, N=1)
+        # Populate symbolic input dimension overrides (e.g. T=4096, N=1, MAX_DOCS=0)
         for arg in fwd.args:
             if arg.type_spec is None:
+                if arg.default is not None:
+                    env[arg.name] = self._eval(arg.default, env)
+                    continue
                 raise LowerError(f"Model forward arg {arg.name!r} must have a tensor type annotation")
             assert isinstance(arg.type_spec, TensorType)
             shape = tuple(int(self.eval_const(d, env)) for d in arg.type_spec.dims)
+            if any(d <= 0 for d in shape):
+                if arg.default is not None:
+                    env[arg.name] = self._eval(arg.default, env)
+                    continue
+                raise LowerError(f"Model forward arg {arg.name!r} has non-positive shape {shape}")
             env[arg.name] = self.graph.add_input(arg.name, shape, arg.type_spec.dtype)
 
         # 4. Execute forward body symbolically -> flat SSA graph
@@ -145,12 +127,14 @@ class _Lowerer:
         inst = BlockInstance(block_def=bdef, prefix=prefix, tparams=tvals)
         env: dict[str, Any] = {**self.consts, **tvals}
 
-        # Weights declared directly on this block
+        # Weights & non-grad buffers declared directly on this block
         for wd in bdef.weights:
             shape = tuple(int(self.eval_const(d, env)) for d in wd.type_spec.dims)
             full_name = f"{prefix}.{wd.name}" if prefix else wd.name
             alias = f"{prefix}.{wd.alias}" if (wd.alias and prefix) else wd.alias
-            pval = self.graph.add_param(full_name, shape, wd.type_spec.dtype, alias=alias, init=wd.init)
+            pval = self.graph.add_param(
+                full_name, shape, wd.type_spec.dtype, alias=alias, init=wd.init, requires_grad=wd.requires_grad
+            )
             inst.params[wd.name] = pval
             env[wd.name] = pval
 
@@ -188,7 +172,7 @@ class _Lowerer:
                 return m
         raise LowerError(f"Block {bdef.name!r} has no method {name!r}")
 
-    # --- Statement execution ---
+    # --- Statement execution & method dispatch ---
 
     def _exec_stmts(self, stmts: tuple[Stmt, ...], env: dict[str, Any], scope_prefix: str) -> Any:
         for st in stmts:
@@ -275,215 +259,6 @@ class _Lowerer:
             return list(val)
         raise LowerError(f"Non-iterable expression in 'for': {val!r}")
 
-    # --- Expression evaluation ---
-
-    def eval_const(self, expr: Expr, env: dict[str, Any]) -> Any:
-        val = self._eval(expr, env)
-        if isinstance(val, Value):
-            raise LowerError(f"Expected compile-time constant, got tensor Value {val!r}")
-        return val
-
-    def _cur_recomp(self) -> str | None:
-        return self.recompute_stack[-1] if self.recompute_stack else None
-
-    def _cur_stage(self) -> int:
-        return self.stage_stack[-1]
-
-    def _eval(self, expr: Expr, env: dict[str, Any]) -> Any:
-        if isinstance(expr, IntLit):
-            return expr.value
-        if isinstance(expr, FloatLit):
-            return expr.value
-        if isinstance(expr, BoolLit):
-            return expr.value
-        if isinstance(expr, StrLit):
-            return expr.value
-        if isinstance(expr, NoneLit):
-            return None
-        if isinstance(expr, Var):
-            if expr.name in env:
-                return env[expr.name]
-            if expr.name in self.consts:
-                return self.consts[expr.name]
-            raise LowerError(f"Undefined identifier {expr.name!r}")
-        if isinstance(expr, ListLit):
-            return [self._eval(e, env) for e in expr.items]
-        if isinstance(expr, TupleLit):
-            return tuple(self._eval(e, env) for e in expr.items)
-        if isinstance(expr, Ternary):
-            c = bool(self.eval_const(expr.cond, env))
-            return self._eval(expr.then_expr if c else expr.else_expr, env)
-        if isinstance(expr, UnaryOp):
-            v = self._eval(expr.operand, env)
-            if isinstance(v, Value):
-                if expr.op == "-":
-                    return self.graph.emit(
-                        OpKind.NEG, (v,), [("neg", (), v.dtype)],
-                        recompute_group=self._cur_recomp(), stage=self._cur_stage(),
-                    ).outputs[0]
-                if expr.op == "+":
-                    return v
-                raise LowerError(f"Unsupported unary op {expr.op!r} on tensor")
-            if expr.op == "-":
-                return -v
-            if expr.op == "+":
-                return +v
-            if expr.op == "not":
-                return not v
-        if isinstance(expr, BinOp):
-            lv = self._eval(expr.left, env)
-            rv = self._eval(expr.right, env)
-            return self._emit_binop(expr.op, lv, rv)
-        if isinstance(expr, Attr):
-            obj = self._eval(expr.obj, env)
-            if isinstance(obj, BlockInstance):
-                if expr.name in obj.params:
-                    return obj.params[expr.name]
-                if expr.name in obj.fields:
-                    return obj.fields[expr.name]
-                if expr.name in obj.tparams:
-                    return obj.tparams[expr.name]
-                return (obj, self._find_method(obj.block_def, expr.name))
-            return (obj, expr.name)  # method reference on Value (e.g. x.view)
-        if isinstance(expr, Index):
-            obj = self._eval(expr.obj, env)
-            if isinstance(obj, (list, tuple)):
-                idx = int(self.eval_const(expr.indices[0], env))
-                return obj[idx]
-            if isinstance(obj, Value):
-                slices = []
-                for ix in expr.indices:
-                    if isinstance(ix, SliceExpr):
-                        s0 = None if ix.start is None else int(self.eval_const(ix.start, env))
-                        s1 = None if ix.stop is None else int(self.eval_const(ix.stop, env))
-                        slices.append((s0, s1))
-                    else:
-                        k = int(self.eval_const(ix, env))
-                        slices.append((k, k + 1))
-                return self.graph.emit(
-                    OpKind.SLICE, (obj,), [("slice", (), obj.dtype)],
-                    attrs={"slices": slices},
-                    recompute_group=self._cur_recomp(), stage=self._cur_stage(),
-                ).outputs[0]
-            raise LowerError(f"Cannot index object {obj!r}")
-        if isinstance(expr, Call):
-            return self._eval_call(expr, env)
-
-        raise LowerError(f"Unsupported expression: {expr!r}")
-
-    def _emit_binop(self, op: str, lv: Any, rv: Any) -> Any:
-        # Pure compile-time arithmetic/logic
-        if not isinstance(lv, Value) and not isinstance(rv, Value):
-            match op:
-                case "+": return lv + rv
-                case "-": return lv - rv
-                case "*": return lv * rv
-                case "/": return lv / rv
-                case "//": return lv // rv
-                case "%": return lv % rv
-                case "**": return lv ** rv
-                case "==": return lv == rv
-                case "!=": return lv != rv
-                case "<": return lv < rv
-                case "<=": return lv <= rv
-                case ">": return lv > rv
-                case ">=": return lv >= rv
-                case "and": return lv and rv
-                case "or": return lv or rv
-                case "in": return lv in rv
-                case "not_in": return lv not in rv
-            raise LowerError(f"Unknown scalar op {op!r}")
-
-        # Scalar-tensor ops -> SCALE / POW / ADD / SUB / MUL / DIV
-        if isinstance(lv, Value) and not isinstance(rv, Value):
-            if op == "*":
-                return self.graph.emit(
-                    OpKind.SCALE, (lv,), [("scale", (), lv.dtype)],
-                    attrs={"scale": float(rv)},
-                    recompute_group=self._cur_recomp(), stage=self._cur_stage(),
-                ).outputs[0]
-            if op == "/":
-                return self.graph.emit(
-                    OpKind.SCALE, (lv,), [("scale", (), lv.dtype)],
-                    attrs={"scale": 1.0 / float(rv)},
-                    recompute_group=self._cur_recomp(), stage=self._cur_stage(),
-                ).outputs[0]
-            if op == "**":
-                return self.graph.emit(
-                    OpKind.POW, (lv,), [("pow", (), lv.dtype)],
-                    attrs={"exp": float(rv)},
-                    recompute_group=self._cur_recomp(), stage=self._cur_stage(),
-                ).outputs[0]
-            if op in ("+", "-"):
-                c = self.graph.emit(
-                    OpKind.CONSTANT, (), [("const", (1,), lv.dtype)],
-                    attrs={"value": float(rv) if op == "+" else -float(rv)},
-                    recompute_group=self._cur_recomp(), stage=self._cur_stage(),
-                ).outputs[0]
-                return self.graph.emit(
-                    OpKind.ADD, (lv, c), [("add", (), lv.dtype)],
-                    recompute_group=self._cur_recomp(), stage=self._cur_stage(),
-                ).outputs[0]
-        if not isinstance(lv, Value) and isinstance(rv, Value):
-            if op == "*":
-                return self.graph.emit(
-                    OpKind.SCALE, (rv,), [("scale", (), rv.dtype)],
-                    attrs={"scale": float(lv)},
-                    recompute_group=self._cur_recomp(), stage=self._cur_stage(),
-                ).outputs[0]
-            if op == "+":
-                return self._emit_binop("+", rv, lv)
-
-        # Tensor-tensor binary ops
-        assert isinstance(lv, Value) and isinstance(rv, Value)
-        tmap = {"+": OpKind.ADD, "-": OpKind.SUB, "*": OpKind.MUL, "/": OpKind.DIV}
-        if op not in tmap:
-            raise LowerError(f"Unsupported tensor binary op {op!r}")
-        return self.graph.emit(
-            tmap[op], (lv, rv), [(tmap[op].name.lower(), (), lv.dtype)],
-            recompute_group=self._cur_recomp(), stage=self._cur_stage(),
-        ).outputs[0]
-
-    def _eval_call(self, call: Call, env: dict[str, Any]) -> Any:
-        # 1. Builtin op by direct identifier
-        if isinstance(call.callee, Var) and call.callee.name in BUILTIN_CALL_MAP:
-            return self._emit_builtin(call.callee.name, call.args, call.kwargs, env)
-
-        # 2. Pure top-level `fn` call
-        if isinstance(call.callee, Var) and call.callee.name in self.funcs:
-            fdef = self.funcs[call.callee.name]
-            tvals = self._bind_template_params(fdef.template_params, call.type_args, env)
-            return self._call_method(fdef, None, tvals, call.args, call.kwargs, env)
-
-        # 3. Evaluate callee (BlockInstance, (BlockInstance, MethodDef), or (Value, method_name))
-        target = self._eval(call.callee, env)
-        if isinstance(target, BlockInstance):
-            fwd = self._find_method(target.block_def, "forward")
-            return self._call_method(fwd, target, target.tparams, call.args, call.kwargs, env)
-        if isinstance(target, tuple) and len(target) == 2 and isinstance(target[0], BlockInstance):
-            inst, mdef = target
-            return self._call_method(mdef, inst, inst.tparams, call.args, call.kwargs, env)
-        if isinstance(target, tuple) and len(target) == 2 and isinstance(target[0], Value):
-            val, mname = target
-            if mname in ("view", "reshape"):
-                shape = tuple(int(self.eval_const(a, env)) for a in call.args)
-                return self.graph.emit(
-                    OpKind.VIEW, (val,), [("view", shape, val.dtype)],
-                    attrs={"shape": shape},
-                    recompute_group=self._cur_recomp(), stage=self._cur_stage(),
-                ).outputs[0]
-            if mname == "transpose":
-                d0 = int(self.eval_const(call.args[0], env))
-                d1 = int(self.eval_const(call.args[1], env))
-                return self.graph.emit(
-                    OpKind.TRANSPOSE, (val,), [("transpose", (), val.dtype)],
-                    attrs={"dim0": d0, "dim1": d1},
-                    recompute_group=self._cur_recomp(), stage=self._cur_stage(),
-                ).outputs[0]
-            raise LowerError(f"Unknown tensor method {mname!r}")
-
-        raise LowerError(f"Uncallable target: {call.callee!r}")
-
     def _call_method(
         self,
         mdef: MethodDef,
@@ -523,6 +298,29 @@ class _Lowerer:
             if has_recomp:
                 self.recompute_stack.pop()
 
+    # --- Helpers & expression/builtin delegations ---
+
+    def eval_const(self, expr: Expr, env: dict[str, Any]) -> Any:
+        val = self._eval(expr, env)
+        if isinstance(val, Value):
+            raise LowerError(f"Expected compile-time constant, got tensor Value {val!r}")
+        return val
+
+    def _cur_recomp(self) -> str | None:
+        return self.recompute_stack[-1] if self.recompute_stack else None
+
+    def _cur_stage(self) -> int:
+        return self.stage_stack[-1]
+
+    def _eval(self, expr: Expr, env: dict[str, Any]) -> Any:
+        return eval_expr(self, expr, env)
+
+    def _emit_binop(self, op: str, lv: Any, rv: Any) -> Any:
+        return emit_binop(self, op, lv, rv)
+
+    def _eval_call(self, call: Call, env: dict[str, Any]) -> Any:
+        return eval_call(self, call, env)
+
     def _emit_builtin(
         self,
         name: str,
@@ -530,74 +328,7 @@ class _Lowerer:
         kwargs: tuple[tuple[str, Expr], ...],
         env: dict[str, Any],
     ) -> Any:
-        op = BUILTIN_CALL_MAP[name]
-        in_vals: list[Value] = []
-        attrs: dict[str, Any] = {}
-
-        # Separate tensor Value arguments from compile-time scalar/list attributes
-        pos_eval = [self._eval(a, env) for a in args]
-        kw_eval = {k: self._eval(v, env) for k, v in kwargs}
-
-        for idx, item in enumerate(pos_eval):
-            if isinstance(item, Value):
-                in_vals.append(item)
-            elif isinstance(item, list) and item and all(isinstance(x, Value) for x in item):
-                in_vals.extend(item)
-                attrs[f"_list_arg_{idx}"] = len(item)
-            else:
-                attrs[f"_pos_{idx}"] = item
-
-        # Keep keyword tensor Values in deterministic input order + record their names in attrs
-        kw_tensor_keys: list[str] = []
-        for k, v in kw_eval.items():
-            if isinstance(v, Value):
-                kw_tensor_keys.append(k)
-                in_vals.append(v)
-            elif v is not None:
-                attrs[k] = v
-        if kw_tensor_keys:
-            attrs["_kw_tensors"] = kw_tensor_keys
-
-        # Multi-output builtins
-        if op == OpKind.SPLIT:
-            sizes = attrs.get("_pos_1") or attrs.get("sizes")
-            if not isinstance(sizes, (list, tuple)):
-                raise LowerError("split(x, [s0, s1, ...]) requires a constant list of sizes")
-            attrs["sizes"] = [int(s) for s in sizes]
-            attrs.pop("_pos_1", None)
-            out_specs = [(f"split_{i}", (), in_vals[0].dtype) for i in range(len(sizes))]
-            return self.graph.emit(
-                op, in_vals, out_specs, attrs,
-                recompute_group=self._cur_recomp(), stage=self._cur_stage(),
-            ).outputs
-
-        if op == OpKind.ROPE and len(in_vals) >= 3 and in_vals[1].dtype == in_vals[0].dtype:
-            # Dual rope(q, k, pos) convenience!
-            out_specs = [("q_rope", (), in_vals[0].dtype), ("k_rope", (), in_vals[1].dtype)]
-            return self.graph.emit(
-                op, in_vals, out_specs, attrs,
-                recompute_group=self._cur_recomp(), stage=self._cur_stage(),
-            ).outputs
-
-        if op == OpKind.CE:
-            out_specs = [("loss", (), "f32")]
-        elif op == OpKind.SPARSE_INDEX:
-            out_specs = [("indices", (), "i32")]
-        elif op == OpKind.CAST:
-            dt = str(attrs.get("dtype") or attrs.get("_pos_1") or "bf16")
-            attrs["dtype"] = dt
-            out_specs = [("cast", (), dt)]
-        else:
-            dt = in_vals[0].dtype if in_vals else "bf16"
-            if op == OpKind.EMBED and len(in_vals) >= 2:
-                dt = in_vals[1].dtype
-            out_specs = [(name, (), dt)]
-
-        nd = self.graph.emit(
-            op, in_vals, out_specs, attrs,
-            recompute_group=self._cur_recomp(), stage=self._cur_stage(),
-        )
-        return nd.outputs[0]
+        return emit_builtin(self, name, args, kwargs, env)
 
 
 def lower_program(
@@ -607,3 +338,6 @@ def lower_program(
 ) -> IRGraph:
     """Lower a parsed .tape Program into a flat SSA IRGraph."""
     return _Lowerer(prog, model_name, overrides or {}).lower()
+
+
+__all__ = ["BlockInstance", "LowerError", "lower_program"]

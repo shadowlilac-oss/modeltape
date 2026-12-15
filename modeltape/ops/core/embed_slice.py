@@ -1,0 +1,190 @@
+"""SM121A launchers for EMBED, BWD_EMBED, SPLIT, CONCAT, SLICE, and BWD_SLICE."""
+
+from __future__ import annotations
+
+import ctypes
+
+from modeltape.ir.graph import DTYPE_BYTES, Node, numel
+from modeltape.ir.ops import OpKind
+from modeltape.ops._ctx import ExecContext, cdiv, extract_bwd_parts
+from modeltape.runtime.cuda_driver import c_i32, c_i64, c_ptr
+from modeltape.runtime.tensor import GpuTensor
+
+_BASIC_SRC = "core/basic_ops.cu"
+_EMBED_SLICE_SRC = "core/embed_slice.cu"
+
+
+def _elem_scale2(dtype: str) -> int:
+    b = DTYPE_BYTES.get(dtype, 2)
+    if b % 2 != 0:
+        raise NotImplementedError(f"Slice/Split/Concat requires >=2-byte dtype, got {dtype}")
+    return b // 2
+
+
+def prepare_embed(ctx: ExecContext, node: Node) -> None:
+    n_dy = int(node.attrs["n_out_grads"])
+    w_shape = node.inputs[n_dy + 1].shape
+    ctx.alloc_scratch(node.id, "dw_f32", w_shape, "f32")
+
+
+def launch_embed(
+    ctx: ExecContext, node: Node, ins: list[GpuTensor], outs: list[GpuTensor], stream: ctypes.c_void_p
+) -> None:
+    drv = ctx.drv
+    if node.op == OpKind.EMBED:
+        tok, w = ins[0], ins[1]
+        out = outs[0]
+        T = tok.numel
+        V, D = w.shape
+        fn = ctx.get_csrc_fn(_EMBED_SLICE_SRC, "mt_embed_fwd")
+        drv.launch(
+            fn, (T, 1, 1), (256, 1, 1),
+            [c_ptr(tok.ptr), c_ptr(w.ptr), c_ptr(out.ptr), c_i64(T), c_i32(D), c_i32(V)],
+            stream,
+        )
+        return
+
+    dys, fwd_ins, _, grad_map, _ = extract_bwd_parts(node, ins, outs)
+    tok, w = fwd_ins[0], fwd_ins[1]
+    dw_out = grad_map[1]
+    dw_f32 = ctx.get_scratch(node.id, "dw_f32")
+    drv.memset_async(dw_f32.ptr, 0, dw_f32.nbytes, stream)
+    T = tok.numel
+    V, D = w.shape
+    fn = ctx.get_csrc_fn(_EMBED_SLICE_SRC, "mt_embed_bwd")
+    drv.launch(
+        fn, (T, 1, 1), (256, 1, 1),
+        [c_ptr(tok.ptr), c_ptr(dys[0].ptr), c_ptr(dw_f32.ptr), c_i64(T), c_i32(D), c_i32(V)],
+        stream,
+    )
+    if dw_out.dtype == "bf16":
+        n = dw_out.numel
+        fn_c = ctx.get_csrc_fn(_BASIC_SRC, "mt_cast_f32_to_bf16")
+        drv.launch(fn_c, (cdiv(n, 2048), 1, 1), (256, 1, 1), [c_ptr(dw_f32.ptr), c_ptr(dw_out.ptr), c_i64(n)], stream)
+    else:
+        drv.memcpy_d2d_async(dw_out.ptr, dw_f32.ptr, dw_out.nbytes, stream)
+
+
+def launch_split_concat(
+    ctx: ExecContext, node: Node, ins: list[GpuTensor], outs: list[GpuTensor], stream: ctypes.c_void_p
+) -> None:
+    drv = ctx.drv
+    if node.op == OpKind.SPLIT:
+        x = ins[0]
+        dim = int(node.attrs.get("dim", -1))
+        if dim < 0:
+            dim += len(x.shape)
+        outer = numel(x.shape[:dim])
+        if outer == 1:
+            byte_off = 0
+            for ov in outs:
+                drv.memcpy_d2d_async(ov.ptr, x.ptr + byte_off, ov.nbytes, stream)
+                byte_off += ov.nbytes
+            return
+        inner = numel(x.shape[dim + 1 :]) * _elem_scale2(x.dtype)
+        src_D = x.shape[dim] * inner
+        fn = ctx.get_csrc_fn(_EMBED_SLICE_SRC, "mt_slice_lastdim_fwd")
+        off = 0
+        for ov in outs:
+            dst_D = ov.shape[dim] * inner
+            drv.launch(
+                fn, (outer, 1, 1), (256, 1, 1),
+                [c_ptr(x.ptr), c_ptr(ov.ptr), c_i64(outer), c_i32(src_D), c_i32(dst_D), c_i32(off)],
+                stream,
+            )
+            off += dst_D
+        return
+
+    out = outs[0]
+    dim = int(node.attrs.get("dim", -1))
+    if dim < 0:
+        dim += len(out.shape)
+    outer = numel(out.shape[:dim])
+    if outer == 1:
+        byte_off = 0
+        for iv in ins:
+            drv.memcpy_d2d_async(out.ptr + byte_off, iv.ptr, iv.nbytes, stream)
+            byte_off += iv.nbytes
+        return
+    inner = numel(out.shape[dim + 1 :]) * _elem_scale2(out.dtype)
+    dst_D = out.shape[dim] * inner
+    fn = ctx.get_csrc_fn(_EMBED_SLICE_SRC, "mt_slice_lastdim_scatter")
+    off = 0
+    for iv in ins:
+        src_D = iv.shape[dim] * inner
+        drv.launch(
+            fn, (outer, 1, 1), (256, 1, 1),
+            [c_ptr(iv.ptr), c_ptr(out.ptr), c_i64(outer), c_i32(src_D), c_i32(dst_D), c_i32(off)],
+            stream,
+        )
+        off += src_D
+
+
+def launch_slice(
+    ctx: ExecContext, node: Node, ins: list[GpuTensor], outs: list[GpuTensor], stream: ctypes.c_void_p
+) -> None:
+    drv = ctx.drv
+    if node.op == OpKind.SLICE:
+        x, out = ins[0], outs[0]
+        slices = node.attrs["slices"]
+        s2 = _elem_scale2(x.dtype)
+        rows = numel(x.shape[:-1])
+        src_D = x.shape[-1] * s2
+        dst_D = out.shape[-1] * s2
+        s0 = slices[-1][0] if len(slices) == len(x.shape) else 0
+        col_off = (0 if s0 is None else (s0 if s0 >= 0 else x.shape[-1] + s0)) * s2
+        if len(slices) == len(x.shape) and all(
+            (sl[0] in (None, 0) and sl[1] in (None, x.shape[i])) for i, sl in enumerate(slices[:-1])
+        ):
+            fn = ctx.get_csrc_fn(_EMBED_SLICE_SRC, "mt_slice_lastdim_fwd")
+            drv.launch(
+                fn, (rows, 1, 1), (256, 1, 1),
+                [c_ptr(x.ptr), c_ptr(out.ptr), c_i64(rows), c_i32(src_D), c_i32(dst_D), c_i32(col_off)],
+                stream,
+            )
+            return
+        if len(x.shape) == 3 and len(slices) >= 2:
+            T, N, D = x.shape
+            n0 = slices[1][0] or 0
+            n1 = slices[1][1] if slices[1][1] is not None else N
+            fn = ctx.get_csrc_fn(_EMBED_SLICE_SRC, "mt_slice_lastdim_fwd")
+            drv.launch(
+                fn, (T, 1, 1), (256, 1, 1),
+                [c_ptr(x.ptr), c_ptr(out.ptr), c_i64(T), c_i32(N * D * s2), c_i32((n1 - n0) * D * s2), c_i32(n0 * D * s2)],
+                stream,
+            )
+            return
+        raise NotImplementedError(f"Unsupported slice pattern {slices} on {x.shape}")
+
+    dy, dx = ins[0], outs[0]
+    slices = node.attrs["slices"]
+    orig_shape = tuple(node.attrs["orig_shape"])
+    s2 = _elem_scale2(dx.dtype)
+    drv.memset_async(dx.ptr, 0, dx.nbytes, stream)
+    if len(slices) == len(orig_shape) and all(
+        (sl[0] in (None, 0) and sl[1] in (None, orig_shape[i])) for i, sl in enumerate(slices[:-1])
+    ):
+        rows = numel(orig_shape[:-1])
+        dst_D = orig_shape[-1] * s2
+        src_D = dy.shape[-1] * s2
+        s0 = slices[-1][0]
+        col_off = (0 if s0 is None else (s0 if s0 >= 0 else orig_shape[-1] + s0)) * s2
+        fn = ctx.get_csrc_fn(_EMBED_SLICE_SRC, "mt_slice_lastdim_scatter")
+        drv.launch(
+            fn, (rows, 1, 1), (256, 1, 1),
+            [c_ptr(dy.ptr), c_ptr(dx.ptr), c_i64(rows), c_i32(src_D), c_i32(dst_D), c_i32(col_off)],
+            stream,
+        )
+        return
+    if len(orig_shape) == 3 and len(slices) >= 2:
+        T, N, D = orig_shape
+        n0 = slices[1][0] or 0
+        n1 = slices[1][1] if slices[1][1] is not None else N
+        fn = ctx.get_csrc_fn(_EMBED_SLICE_SRC, "mt_slice_lastdim_scatter")
+        drv.launch(
+            fn, (T, 1, 1), (256, 1, 1),
+            [c_ptr(dy.ptr), c_ptr(dx.ptr), c_i64(T), c_i32((n1 - n0) * D * s2), c_i32(N * D * s2), c_i32(n0 * D * s2)],
+            stream,
+        )
+        return
+    raise NotImplementedError(f"Unsupported BWD_SLICE {slices} on {orig_shape}")
