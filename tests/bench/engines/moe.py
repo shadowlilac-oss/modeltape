@@ -44,7 +44,8 @@ model BenchMoEParity<T={T_p}, D={D}, E={E}, K={K}, H_e={H_e}>:
     param w_u: [E, H_e, D]
     param w_d: [E, D, H_e]
     def forward(x: [T, D]) -> [T, D]:
-        return moe(x, w_r, w_g, w_u, w_d, top_k=K, norm_topk=true)
+        logits = linear(x, w_r, precision="bf16")
+        return moe(x, logits, w_g, w_u, w_d, top_k=K, norm_topk=true)
 """
     rp = SingleOpRunner(src_p)
     xp, dyp = x[:T_p].contiguous(), dy[:T_p].contiguous()
@@ -86,7 +87,8 @@ model BenchMoE<T={T}, D={D}, E={E}, K={K}, H_e={H_e}>:
     param w_u: [E, H_e, D]
     param w_d: [E, D, H_e]
     def forward(x: [T, D]) -> [T, D]:
-        return moe(x, w_r, w_g, w_u, w_d, top_k=K, norm_topk=true)
+        logits = linear(x, w_r, precision="bf16")
+        return moe(x, logits, w_g, w_u, w_d, top_k=K, norm_topk=true)
 """
     r = SingleOpRunner(src)
     r.set_input("x", x)

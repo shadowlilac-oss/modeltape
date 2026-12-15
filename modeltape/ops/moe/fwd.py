@@ -10,14 +10,12 @@ from modeltape.ops.gemm import (
     CU_TENSOR_MAP_SWIZZLE_64B,
     CU_TENSOR_MAP_SWIZZLE_128B,
     encode_tma_2d_u8,
-    launch_gemm_bf16_hmma,
 )
 from modeltape.ops.moe.weights import (
     MoeWeightsFP4,
     _choose_redg_swz_n,
     _moe_dims,
     _normalize_precision,
-    _parse_aux_mode,
     _parse_routing_mode,
     _smem_bytes_std,
     c_u32,
@@ -27,100 +25,24 @@ from modeltape.runtime.cuda_driver import c_f32, c_i32, c_i64, c_ptr
 from modeltape.runtime.tensor import GpuTensor
 
 
-def _launch_moe_aux_loss(
-    ctx: ExecContext,
-    oid: int,
-    aux_mode: str,
-    has_seq: bool,
-    cu_seqlens: GpuTensor | None,
-    topk_idx: GpuTensor,
-    probs: GpuTensor,
-    expert_counts: GpuTensor,
-    lb_out: GpuTensor,
-    T: int,
-    E: int,
-    K: int,
-    TK: int,
-    routing_mode: int,
-    stream: ctypes.c_void_p,
-) -> None:
-    drv = ctx.drv
-    if has_seq and cu_seqlens is not None:
-        max_docs = cu_seqlens.numel - 1
-        doc_len = ctx.get_aux(oid, "aux_doc_len")
-        tok_doc = ctx.get_aux(oid, "aux_tok_doc")
-        doc_f = ctx.get_aux(oid, "aux_doc_f")
-        drv.memset_async(doc_f.ptr, 0, doc_f.nbytes, stream)
-        fn_si = ctx.get_csrc_fn("moe/routing/aux_loss.cu", "mt_moe_aux_seq_init")
-        drv.launch(
-            fn_si, (1, 1, 1), (256, 1, 1),
-            [c_ptr(cu_seqlens.ptr), c_ptr(doc_len.ptr), c_ptr(tok_doc.ptr), c_i32(T), c_i32(max_docs)],
-            stream,
-        )
-        fn_sa = ctx.get_csrc_fn("moe/routing/aux_loss.cu", "mt_moe_aux_seq_accum")
-        drv.launch(
-            fn_sa, (cdiv(TK, 256), 1, 1), (256, 1, 1),
-            [c_ptr(topk_idx.ptr), c_ptr(tok_doc.ptr), c_ptr(doc_f.ptr), c_i32(TK), c_i32(K), c_i32(E)],
-            stream,
-        )
-        fn_ss = ctx.get_csrc_fn("moe/routing/aux_loss.cu", "mt_moe_aux_seq_scale")
-        drv.launch(
-            fn_ss, (cdiv(max_docs * E, 256), 1, 1), (256, 1, 1),
-            [c_ptr(doc_f.ptr), c_ptr(doc_len.ptr), c_i32(max_docs), c_i32(E), c_i32(K)],
-            stream,
-        )
-        fn_lb = ctx.get_csrc_fn("moe/routing/aux_loss.cu", "mt_moe_aux_lb_reduce")
-        drv.launch(
-            fn_lb, (cdiv(T, 8), 1, 1), (256, 1, 1),
-            [
-                c_ptr(probs.ptr), c_ptr(doc_f.ptr), c_ptr(tok_doc.ptr), c_ptr(doc_len.ptr),
-                c_ptr(lb_out.ptr), c_i32(T), c_i32(E), c_i32(max_docs), c_i32(routing_mode), c_i32(1),
-            ],
-            stream,
-        )
-        return
-
-    aux_f_e = ctx.get_aux(oid, "aux_f_e")
-    fn_fe = ctx.get_csrc_fn("moe/routing/aux_loss.cu", "mt_moe_aux_make_f_e")
-    drv.launch(
-        fn_fe, (cdiv(E, 256), 1, 1), (256, 1, 1),
-        [c_ptr(expert_counts.ptr), c_ptr(aux_f_e.ptr), c_i32(E), c_i32(TK)],
-        stream,
-    )
-    if aux_mode == "global":
-        ctx.transport.all_reduce(aux_f_e.ptr, aux_f_e.ptr, E, "f32", stream, op="avg")
-    fn_lb = ctx.get_csrc_fn("moe/routing/aux_loss.cu", "mt_moe_aux_lb_reduce")
-    drv.launch(
-        fn_lb, (cdiv(T, 8), 1, 1), (256, 1, 1),
-        [
-            c_ptr(probs.ptr), c_ptr(aux_f_e.ptr), c_ptr(0), c_ptr(0),
-            c_ptr(lb_out.ptr), c_i32(T), c_i32(E), c_i32(0), c_i32(routing_mode), c_i32(0),
-        ],
-        stream,
-    )
-
-
 def launch_moe_fwd(
     ctx: ExecContext, node: Node, ins: list[GpuTensor], outs: list[GpuTensor], stream: ctypes.c_void_p
 ) -> None:
     drv = ctx.drv
     pos_ins, kw_ins = extract_kw_tensors(node, ins)
-    x, w_router, w_gate, w_up, w_down = pos_ins[0], pos_ins[1], pos_ins[2], pos_ins[3], pos_ins[4]
+    x, logits, w_gate, w_up, w_down = pos_ins[0], pos_ins[1], pos_ins[2], pos_ins[3], pos_ins[4]
     bias = kw_ins.get("bias")
     replay_idx = kw_ins.get("replay_idx")
-    cu_seqlens = kw_ins.get("cu_seqlens")
 
     T, D = x.shape
-    E = w_router.shape[0]
+    E = w_gate.shape[0]
     H_e = w_gate.shape[1]
     K = int(node.attrs.get("top_k", 2))
     norm_topk = 1 if bool(node.attrs.get("norm_topk", True)) else 0
     is_gelu = 1 if str(node.attrs.get("act", "swiglu")).lower() == "geglu" else 0
     routing_mode = _parse_routing_mode(node.attrs)
     route_scale = float(node.attrs.get("route_scale", 1.0))
-    return_aux = bool(node.attrs.get("return_aux", False)) or (len(outs) >= 3)
-    aux_mode = _parse_aux_mode(node.attrs)
-    has_seq = return_aux and (aux_mode == "seq") and (cu_seqlens is not None) and (cu_seqlens.numel >= 2)
+    return_idx = bool(node.attrs.get("return_idx", False))
     precision = _normalize_precision(node.attrs.get("precision", "nvfp4_dense"))
     prequant: MoeWeightsFP4 | None = node.attrs.get("prequant_weights", None)
 
@@ -156,7 +78,6 @@ def launch_moe_fwd(
     k256_tok_start = ctx.get_aux(oid, "k256_tok_start")
     k256_valid = ctx.get_aux(oid, "k256_valid")
 
-    router_logits = ctx.get_scratch(node.id, "router_logits")
     expert_cursor = ctx.get_scratch(node.id, "expert_cursor")
     expert_offsets = ctx.get_scratch(node.id, "expert_offsets")
     x_fp4 = ctx.get_scratch(node.id, "x_fp4")
@@ -185,41 +106,28 @@ def launch_moe_fwd(
             E, D, H_e, H_pad, I_pad, N1_pad, precision, need_grad, stream,
         )
 
-    # 1. Router GEMM (BF16 HMMA.16816.F32) + Warp Top-K
-    launch_gemm_bf16_hmma(ctx, x.ptr, w_router.ptr, router_logits.ptr, T, E, D, 0, stream)
-    lse_ptr = 0
-    rz_ptr = 0
-    if return_aux:
-        drv.memset_async(outs[1].ptr, 0, outs[1].nbytes, stream)
-        drv.memset_async(outs[2].ptr, 0, outs[2].nbytes, stream)
-        lse_ptr = ctx.get_aux(oid, "router_lse").ptr
-        rz_ptr = outs[2].ptr
-    fn_rt = ctx.get_csrc_fn("moe/routing/router.cu", "mt_moe_router_topk_fwd")
+    # 1. Warp Top-K routing on precomputed logits (BF16 or FP32)
+    rt_sym = "mt_moe_router_topk_fwd_f32" if logits.dtype == "f32" else "mt_moe_router_topk_fwd"
+    fn_rt = ctx.get_csrc_fn("moe/routing/router.cu", rt_sym)
     drv.launch(
         fn_rt, (cdiv(T, 8), 1, 1), (256, 1, 1),
         [
-            c_ptr(router_logits.ptr),
+            c_ptr(logits.ptr),
             c_ptr(bias.ptr if bias is not None else 0),
             c_ptr(replay_idx.ptr if replay_idx is not None else 0),
             c_ptr(topk_idx.ptr), c_ptr(topk_w.ptr), c_ptr(probs.ptr),
-            c_ptr(lse_ptr), c_ptr(rz_ptr),
-            c_i32(T), c_i32(E), c_i32(K), c_i32(norm_topk), c_i32(routing_mode),
-            c_f32(route_scale), c_i32(1 if return_aux else 0),
+            c_i32(T), c_i32(E), c_i32(K), c_i32(norm_topk), c_i32(routing_mode), c_f32(route_scale),
         ],
         stream,
     )
+    if return_idx:
+        drv.memcpy_d2d_async(outs[1].ptr, topk_idx.ptr, topk_idx.nbytes, stream)
 
-    # 2. Zero-sync GPU routing plan (count -> optional aux lb_loss -> longest-first meta -> scatter)
+    # 2. Zero-sync GPU routing plan (count -> longest-first meta -> scatter)
     drv.memset_async(expert_counts.ptr, 0, expert_counts.nbytes, stream)
     drv.memset_async(expert_cursor.ptr, 0, expert_cursor.nbytes, stream)
     fn_cnt = ctx.get_csrc_fn("moe/routing/plan_scatter.cu", "mt_moe_count_experts")
     drv.launch(fn_cnt, (cdiv(TK, 256), 1, 1), (256, 1, 1), [c_ptr(topk_idx.ptr), c_ptr(expert_counts.ptr), c_i32(TK)], stream)
-
-    if return_aux:
-        _launch_moe_aux_loss(
-            ctx, oid, aux_mode, has_seq, cu_seqlens, topk_idx, probs, expert_counts,
-            outs[1], T, E, K, TK, routing_mode, stream,
-        )
 
     fn_meta = ctx.get_csrc_fn("moe/routing/plan_scatter.cu", "mt_moe_build_plan_meta")
     drv.launch(

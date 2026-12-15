@@ -85,12 +85,12 @@ def _emit_multi_output_builtin(
         out_specs = [("q_rope", (), in_vals[0].dtype), ("k_rope", (), in_vals[1].dtype)]
         return lowerer.graph.emit(op, in_vals, out_specs, attrs, recompute_group=recomp, stage=stage).outputs
 
-    if op == OpKind.MOE and bool(attrs.get("return_aux", False)):
-        out_specs = [
-            ("moe", (), in_vals[0].dtype),
-            ("moe_lb", (), "f32"),
-            ("moe_rz", (), "f32"),
-        ]
+    if op == OpKind.MOE and bool(attrs.get("return_idx", False)):
+        out_specs = [("moe", (), in_vals[0].dtype), ("moe_idx", (), "i32")]
+        return lowerer.graph.emit(op, in_vals, out_specs, attrs, recompute_group=recomp, stage=stage).outputs
+
+    if op == OpKind.MOE_AUX_LOSS:
+        out_specs = [("moe_lb", (), "f32"), ("moe_rz", (), "f32")]
         return lowerer.graph.emit(op, in_vals, out_specs, attrs, recompute_group=recomp, stage=stage).outputs
 
     if op == OpKind.ATTN and bool(attrs.get("return_p_teacher", False)):
@@ -156,6 +156,12 @@ def emit_builtin(
         if "_pos_2" in attrs and "keepdim" not in attrs:
             attrs["keepdim"] = attrs.pop("_pos_2")
         out_specs = [(name, (), in_vals[0].dtype)]
+    elif op == OpKind.LOGSUMEXP:
+        if "_pos_1" in attrs and "dim" not in attrs:
+            attrs["dim"] = attrs.pop("_pos_1")
+        if "_pos_2" in attrs and "keepdim" not in attrs:
+            attrs["keepdim"] = attrs.pop("_pos_2")
+        out_specs = [("lse", (), "f32")]
     elif op == OpKind.CE:
         out_specs = [("loss", (), "f32")]
     elif op == OpKind.SPARSE_INDEX:

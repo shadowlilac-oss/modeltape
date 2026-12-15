@@ -45,8 +45,10 @@ def _launch_collective(
 _CORE_OPS = {
     OpKind.VIEW, OpKind.STOP_GRAD, OpKind.CONSTANT, OpKind.CAST, OpKind.GRAD_ACCUM,
     OpKind.EMBED, OpKind.BWD_EMBED,
-    OpKind.ADD, OpKind.SUB, OpKind.MUL, OpKind.DIV, OpKind.SCALE, OpKind.NEG,
+    OpKind.ADD, OpKind.SUB, OpKind.MUL, OpKind.DIV, OpKind.SCALE, OpKind.NEG, OpKind.POW,
     OpKind.SILU, OpKind.GELU, OpKind.RELU, OpKind.SIGMOID, OpKind.TANH,
+    OpKind.EXP, OpKind.LOG, OpKind.SQRT, OpKind.RSQRT,
+    OpKind.SOFTMAX, OpKind.BWD_SOFTMAX, OpKind.LOGSUMEXP, OpKind.BWD_LOGSUMEXP,
     OpKind.REDUCE_SUM, OpKind.REDUCE_MEAN, OpKind.BWD_REDUCE_SUM, OpKind.BWD_REDUCE_MEAN,
     OpKind.BWD_ELEMENTWISE, OpKind.SPLIT, OpKind.CONCAT, OpKind.SLICE, OpKind.BWD_SLICE,
 }
@@ -72,7 +74,7 @@ _LA_OPS = {
     OpKind.KDA, OpKind.BWD_KDA,
     OpKind.SSD, OpKind.BWD_SSD,
 }
-_MOE_OPS = {OpKind.MOE, OpKind.BWD_MOE}
+_MOE_OPS = {OpKind.MOE, OpKind.BWD_MOE, OpKind.MOE_AUX_LOSS, OpKind.BWD_MOE_AUX_LOSS}
 _CE_OPS = {OpKind.CE, OpKind.BWD_CE, OpKind.HIRE_CE, OpKind.BWD_HIRE_CE}
 _MEM_OPS = {
     OpKind.MHC, OpKind.BWD_MHC,

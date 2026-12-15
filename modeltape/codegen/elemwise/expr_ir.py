@@ -110,6 +110,12 @@ def analyze_rmsnorm_fwd(
     )
 
 
+def f32_lit(v: float) -> str:
+    """Format a Python float as a valid C++/CUDA float32 literal (never '10f')."""
+    s = f"{float(v):.9g}"
+    return f"{s}f" if ("." in s or "e" in s or "E" in s) else f"{s}.0f"
+
+
 def emit_pointwise_fwd(s: SubOp) -> str:
     """Emit a single forward scalar CUDA C expression for a pointwise SubOp."""
     o = f"v{s.out_slot}"
@@ -120,8 +126,18 @@ def emit_pointwise_fwd(s: SubOp) -> str:
         case OpKind.MUL:     return f"float {o} = {ins[0]} * {ins[1]};"
         case OpKind.DIV:     return f"float {o} = {ins[0]} / ({ins[1]} + 1e-12f);"
         case OpKind.NEG:     return f"float {o} = -{ins[0]};"
-        case OpKind.SCALE:   return f"float {o} = {ins[0]} * {float(s.attrs['scale']):.9g}f;"
-        case OpKind.POW:     return f"float {o} = powf({ins[0]}, {float(s.attrs['exp']):.9g}f);"
+        case OpKind.SCALE:   return f"float {o} = {ins[0]} * {f32_lit(s.attrs['scale'])};"
+        case OpKind.POW:
+            p = float(s.attrs["exp"])
+            if p == 2.0:
+                return f"float {o} = {ins[0]} * {ins[0]};"
+            if p == 1.0:
+                return f"float {o} = {ins[0]};"
+            if p == 3.0:
+                return f"float {o} = {ins[0]} * {ins[0]} * {ins[0]};"
+            if p == 0.5:
+                return f"float {o} = sqrtf(fmaxf({ins[0]}, 0.0f));"
+            return f"float {o} = powf({ins[0]}, {f32_lit(p)});"
         case OpKind.EXP:     return f"float {o} = fast_ex2_f32({ins[0]} * LOG2E_F);"
         case OpKind.LOG:     return f"float {o} = logf(fmaxf({ins[0]}, 1e-12f));"
         case OpKind.SQRT:    return f"float {o} = sqrtf(fmaxf({ins[0]}, 0.0f));"
@@ -134,7 +150,7 @@ def emit_pointwise_fwd(s: SubOp) -> str:
         case OpKind.CLAMP:
             lo = float(s.attrs.get("min", -1e9))
             hi = float(s.attrs.get("max", 1e9))
-            return f"float {o} = fminf(fmaxf({ins[0]}, {lo:.9g}f), {hi:.9g}f);"
+            return f"float {o} = fminf(fmaxf({ins[0]}, {f32_lit(lo)}), {f32_lit(hi)});"
         case OpKind.CAST:    return f"float {o} = {ins[0]};"
         case _:
             raise ValueError(f"Unsupported pointwise op in codegen: {s.op}")
@@ -162,10 +178,18 @@ def emit_pointwise_bwd(s: SubOp) -> list[str]:
             return [f"{gs[0]} -= {g};"]
         case OpKind.SCALE:
             sc = float(s.attrs["scale"])
-            return [f"{gs[0]} += {g} * {sc:.9g}f;"]
+            return [f"{gs[0]} += {g} * {f32_lit(sc)};"]
         case OpKind.POW:
             p = float(s.attrs["exp"])
-            return [f"{gs[0]} += {g} * {p:.9g}f * powf({ins[0]}, {p - 1.0:.9g}f);"]
+            if p == 2.0:
+                return [f"{gs[0]} += {g} * 2.0f * {ins[0]};"]
+            if p == 1.0:
+                return [f"{gs[0]} += {g};"]
+            if p == 3.0:
+                return [f"{gs[0]} += {g} * 3.0f * ({ins[0]} * {ins[0]});"]
+            if p == 0.5:
+                return [f"{gs[0]} += {g} * 0.5f * fast_rsqrt_f32(fmaxf({ins[0]}, 1e-12f));"]
+            return [f"{gs[0]} += {g} * {f32_lit(p)} * powf({ins[0]}, {f32_lit(p - 1.0)});"]
         case OpKind.EXP:
             return [f"{gs[0]} += {g} * v{s.out_slot};"]
         case OpKind.LOG:
@@ -190,7 +214,7 @@ def emit_pointwise_bwd(s: SubOp) -> list[str]:
         case OpKind.CLAMP:
             lo = float(s.attrs.get("min", -1e9))
             hi = float(s.attrs.get("max", 1e9))
-            return [f"{gs[0]} += ({ins[0]} >= {lo:.9g}f && {ins[0]} <= {hi:.9g}f) ? {g} : 0.0f;"]
+            return [f"{gs[0]} += ({ins[0]} >= {f32_lit(lo)} && {ins[0]} <= {f32_lit(hi)}) ? {g} : 0.0f;"]
         case OpKind.CAST:
             return [f"{gs[0]} += {g};"]
         case _:

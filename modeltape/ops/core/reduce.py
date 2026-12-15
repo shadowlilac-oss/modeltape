@@ -122,3 +122,52 @@ def launch_reduce_bwd(
         [c_ptr(dy.ptr), c_ptr(dx.ptr), c_i64(outer), c_i64(R), c_i64(inner), c_f32(scale)],
         stream,
     )
+
+
+def launch_softmax_lse(
+    ctx: ExecContext, node: Node, ins: list[GpuTensor], outs: list[GpuTensor], stream: ctypes.c_void_p
+) -> None:
+    drv = ctx.drv
+    op = node.op
+    if op == OpKind.SOFTMAX:
+        x, y = ins[0], outs[0]
+        R = x.shape[-1]
+        outer = max(1, x.numel // max(1, R))
+        suffix = "f32" if x.dtype == "f32" else "bf16"
+        grid = cdiv(outer, 8) if R <= 1024 else outer
+        fn = ctx.get_csrc_fn(_REDUCE_SRC, f"mt_softmax_fwd_{suffix}")
+        drv.launch(fn, (grid, 1, 1), (256, 1, 1), [c_ptr(x.ptr), c_ptr(y.ptr), c_i64(outer), c_i64(R)], stream)
+        return
+    if op == OpKind.BWD_SOFTMAX:
+        dys, _, fwd_outs, grad_map, _ = extract_bwd_parts(node, ins, outs)
+        dy, y, dx = dys[0], fwd_outs[0], grad_map[0]
+        R = y.shape[-1]
+        outer = max(1, y.numel // max(1, R))
+        suffix = "f32" if dx.dtype == "f32" else "bf16"
+        grid = cdiv(outer, 8) if R <= 1024 else outer
+        fn = ctx.get_csrc_fn(_REDUCE_SRC, f"mt_softmax_bwd_{suffix}")
+        drv.launch(fn, (grid, 1, 1), (256, 1, 1), [c_ptr(dy.ptr), c_ptr(y.ptr), c_ptr(dx.ptr), c_i64(outer), c_i64(R)], stream)
+        return
+    if op == OpKind.LOGSUMEXP:
+        x, out = ins[0], outs[0]
+        R = x.shape[-1]
+        outer = max(1, x.numel // max(1, R))
+        suffix = "f32" if x.dtype == "f32" else "bf16"
+        grid = cdiv(outer, 8) if R <= 1024 else outer
+        fn = ctx.get_csrc_fn(_REDUCE_SRC, f"mt_logsumexp_fwd_{suffix}")
+        drv.launch(fn, (grid, 1, 1), (256, 1, 1), [c_ptr(x.ptr), c_ptr(out.ptr), c_i64(outer), c_i64(R)], stream)
+        return
+    if op == OpKind.BWD_LOGSUMEXP:
+        dys, fwd_ins, fwd_outs, grad_map, _ = extract_bwd_parts(node, ins, outs)
+        dy, x, lse, dx = dys[0], fwd_ins[0], fwd_outs[0], grad_map[0]
+        R = x.shape[-1]
+        outer = max(1, x.numel // max(1, R))
+        suffix = "f32" if dx.dtype == "f32" else "bf16"
+        fn = ctx.get_csrc_fn(_REDUCE_SRC, f"mt_logsumexp_bwd_{suffix}")
+        drv.launch(
+            fn, (cdiv(outer * R, 256), 1, 1), (256, 1, 1),
+            [c_ptr(dy.ptr), c_ptr(x.ptr), c_ptr(lse.ptr), c_ptr(dx.ptr), c_i64(outer), c_i64(R)],
+            stream,
+        )
+        return
+    raise NotImplementedError(f"launch_softmax_lse cannot handle {op}")

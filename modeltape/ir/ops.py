@@ -17,6 +17,7 @@ class OpKind(Enum):
     KDA = auto()
     SSD = auto()
     MOE = auto()
+    MOE_AUX_LOSS = auto()
     CONV1D = auto()
     ENGRAM = auto()
     MHC = auto()
@@ -57,6 +58,7 @@ class OpKind(Enum):
     LAYERNORM = auto()
     ROPE = auto()
     SOFTMAX = auto()
+    LOGSUMEXP = auto()
     REDUCE_SUM = auto()
     REDUCE_MEAN = auto()
 
@@ -92,6 +94,7 @@ class OpKind(Enum):
     BWD_KDA = auto()
     BWD_SSD = auto()
     BWD_MOE = auto()
+    BWD_MOE_AUX_LOSS = auto()
     BWD_CONV1D = auto()
     BWD_ENGRAM = auto()
     BWD_MHC = auto()
@@ -110,6 +113,7 @@ class OpKind(Enum):
     BWD_LAYERNORM = auto()
     BWD_ROPE = auto()
     BWD_SOFTMAX = auto()
+    BWD_LOGSUMEXP = auto()
     BWD_ELEMENTWISE = auto()
     BWD_SPLIT = auto()
     BWD_SLICE = auto()
@@ -169,6 +173,7 @@ BUILTIN_CALL_MAP: dict[str, OpKind] = {
     "kda": OpKind.KDA,
     "ssd": OpKind.SSD,
     "moe": OpKind.MOE,
+    "moe_aux_loss": OpKind.MOE_AUX_LOSS,
     "conv1d": OpKind.CONV1D,
     "engram": OpKind.ENGRAM,
     "mhc": OpKind.MHC,
@@ -181,6 +186,8 @@ BUILTIN_CALL_MAP: dict[str, OpKind] = {
     "layernorm": OpKind.LAYERNORM,
     "rope": OpKind.ROPE,
     "softmax": OpKind.SOFTMAX,
+    "logsumexp": OpKind.LOGSUMEXP,
+    "lse": OpKind.LOGSUMEXP,
     "silu": OpKind.SILU,
     "gelu": OpKind.GELU,
     "gated_act": OpKind.FUSED_GATED_ACT,

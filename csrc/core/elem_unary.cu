@@ -73,16 +73,21 @@ extern "C" __global__ void mt_neg_f32(const float* a, float* o, int64_t N) {
 // Standalone Unary Activations (Forward + Backward, BF16 & FP32)
 // ============================================================================
 
-__device__ __forceinline__ float eval_unary_fwd(float x, int mode) {
+__device__ __forceinline__ float eval_unary_fwd(float x, int mode, float p) {
     if (mode == 0) return fast_silu_f32(x);
     if (mode == 1) return fast_gelu_f32(x);
     if (mode == 2) return fmaxf(x, 0.0f);
     if (mode == 3) return fast_sigmoid_f32(x);
     if (mode == 4) return fast_tanh_f32(x);
+    if (mode == 5) return expf(x);
+    if (mode == 6) return logf(fmaxf(x, 1e-30f));
+    if (mode == 7) return sqrtf(fmaxf(x, 0.0f));
+    if (mode == 8) return rsqrtf(fmaxf(x, 1e-30f));
+    if (mode == 9) return (p == 2.0f) ? (x * x) : ((p == 0.5f) ? sqrtf(fmaxf(x, 0.0f)) : powf(x, p));
     return x;
 }
 
-__device__ __forceinline__ float eval_unary_bwd(float g, float x, int mode) {
+__device__ __forceinline__ float eval_unary_bwd(float g, float x, int mode, float p) {
     if (mode == 0) {
         float s = fast_sigmoid_f32(x);
         return g * (s * (1.0f + x * (1.0f - s)));
@@ -97,39 +102,56 @@ __device__ __forceinline__ float eval_unary_bwd(float g, float x, int mode) {
         float t = fast_tanh_f32(x);
         return g * (1.0f - t * t);
     }
+    if (mode == 5) return g * expf(x);
+    if (mode == 6) return g / fmaxf(x, 1e-30f);
+    if (mode == 7) return g * 0.5f * rsqrtf(fmaxf(x, 1e-30f));
+    if (mode == 8) {
+        float rs = rsqrtf(fmaxf(x, 1e-30f));
+        return -0.5f * g * rs * rs * rs;
+    }
+    if (mode == 9) {
+        float d = (p == 2.0f) ? (2.0f * x) : ((p == 1.0f) ? 1.0f : (p * powf(x, p - 1.0f)));
+        return g * d;
+    }
     return g;
 }
 
-extern "C" __global__ void mt_unary_act_fwd(const __nv_bfloat16* a, __nv_bfloat16* o, int64_t N, int mode) {
+extern "C" __global__ void mt_unary_act_fwd(
+    const __nv_bfloat16* a, __nv_bfloat16* o, int64_t N, int mode, float param
+) {
     int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        int64_t p = i + k;
-        if (p < N) o[p] = __float2bfloat16(eval_unary_fwd(__bfloat162float(a[p]), mode));
+        int64_t idx = i + k;
+        if (idx < N) o[idx] = __float2bfloat16(eval_unary_fwd(__bfloat162float(a[idx]), mode, param));
     }
 }
 
 extern "C" __global__ void mt_unary_act_bwd(
-    const __nv_bfloat16* dy, const __nv_bfloat16* a, __nv_bfloat16* dx, int64_t N, int mode
+    const __nv_bfloat16* dy, const __nv_bfloat16* a, __nv_bfloat16* dx, int64_t N, int mode, float param
 ) {
     int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        int64_t p = i + k;
-        if (p < N) dx[p] = __float2bfloat16(eval_unary_bwd(__bfloat162float(dy[p]), __bfloat162float(a[p]), mode));
+        int64_t idx = i + k;
+        if (idx < N) {
+            dx[idx] = __float2bfloat16(eval_unary_bwd(__bfloat162float(dy[idx]), __bfloat162float(a[idx]), mode, param));
+        }
     }
 }
 
-extern "C" __global__ void mt_unary_act_fwd_f32(const float* __restrict__ a, float* __restrict__ o, int64_t N, int mode) {
+extern "C" __global__ void mt_unary_act_fwd_f32(
+    const float* __restrict__ a, float* __restrict__ o, int64_t N, int mode, float param
+) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < N) o[i] = eval_unary_fwd(a[i], mode);
+    if (i < N) o[i] = eval_unary_fwd(a[i], mode, param);
 }
 
 extern "C" __global__ void mt_unary_act_bwd_f32(
-    const float* __restrict__ dy, const float* __restrict__ a, float* __restrict__ dx, int64_t N, int mode
+    const float* __restrict__ dy, const float* __restrict__ a, float* __restrict__ dx, int64_t N, int mode, float param
 ) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < N) dx[i] = eval_unary_bwd(dy[i], a[i], mode);
+    if (i < N) dx[i] = eval_unary_bwd(dy[i], a[i], mode, param);
 }
 
 // ============================================================================

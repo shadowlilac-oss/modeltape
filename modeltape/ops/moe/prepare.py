@@ -5,20 +5,18 @@ from __future__ import annotations
 from modeltape.ir.graph import Node
 from modeltape.ir.ops import OpKind
 from modeltape.ops._ctx import ExecContext, extract_kw_tensors
-from modeltape.ops.moe.weights import _moe_dims, _normalize_precision, _parse_aux_mode
+from modeltape.ops.moe.aux_loss import prepare_moe_aux_loss_fwd
+from modeltape.ops.moe.weights import _moe_dims, _normalize_precision
 
 
 def _prepare_moe_fwd(ctx: ExecContext, node: Node) -> None:
-    pos_vals, kw_vals = extract_kw_tensors(node, list(node.inputs))
-    x, w_router, w_gate = pos_vals[0], pos_vals[1], pos_vals[2]
-    cu_val = kw_vals.get("cu_seqlens")
+    pos_vals, _ = extract_kw_tensors(node, list(node.inputs))
+    x, _, w_gate = pos_vals[0], pos_vals[1], pos_vals[2]
     T, D = x.shape
-    E = w_router.shape[0]
+    E = w_gate.shape[0]
     H_e = w_gate.shape[1]
     K = int(node.attrs.get("top_k", 2))
     precision = _normalize_precision(node.attrs.get("precision", "nvfp4_dense"))
-    return_aux = bool(node.attrs.get("return_aux", False)) or (len(node.outputs) >= 3)
-    aux_mode = _parse_aux_mode(node.attrs)
     d = _moe_dims(T, D, H_e, E, K, precision)
     H_pad, I_pad, N1_pad = d["H_pad"], d["I_pad"], d["N1_pad"]
     max_m_tiles, max_k256 = d["max_m_tiles"], d["max_k256_tiles"]
@@ -31,22 +29,6 @@ def _prepare_moe_fwd(ctx: ExecContext, node: Node) -> None:
     ctx.alloc_aux(oid, "probs", (T, E), "f32")
     ctx.alloc_aux(oid, "scales", (16,), "f32")
     ctx.alloc_aux(oid, "expert_counts", (E,), "i32")
-
-    if return_aux:
-        ctx.alloc_aux(oid, "router_lse", (T,), "f32")
-        has_seq = (
-            aux_mode == "seq"
-            and cu_val is not None
-            and len(cu_val.shape) >= 1
-            and cu_val.shape[0] >= 2
-        )
-        if has_seq:
-            max_docs = cu_val.shape[0] - 1
-            ctx.alloc_aux(oid, "aux_doc_len", (max_docs + 1,), "i32")
-            ctx.alloc_aux(oid, "aux_tok_doc", (T,), "i32")
-            ctx.alloc_aux(oid, "aux_doc_f", (max_docs, E), "f32")
-        else:
-            ctx.alloc_aux(oid, "aux_f_e", (E,), "f32")
 
     # Zero-sync GPU routing plan tables (reused in backward)
     ctx.alloc_aux(oid, "plan_meta", (4,), "i32")
@@ -69,7 +51,6 @@ def _prepare_moe_fwd(ctx: ExecContext, node: Node) -> None:
     ctx.alloc_aux(oid, "k256_valid", (max_k256,), "i32")
 
     # Forward-only scratch buffers
-    ctx.alloc_scratch(node.id, "router_logits", (T, E), "bf16")
     ctx.alloc_scratch(node.id, "expert_cursor", (E,), "i32")
     ctx.alloc_scratch(node.id, "expert_offsets", (E,), "i32")
 
@@ -96,7 +77,7 @@ def _prepare_moe_bwd(ctx: ExecContext, node: Node) -> None:
     oid = node.inputs[n_dy + n_in].id
 
     T, D = x.shape
-    E = w_r.shape[0]
+    E = w_g.shape[0]
     H_e = w_g.shape[1]
     K = int(node.attrs.get("top_k", 2))
     precision = _normalize_precision(node.attrs.get("precision", "nvfp4_dense"))
@@ -117,8 +98,8 @@ def _prepare_moe_bwd(ctx: ExecContext, node: Node) -> None:
     # Backward scratch buffers
     ctx.alloc_scratch(node.id, "bwd_scales", (16,), "f32")
     ctx.alloc_scratch(node.id, "dS_f32", (TK,), "f32")
-    ctx.alloc_scratch(node.id, "d_logits", (T, E), "bf16")
-    ctx.alloc_scratch(node.id, "dx_router", (T, D), "bf16")
+    if getattr(ctx.transport, "world_size", 1) > 1:
+        ctx.alloc_scratch(node.id, "bias_f_e", (E,), "f32")
 
     ctx.alloc_scratch(node.id, "do_fp4", (T, H_pad // (4 if do_sp else 2)), "u8")
     ctx.alloc_scratch(node.id, "do_sfa", (T, H_pad // (32 if do_sp else 16)), "u8")
@@ -163,3 +144,5 @@ def prepare_moe(ctx: ExecContext, node: Node) -> None:
         _prepare_moe_fwd(ctx, node)
     elif node.op == OpKind.BWD_MOE:
         _prepare_moe_bwd(ctx, node)
+    elif node.op == OpKind.MOE_AUX_LOSS:
+        prepare_moe_aux_loss_fwd(ctx, node)

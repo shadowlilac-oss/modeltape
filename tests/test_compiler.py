@@ -217,9 +217,13 @@ def test_multi_output_moe_attn_dsa_and_packed_cu_seqlens() -> None:
     embed_nodes = [nd for nd in hybrid.graph.nodes if nd.op == OpKind.EMBED and not nd.is_backward]
     assert len(embed_nodes) == 2 and embed_nodes[1].inputs[0].name == "targets", "Hybrid MTP must embed next tokens!"
     moe_nodes = [nd for nd in hybrid.graph.nodes if nd.op == OpKind.MOE and not nd.is_backward]
-    assert moe_nodes and all(len(nd.outputs) == 3 and nd.outputs[1].shape == () and nd.outputs[2].shape == () for nd in moe_nodes)
+    assert moe_nodes and all(len(nd.outputs) == 2 and nd.outputs[1].dtype == "i32" for nd in moe_nodes)
     bwd_moe_nodes = [nd for nd in hybrid.graph.nodes if nd.op == OpKind.BWD_MOE]
-    assert bwd_moe_nodes and all(nd.attrs["n_out_grads"] == 3 and nd.attrs["diff_indices"] == [0, 1, 2, 3, 4] for nd in bwd_moe_nodes)
+    assert bwd_moe_nodes and all(nd.attrs["n_out_grads"] == 1 and nd.attrs["diff_indices"] == [0, 1, 2, 3, 4] for nd in bwd_moe_nodes)
+    aux_nodes = [nd for nd in hybrid.graph.nodes if nd.op == OpKind.MOE_AUX_LOSS and not nd.is_backward]
+    assert len(aux_nodes) == len(moe_nodes) and all(len(nd.outputs) == 2 and nd.outputs[0].shape == () and nd.outputs[1].shape == () for nd in aux_nodes)
+    bwd_aux_nodes = [nd for nd in hybrid.graph.nodes if nd.op == OpKind.BWD_MOE_AUX_LOSS]
+    assert len(bwd_aux_nodes) == len(moe_nodes) and all(nd.attrs["n_out_grads"] == 2 and nd.attrs["diff_indices"] == [0] for nd in bwd_aux_nodes)
     attn_qsa = [nd for nd in hybrid.graph.nodes if nd.op == OpKind.ATTN and not nd.is_backward]
     assert attn_qsa and all(len(nd.outputs) == 2 and nd.outputs[1].shape == (32, 8) and nd.outputs[1].dtype == "f32" for nd in attn_qsa)
     bwd_attn_qsa = [nd for nd in hybrid.graph.nodes if nd.op == OpKind.BWD_ATTN]
