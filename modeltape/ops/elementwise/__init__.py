@@ -13,6 +13,7 @@ from modeltape.ops.elementwise.fused import (
     launch_gated_act_bwd,
     launch_gated_act_fwd,
     prepare_fused,
+    prepare_fused_gated_gemm_quant,
 )
 from modeltape.ops.elementwise.norms import (
     launch_res_rmsnorm_bwd,
@@ -74,6 +75,9 @@ def prepare_elementwise(ctx: ExecContext, node: Node) -> None:
         prepare_rope(ctx, node)
     elif op in _QGLU_PREP:
         prepare_quant_gated_act(ctx, node)
+        prepare_fused_gated_gemm_quant(ctx, node)
+    elif op == OpKind.BWD_FUSED_GATED_ACT:
+        prepare_fused_gated_gemm_quant(ctx, node)
 
 
 def launch_elementwise(

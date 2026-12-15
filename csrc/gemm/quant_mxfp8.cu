@@ -2,18 +2,6 @@
 // (Dense SF_BLK=32/64 & 2:4-Sparse SF_BLK=64, UE8M0 scales, optional E4M3 SR, 0 spills).
 #include "gemm_common.cuh"
 
-template <bool USE_SR>
-__device__ __forceinline__ uint32_t gemm_pack_e4m3x4(
-    float f0, float f1, float f2, float f3, float inv_sf, uint32_t seed, uint32_t k0, uint32_t k1, uint32_t salt
-) {
-    if constexpr (USE_SR) {
-        uint32_t r0 = ptx_hash_rng_u32(seed, k0, k1);
-        return ptx_cvt_f32x4_to_e4m3x4_sr(f0 * inv_sf, f1 * inv_sf, f2 * inv_sf, f3 * inv_sf, r0, r0 ^ salt);
-    } else {
-        return ptx_cvt_f32x4_to_e4m3x4(f0 * inv_sf, f1 * inv_sf, f2 * inv_sf, f3 * inv_sf);
-    }
-}
-
 // 100% Coalesced 256-bit LDG Row-wise BF16 -> MXFP8 (1 thread per 16 logical elements).
 // Grid: (cdiv(R_pad * (K_pad / 16), 256),), Block: (256,)
 template <int SF_BLK, bool IS_SPARSE, bool USE_SR>

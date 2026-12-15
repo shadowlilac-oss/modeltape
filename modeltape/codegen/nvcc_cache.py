@@ -86,8 +86,8 @@ def _parse_ptxas_log(log: str) -> tuple[KernelResourceInfo, ...]:
     return tuple(out)
 
 
-def _collect_header_paths(include_dirs: Sequence[Path]) -> list[Path]:
-    """Collect deduplicated .cuh headers from csrc/common and every dir in include_dirs."""
+def _collect_header_paths(include_dirs: Sequence[Path], source: str = "") -> list[Path]:
+    """Collect deduplicated .cuh headers from csrc/common, include_dirs, and explicit #include targets."""
     root_resolved = csrc_root().resolve()
     seen: dict[Path, Path] = {}
     for inc in include_dirs:
@@ -103,15 +103,29 @@ def _collect_header_paths(include_dirs: Sequence[Path]) -> list[Path]:
         else:
             for p in inc.rglob("*.cuh"):
                 seen.setdefault(p.resolve(), p)
+    # Also hash any cross-subsystem #include "..." headers resolved from csrc_root (transitively)
+    pending = list(re.findall(r'^\s*#include\s+"([^"]+)"', source, re.M))
+    visited_rel: set[str] = set()
+    while pending:
+        rel = pending.pop()
+        if rel in visited_rel:
+            continue
+        visited_rel.add(rel)
+        cand = root_resolved / rel
+        if cand.is_file():
+            rc = cand.resolve()
+            if rc not in seen:
+                seen[rc] = cand
+                pending.extend(re.findall(r'^\s*#include\s+"([^"]+)"', cand.read_text(encoding="utf-8", errors="ignore"), re.M))
     return [seen[k] for k in sorted(seen.keys(), key=lambda x: x.as_posix())]
 
 
 def _hash_with_headers(source: str, include_dirs: Sequence[Path]) -> str:
     h = hashlib.sha256()
     h.update(source.encode("utf-8"))
-    # Hash BOTH csrc/common/*.cuh AND all *.cuh inside every dir in include_dirs
+    # Hash BOTH csrc/common/*.cuh, include_dirs/*.cuh, and explicit cross-dir #include headers
     # so edits to shared or subsystem-local headers automatically invalidate .cubin caches.
-    for p in _collect_header_paths(include_dirs):
+    for p in _collect_header_paths(include_dirs, source):
         data = p.read_bytes()
         h.update(b"\0")
         h.update(p.name.encode("utf-8"))
