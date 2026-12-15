@@ -115,26 +115,80 @@ extern "C" __global__ void mt_attn_l1_norm_rows_kernel(
     for (int k = tid; k < K; k += 128) row[k] *= inv;
 }
 
+// Zero-sync on-GPU BF16 dynamic per-tensor dO scale estimator (CUDA-Graph safe).
+// Computes out_pair[0] = G = 6.0 / amax(|dO|) and out_pair[1] = 1 / G so dO' = G * dO
+// never underflows NVFP4 UE4M3 scales (min 2^-9) when CE divides loss by large T!
+extern "C" __global__ void mt_attn_do_scale_bf16(
+    const __nv_bfloat16* __restrict__ x,
+    float* __restrict__ out_pair, // [0] = scale_up (G), [1] = scale_down (1/G)
+    int64_t numel
+) {
+    int tid = threadIdx.x;
+    float mx = 0.0f;
+    int64_t n8 = numel >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(x);
+    if (numel <= 131072) {
+        for (int64_t i = tid; i < n8; i += 256) {
+            uint4 v = x4[i];
+            float a, b;
+            bf16x2_to_f32x2(v.x, a, b); mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
+            bf16x2_to_f32x2(v.y, a, b); mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
+            bf16x2_to_f32x2(v.z, a, b); mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
+            bf16x2_to_f32x2(v.w, a, b); mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
+        }
+        for (int64_t i = (n8 << 3) + tid; i < numel; i += 256) {
+            mx = fmaxf(mx, fabsf(__bfloat162float(x[i])));
+        }
+    } else {
+        int64_t step = (n8 + 16383) / 16384;
+        for (int s = tid; s < 16384; s += 256) {
+            int64_t idx = static_cast<int64_t>(s) * step;
+            if (idx < n8) {
+                uint4 v = x4[idx];
+                float a, b;
+                bf16x2_to_f32x2(v.x, a, b); mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
+                bf16x2_to_f32x2(v.y, a, b); mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
+                bf16x2_to_f32x2(v.z, a, b); mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
+                bf16x2_to_f32x2(v.w, a, b); mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
+            }
+        }
+        mx *= 1.5f;
+    }
+
+    float v = block_reduce_max_256(mx);
+    if (tid == 0) {
+        if (v > 1e-20f) {
+            out_pair[0] = 6.0f / v;
+            out_pair[1] = v * (1.0f / 6.0f);
+        } else {
+            out_pair[0] = 0.0f;
+            out_pair[1] = 0.0f;
+        }
+    }
+}
+
 // Fast FP16 -> BF16 unscale cast (for 128-bit FP16x2 Gather-Sparse atomic dK/dV buffer!)
 extern "C" __global__ void mt_attn_f16_unscale_to_bf16(
     const uint16_t* __restrict__ src_f16,
     __nv_bfloat16* __restrict__ dst_bf16,
-    int64_t N_elem, float inv_scale
+    int64_t N_elem, float inv_scale,
+    const float* __restrict__ do_scale_pair
 ) {
+    float eff = inv_scale * ((do_scale_pair != nullptr) ? do_scale_pair[1] : 1.0f);
     int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (i + 3 < N_elem) {
         uint2 v = *reinterpret_cast<const uint2*>(src_f16 + i);
         float a0, a1, a2, a3;
         unpack_f16x2_to_f32x2(v.x, a0, a1);
         unpack_f16x2_to_f32x2(v.y, a2, a3);
-        uint32_t b0 = f32x2_to_bf16x2(a0 * inv_scale, a1 * inv_scale);
-        uint32_t b1 = f32x2_to_bf16x2(a2 * inv_scale, a3 * inv_scale);
+        uint32_t b0 = f32x2_to_bf16x2(a0 * eff, a1 * eff);
+        uint32_t b1 = f32x2_to_bf16x2(a2 * eff, a3 * eff);
         *reinterpret_cast<uint2*>(dst_bf16 + i) = make_uint2(b0, b1);
     } else {
         for (int64_t j = i; j < N_elem; ++j) {
             float lo, hi;
             unpack_f16x2_to_f32x2(static_cast<uint32_t>(src_f16[j]), lo, hi);
-            dst_bf16[j] = __float2bfloat16(lo * inv_scale);
+            dst_bf16[j] = __float2bfloat16(lo * eff);
         }
     }
 }
@@ -143,14 +197,16 @@ extern "C" __global__ void mt_attn_f16_unscale_to_bf16(
 extern "C" __global__ void mt_attn_f16_unscale_to_bf16_2d(
     const uint16_t* __restrict__ src_f16,
     __nv_bfloat16* __restrict__ dst_bf16,
-    int N_rows, int D_pad, int D_out, float inv_scale
+    int N_rows, int D_pad, int D_out, float inv_scale,
+    const float* __restrict__ do_scale_pair
 ) {
     int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     int64_t tot = (int64_t)N_rows * D_out;
     if (idx >= tot) return;
+    float eff = inv_scale * ((do_scale_pair != nullptr) ? do_scale_pair[1] : 1.0f);
     int r = (int)(idx / D_out);
     int c = (int)(idx - (int64_t)r * D_out);
     float lo, hi;
     unpack_f16x2_to_f32x2(static_cast<uint32_t>(src_f16[(int64_t)r * D_pad + c]), lo, hi);
-    dst_bf16[idx] = __float2bfloat16(lo * inv_scale);
+    dst_bf16[idx] = __float2bfloat16(lo * eff);
 }

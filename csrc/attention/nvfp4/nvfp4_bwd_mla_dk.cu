@@ -14,7 +14,8 @@ extern "C" __global__ __launch_bounds__(384, 1) void mt_attn_nvfp4_bwd_dk_mla192
     const int32_t* __restrict__ doc_start,const int32_t* __restrict__ doc_end,
     __nv_bfloat16* __restrict__ dK_out,
     int T, int H_q, int H_k, int D_k,
-    int causal, int window_size, float sm_scale, float softcap
+    int causal, int window_size, float sm_scale, float softcap,
+    const float* __restrict__ do_scale_pair
 ) {
     constexpr int BQ = 64, BK = 128, N_STG = 2, RED_WN = 4;
     constexpr int DK_WARP = 96, DK_NT = 12;
@@ -402,6 +403,7 @@ extern "C" __global__ __launch_bounds__(384, 1) void mt_attn_nvfp4_bwd_dk_mla192
         }
     }
 
+    float out_sc = (do_scale_pair != nullptr) ? (ATTN_PRESCALE_INV * do_scale_pair[1]) : ATTN_PRESCALE_INV;
     #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
         int k_row_off = (mi * 4 + wm) * 16;
@@ -411,8 +413,8 @@ extern "C" __global__ __launch_bounds__(384, 1) void mt_attn_nvfp4_bwd_dk_mla192
             #pragma unroll
             for (int dn = 0; dn < DK_NT; ++dn) {
                 int col = dk_off + dn * 8 + lt * 2;
-                if (col + 1 < D_k)  *reinterpret_cast<uint32_t*>(dk_d + col) = f32x2_to_bf16x2(dk_acc[mi][0][dn] * ATTN_PRESCALE_INV, dk_acc[mi][1][dn] * ATTN_PRESCALE_INV);
-                else if (col < D_k) dk_d[col] = __float2bfloat16(dk_acc[mi][0][dn] * ATTN_PRESCALE_INV);
+                if (col + 1 < D_k)  *reinterpret_cast<uint32_t*>(dk_d + col) = f32x2_to_bf16x2(dk_acc[mi][0][dn] * out_sc, dk_acc[mi][1][dn] * out_sc);
+                else if (col < D_k) dk_d[col] = __float2bfloat16(dk_acc[mi][0][dn] * out_sc);
             }
         }
         if (rk_lo < T) {
@@ -420,8 +422,8 @@ extern "C" __global__ __launch_bounds__(384, 1) void mt_attn_nvfp4_bwd_dk_mla192
             #pragma unroll
             for (int dn = 0; dn < DK_NT; ++dn) {
                 int col = dk_off + dn * 8 + lt * 2;
-                if (col + 1 < D_k)  *reinterpret_cast<uint32_t*>(dk_d + col) = f32x2_to_bf16x2(dk_acc[mi][2][dn] * ATTN_PRESCALE_INV, dk_acc[mi][3][dn] * ATTN_PRESCALE_INV);
-                else if (col < D_k) dk_d[col] = __float2bfloat16(dk_acc[mi][2][dn] * ATTN_PRESCALE_INV);
+                if (col + 1 < D_k)  *reinterpret_cast<uint32_t*>(dk_d + col) = f32x2_to_bf16x2(dk_acc[mi][2][dn] * out_sc, dk_acc[mi][3][dn] * out_sc);
+                else if (col < D_k) dk_d[col] = __float2bfloat16(dk_acc[mi][2][dn] * out_sc);
             }
         }
     }

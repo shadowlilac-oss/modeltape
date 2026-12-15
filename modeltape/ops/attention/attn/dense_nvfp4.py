@@ -6,10 +6,11 @@ import ctypes
 
 from modeltape.ir.graph import Node
 from modeltape.ops._ctx import ExecContext, cdiv
-from modeltape.runtime.cuda_driver import c_f32, c_i32, c_ptr
+from modeltape.runtime.cuda_driver import c_f32, c_i32, c_i64, c_ptr
 from modeltape.runtime.tensor import GpuTensor
 
 from ..config import (
+    CU_ATTN_META,
     CU_ATTN_NVFP4_BWD_D256_DKV,
     CU_ATTN_NVFP4_BWD_DKV_D128,
     CU_ATTN_NVFP4_BWD_DQ_D128,
@@ -158,6 +159,9 @@ def launch_nvfp4_bwd(
 ) -> None:
     drv = ctx.drv
     bkt = nvfp4_dense_bucket(D_k, D_v, mode)
+    do_scale = ctx.get_scratch(node.id, "do_scale")
+    fn_sc = ctx.get_csrc_fn(CU_ATTN_META, "mt_attn_do_scale_bf16")
+    drv.launch(fn_sc, (1, 1, 1), (256, 1, 1), [c_ptr(dy.ptr), c_ptr(do_scale.ptr), c_i64(T * H_q * D_v)], stream)
 
     if bkt in ("d64", "d128"):
         d_pad = 64 if bkt == "d64" else 128
@@ -174,7 +178,7 @@ def launch_nvfp4_bwd(
         launch_pack_nvfp4(
             ctx, pk_rt, dy, do_fp4, sfdo, None, None, dot_fp4, sfdot,
             T, H_q, D_v, 128, d_pad, True, stream,
-            o_in=fwd_out, lse=lse, sink=sink, delta=delta, dsink_f32=dsink_f32,
+            o_in=fwd_out, lse=lse, sink=sink, delta=delta, dsink_f32=dsink_f32, do_scale=do_scale,
         )
         if dsink_f32 is not None and dsink_out is not None:
             ctx.cast_f32_to_bf16(dsink_f32, dsink_out, stream)
@@ -190,6 +194,7 @@ def launch_nvfp4_bwd(
                 c_ptr(doc_start_ptr), c_ptr(doc_end_ptr), c_ptr(dq_out.ptr),
                 c_i32(T), c_i32(H_q), c_i32(H_k), c_i32(D_k),
                 c_i32(causal), c_i32(window_size), c_f32(scale), c_f32(softcap),
+                c_ptr(do_scale.ptr),
             ],
             stream, smem_bytes=(41600 if bkt == "d64" else (81536 if is_sp else 83072)),
         )
@@ -206,6 +211,7 @@ def launch_nvfp4_bwd(
                 c_ptr(dk_out.ptr), c_ptr(dv_out.ptr),
                 c_i32(T), c_i32(H_q), c_i32(H_k), c_i32(D_k), c_i32(D_v),
                 c_i32(causal), c_i32(window_size), c_f32(scale), c_f32(softcap),
+                c_ptr(do_scale.ptr),
             ],
             stream, smem_bytes=(55424 if bkt == "d64" else 100480),
         )
@@ -225,7 +231,7 @@ def launch_nvfp4_bwd(
         launch_pack_nvfp4(
             ctx, "mt_attn_pack_nvfp4_rt_64x128", dy, do_fp4, sfdo, None, None, dot_fp4, sfdot,
             T, H_q, D_v, 64, 128, True, stream,
-            o_in=fwd_out, lse=lse, sink=sink, delta=delta, dsink_f32=dsink_f32,
+            o_in=fwd_out, lse=lse, sink=sink, delta=delta, dsink_f32=dsink_f32, do_scale=do_scale,
         )
         if dsink_f32 is not None and dsink_out is not None:
             ctx.cast_f32_to_bf16(dsink_f32, dsink_out, stream)
@@ -242,6 +248,7 @@ def launch_nvfp4_bwd(
                 c_ptr(doc_start_ptr), c_ptr(doc_end_ptr), c_ptr(dq_out.ptr),
                 c_i32(T), c_i32(H_q), c_i32(H_k), c_i32(D_k),
                 c_i32(causal), c_i32(window_size), c_f32(scale), c_f32(softcap),
+                c_ptr(do_scale.ptr),
             ],
             stream, smem_bytes=98432,
         )
@@ -258,6 +265,7 @@ def launch_nvfp4_bwd(
                 c_ptr(doc_start_ptr), c_ptr(doc_end_ptr), c_ptr(dk_out.ptr),
                 c_i32(T), c_i32(H_q), c_i32(H_k), c_i32(D_k),
                 c_i32(causal), c_i32(window_size), c_f32(scale), c_f32(softcap),
+                c_ptr(do_scale.ptr),
             ],
             stream, smem_bytes=93824,
         )
@@ -271,6 +279,7 @@ def launch_nvfp4_bwd(
                 c_ptr(lse.ptr), c_ptr(doc_start_ptr), c_ptr(doc_end_ptr), c_ptr(dv_out.ptr),
                 c_i32(T), c_i32(H_q), c_i32(H_k), c_i32(D_v),
                 c_i32(causal), c_i32(window_size), c_f32(scale), c_f32(softcap),
+                c_ptr(do_scale.ptr),
             ],
             stream, smem_bytes=41600,
         )
@@ -288,7 +297,7 @@ def launch_nvfp4_bwd(
     launch_pack_nvfp4(
         ctx, "mt_attn_pack_nvfp4_rt_64x256", dy, do_fp4, sfdo, None, None, dot_fp4, sfdot,
         T, H_q, D_v, 64, 256, True, stream,
-        o_in=fwd_out, lse=lse, sink=sink, delta=delta, dsink_f32=dsink_f32,
+        o_in=fwd_out, lse=lse, sink=sink, delta=delta, dsink_f32=dsink_f32, do_scale=do_scale,
     )
     if dsink_f32 is not None and dsink_out is not None:
         ctx.cast_f32_to_bf16(dsink_f32, dsink_out, stream)
@@ -307,6 +316,7 @@ def launch_nvfp4_bwd(
             c_ptr(doc_start_ptr), c_ptr(doc_end_ptr), c_ptr(dq_out.ptr),
             c_i32(T), c_i32(H_q), c_i32(H_k), c_i32(D_k),
             c_i32(causal), c_i32(window_size), c_f32(scale), c_f32(softcap),
+            c_ptr(do_scale.ptr),
         ],
         stream, smem_bytes=88192,
     )
@@ -324,6 +334,7 @@ def launch_nvfp4_bwd(
             c_ptr(dk_out.ptr), c_ptr(dv_out.ptr),
             c_i32(T), c_i32(H_q), c_i32(H_k), c_i32(D_k), c_i32(D_v),
             c_i32(causal), c_i32(window_size), c_f32(scale), c_f32(softcap),
+            c_ptr(do_scale.ptr),
         ],
         stream, smem_bytes=100480,
     )

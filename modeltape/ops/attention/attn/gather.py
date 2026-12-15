@@ -96,19 +96,21 @@ def launch_gather_fwd(
 def _unscale_f16_grad(
     ctx: ExecContext, src_f16: GpuTensor, dst_bf16: GpuTensor,
     nrows: int, d_pad: int, d_real: int, stream: ctypes.c_void_p,
+    do_scale: GpuTensor | None = None,
 ) -> None:
+    ds_ptr = do_scale.ptr if do_scale is not None else 0
     if d_real == d_pad:
         fn = ctx.get_csrc_fn(CU_ATTN_META, "mt_attn_f16_unscale_to_bf16")
         ctx.drv.launch(
             fn, (cdiv(nrows * d_real, 1024), 1, 1), (256, 1, 1),
-            [c_ptr(src_f16.ptr), c_ptr(dst_bf16.ptr), c_i64(nrows * d_real), c_f32(1.0 / 16.0)],
+            [c_ptr(src_f16.ptr), c_ptr(dst_bf16.ptr), c_i64(nrows * d_real), c_f32(1.0 / 16.0), c_ptr(ds_ptr)],
             stream,
         )
     else:
         fn = ctx.get_csrc_fn(CU_ATTN_META, "mt_attn_f16_unscale_to_bf16_2d")
         ctx.drv.launch(
             fn, (cdiv(nrows * d_real, 256), 1, 1), (256, 1, 1),
-            [c_ptr(src_f16.ptr), c_ptr(dst_bf16.ptr), c_i32(nrows), c_i32(d_pad), c_i32(d_real), c_f32(1.0 / 16.0)],
+            [c_ptr(src_f16.ptr), c_ptr(dst_bf16.ptr), c_i32(nrows), c_i32(d_pad), c_i32(d_real), c_f32(1.0 / 16.0), c_ptr(ds_ptr)],
             stream,
         )
 
@@ -133,6 +135,9 @@ def launch_gather_bwd(
         bkt = nvfp4_bucket(D_k, D_v)
         k_fp4, sfk = ctx.get_aux(fwd_oid, "gs_k_fp4"), ctx.get_aux(fwd_oid, "gs_sfk")
         v_fp4, sfv = ctx.get_aux(fwd_oid, "gs_v_fp4"), ctx.get_aux(fwd_oid, "gs_sfv")
+        do_scale = ctx.get_scratch(node.id, "do_scale")
+        fn_sc = ctx.get_csrc_fn(CU_ATTN_META, "mt_attn_do_scale_bf16")
+        drv.launch(fn_sc, (1, 1, 1), (256, 1, 1), [c_ptr(dy.ptr), c_ptr(do_scale.ptr), c_i64(T * H_q * D_v)], stream)
         dk_f16 = ctx.get_scratch(node.id, "dk_f16")
         dv_f16 = ctx.get_scratch(node.id, "dv_f16")
         drv.memset_async(dk_f16.ptr, 0, dk_f16.nbytes, stream)
@@ -159,12 +164,13 @@ def launch_gather_bwd(
                 c_ptr(dq_out.ptr), c_ptr(dk_f16.ptr), c_ptr(dv_f16.ptr),
                 c_i32(T), c_i32(H_q), c_i32(H_k), c_i32(D_k), c_i32(D_v), c_i32(k_sparse),
                 c_i32(idx_has_head), c_i32(causal), c_i32(window_size), c_f32(scale), c_f32(softcap),
+                c_ptr(do_scale.ptr),
             ],
             stream, smem_bytes=smem,
         )
         nrows = T * H_k
-        _unscale_f16_grad(ctx, dk_f16, dk_out, nrows, dqk_p, D_k, stream)
-        _unscale_f16_grad(ctx, dv_f16, dv_out, nrows, dv_p, D_v, stream)
+        _unscale_f16_grad(ctx, dk_f16, dk_out, nrows, dqk_p, D_k, stream, do_scale)
+        _unscale_f16_grad(ctx, dv_f16, dv_out, nrows, dv_p, D_v, stream, do_scale)
     else:
         dk_f32 = ctx.get_scratch(node.id, "dk_f32")
         dv_f32 = ctx.get_scratch(node.id, "dv_f32")

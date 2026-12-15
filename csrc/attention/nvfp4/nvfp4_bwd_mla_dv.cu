@@ -12,7 +12,8 @@ extern "C" __global__ __launch_bounds__(384, 1) void mt_attn_nvfp4_bwd_dv_mla192
     const int32_t* __restrict__ doc_start,const int32_t* __restrict__ doc_end,
     __nv_bfloat16* __restrict__ dV_out,
     int T, int H_q, int H_k, int D_v,
-    int causal, int window_size, float sm_scale, float softcap
+    int causal, int window_size, float sm_scale, float softcap,
+    const float* __restrict__ do_scale_pair
 ) {
     ptx_pragma_mma_throughput();
     constexpr int BQ = 64, BK = 128, N_STG = 3;
@@ -333,13 +334,14 @@ extern "C" __global__ __launch_bounds__(384, 1) void mt_attn_nvfp4_bwd_dv_mla192
         }
     }
 
+    float out_sc = (do_scale_pair != nullptr) ? (ATTN_PRESCALE_INV * do_scale_pair[1]) : ATTN_PRESCALE_INV;
     if (rk_hi < T) {
         __nv_bfloat16* dv_d = dV_out + ((int64_t)rk_hi * H_k + hk) * D_v;
         #pragma unroll
         for (int dn = 0; dn < 16; ++dn) {
             int col = dn * 8 + lt * 2;
-            if (col + 1 < D_v)  *reinterpret_cast<uint32_t*>(dv_d + col) = f32x2_to_bf16x2(dv_acc[0][dn] * ATTN_PRESCALE_INV, dv_acc[1][dn] * ATTN_PRESCALE_INV);
-            else if (col < D_v) dv_d[col] = __float2bfloat16(dv_acc[0][dn] * ATTN_PRESCALE_INV);
+            if (col + 1 < D_v)  *reinterpret_cast<uint32_t*>(dv_d + col) = f32x2_to_bf16x2(dv_acc[0][dn] * out_sc, dv_acc[1][dn] * out_sc);
+            else if (col < D_v) dv_d[col] = __float2bfloat16(dv_acc[0][dn] * out_sc);
         }
     }
     if (rk_lo < T) {
@@ -347,8 +349,8 @@ extern "C" __global__ __launch_bounds__(384, 1) void mt_attn_nvfp4_bwd_dv_mla192
         #pragma unroll
         for (int dn = 0; dn < 16; ++dn) {
             int col = dn * 8 + lt * 2;
-            if (col + 1 < D_v)  *reinterpret_cast<uint32_t*>(dv_d + col) = f32x2_to_bf16x2(dv_acc[2][dn] * ATTN_PRESCALE_INV, dv_acc[3][dn] * ATTN_PRESCALE_INV);
-            else if (col < D_v) dv_d[col] = __float2bfloat16(dv_acc[2][dn] * ATTN_PRESCALE_INV);
+            if (col + 1 < D_v)  *reinterpret_cast<uint32_t*>(dv_d + col) = f32x2_to_bf16x2(dv_acc[2][dn] * out_sc, dv_acc[3][dn] * out_sc);
+            else if (col < D_v) dv_d[col] = __float2bfloat16(dv_acc[2][dn] * out_sc);
         }
     }
 }
