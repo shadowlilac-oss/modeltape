@@ -128,12 +128,25 @@
   color: var(--mat-sys-on-surface-variant);
 }
 
-/* Single-column vertical section stack (no horizontal multi-panel crowding) */
+/* Single-column vertical section stack + optional paired row */
 .section-stack {
   display: flex;
   flex-direction: column;
   gap: 16px;
   max-width: 1280px;
+}
+
+.two-col-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .two-col-row {
+    grid-template-columns: 1fr;
+  }
 }
 
 .col-stack {

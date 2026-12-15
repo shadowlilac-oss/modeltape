@@ -126,47 +126,65 @@ export function renderOverview(container, data, { onSelectTool, onSelectStep }) 
         <div id="ram-bar-box"></div>
       </section>
 
-      <section class="panel">
-        <div class="panel-header">
-          <h2 class="panel-title">GPU Time by Category</h2>
-          <button class="link-btn" id="btn-open-ops-cat">Op Profile</button>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Category</th>
-                <th class="num">Ops</th>
-                <th class="num">Time</th>
-                <th class="num">% GPU</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${opCats
-                .map(
-                  (c) => `
+      <div class="two-col-row">
+        <section class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">GPU Time by Category</h2>
+            <button class="link-btn" id="btn-open-ops-cat">Op Profile</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
                 <tr>
-                  <td>
-                    <span class="legend-item">
-                      <span class="legend-dot" style="background:${CATEGORY_COLORS[c.category] || '#5f6368'}"></span>
-                      <span>${escHtml(c.category)}</span>
-                    </span>
-                  </td>
-                  <td class="num mono">${c.op_count}</td>
-                  <td class="num mono">${fmtMs(c.time_ms)}</td>
-                  <td class="num">
-                    <span class="pct-cell">
-                      <span class="pct-track"><span class="pct-fill" style="width:${Math.min(100, c.pct)}%;background:${CATEGORY_COLORS[c.category] || '#1a73e8'}"></span></span>
-                      <span class="mono">${c.pct.toFixed(1)}%</span>
-                    </span>
-                  </td>
-                </tr>`
-                )
-                .join('')}
-            </tbody>
+                  <th>Category</th>
+                  <th class="num">Ops</th>
+                  <th class="num">Time</th>
+                  <th class="num">% GPU</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${opCats
+                  .map(
+                    (c) => `
+                  <tr>
+                    <td>
+                      <span class="legend-item">
+                        <span class="legend-dot" style="background:${CATEGORY_COLORS[c.category] || '#5f6368'}"></span>
+                        <span>${escHtml(c.category)}</span>
+                      </span>
+                    </td>
+                    <td class="num mono">${c.op_count}</td>
+                    <td class="num mono">${fmtMs(c.time_ms)}</td>
+                    <td class="num">
+                      <span class="pct-cell">
+                        <span class="pct-track"><span class="pct-fill" style="width:${Math.min(100, c.pct)}%;background:${CATEGORY_COLORS[c.category] || '#1a73e8'}"></span></span>
+                        <span class="mono">${c.pct.toFixed(1)}%</span>
+                      </span>
+                    </td>
+                  </tr>`
+                  )
+                  .join('')}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Environment</h2>
+          </div>
+          <table class="kv-table">
+            <tr><td>Device</td><td class="mono">${escHtml(hw.short_name || 'GB10 SM121A')} (${hw.num_sms || 48} SM)</td></tr>
+            <tr><td>Memory</td><td class="mono">273 GB/s · ${totalGb.toFixed(0)} GB</td></tr>
+            <tr><td>Precision</td><td class="mono">${escHtml(precLabel(kpis.active_precision))} (${Number(kpis.peak_tflops || 250).toFixed(0)} TF)</td></tr>
+            <tr><td>Parameters</td><td class="mono">${fmtNum(model.total_param_elements || 0)} (${model.num_params || 0})</td></tr>
+            <tr><td>SSA Nodes</td><td class="mono">${model.num_fwd_nodes || 0} fwd / ${model.num_recompute_nodes || 0} rc / ${(model.num_bwd_nodes || 0) - (model.num_recompute_nodes || 0)} bwd</td></tr>
+            <tr><td>CUDA Graph</td><td class="mono">${model.cudagraph ? 'on' : 'off'}</td></tr>
+            <tr><td>Max Spill</td><td>${spillBadgeHtml(model.max_spill_bytes || 0)}</td></tr>
+            <tr><td>Compile</td><td class="mono">${Number(model.frontend_compile_ms || 0).toFixed(1)} ms</td></tr>
           </table>
-        </div>
-      </section>
+        </section>
+      </div>
 
       <section class="panel">
         <div class="panel-header">
@@ -215,22 +233,6 @@ export function renderOverview(container, data, { onSelectTool, onSelectStep }) 
             </tbody>
           </table>
         </div>
-      </section>
-
-      <section class="panel">
-        <div class="panel-header">
-          <h2 class="panel-title">Environment</h2>
-        </div>
-        <table class="kv-table">
-          <tr><td>Device</td><td class="mono">${escHtml(hw.short_name || 'GB10 SM121A')} (${hw.num_sms || 48} SM)</td></tr>
-          <tr><td>Memory</td><td class="mono">273 GB/s · ${totalGb.toFixed(0)} GB</td></tr>
-          <tr><td>Precision</td><td class="mono">${escHtml(precLabel(kpis.active_precision))} (${Number(kpis.peak_tflops || 250).toFixed(0)} TF)</td></tr>
-          <tr><td>Parameters</td><td class="mono">${fmtNum(model.total_param_elements || 0)} (${model.num_params || 0})</td></tr>
-          <tr><td>SSA Nodes</td><td class="mono">${model.num_fwd_nodes || 0} fwd / ${model.num_recompute_nodes || 0} rc / ${(model.num_bwd_nodes || 0) - (model.num_recompute_nodes || 0)} bwd</td></tr>
-          <tr><td>CUDA Graph</td><td class="mono">${model.cudagraph ? 'on' : 'off'}</td></tr>
-          <tr><td>Max Spill</td><td>${spillBadgeHtml(model.max_spill_bytes || 0)}</td></tr>
-          <tr><td>Compile</td><td class="mono">${Number(model.frontend_compile_ms || 0).toFixed(1)} ms</td></tr>
-        </table>
       </section>
     </div>
   `;
