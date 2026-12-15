@@ -144,12 +144,11 @@ def launch_gated_act_bwd(
     ctx: ExecContext, node: Node, ins: list[GpuTensor], outs: list[GpuTensor], stream: ctypes.c_void_p
 ) -> None:
     dys, fwd_ins, _, grad_map, fwd_out_ids = extract_bwd_parts(node, ins, outs)
-    g, u = fwd_ins[0], fwd_ins[1]
     dg, du = grad_map[0], grad_map[1]
-    n = g.numel
+    n = dys[0].numel
     act_str = str(node.attrs.get("act", "swiglu")).lower()
     ckpt_dt = str(node.attrs.get("ckpt_dtype", "bf16") or "bf16").lower()
-    fid = fwd_out_ids[0] if fwd_out_ids else -1
+    fid = int(node.attrs.get("ckpt_fwd_out_id", fwd_out_ids[0] if fwd_out_ids else -1))
     if (n % 16 == 0) and ckpt_dt in ("mxfp6", "mxfp8") and (fid, "ckpt_g_data") in ctx.aux:
         from modeltape.ops.elementwise.quant_fused import launch_gated_act_quant_bwd_raw
 
@@ -161,6 +160,7 @@ def launch_gated_act_bwd(
         )
         return
 
+    g, u = fwd_ins[0], fwd_ins[1]
     act_type = _GLU_ACT_MAP.get(act_str, 0)
     fn = ctx.get_csrc_fn(_GATED_SRC, "mt_gated_act_bwd")
     ctx.drv.launch(
