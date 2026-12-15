@@ -20,6 +20,7 @@ __device__ __forceinline__ void attn_pack_nvfp4_impl(
     const __nv_bfloat16* __restrict__ sink,  // optional [H]
     float* __restrict__ Delta_out,           // optional [T, H]
     float* __restrict__ d_sink_f32,          // optional [H]
+    const float* __restrict__ do_scale_pair, // optional [2] = {G, 1/G} for dO dynamic scaling
     int T, int H, int D_in
 ) {
     constexpr int D_FP4    = D_PAD - HIGH_PREC_TAIL;
@@ -28,6 +29,7 @@ __device__ __forceinline__ void attn_pack_nvfp4_impl(
     constexpr int SBUF_STR = D_PAD + 8;
     constexpr int NTHR     = (D_PAD == 192) ? 192 : 256;
     constexpr int ROW_STEP = NTHR / N_BLK16; // 64 (D=64), 32 (D=128), 16 (D=192), 16 (D=256)
+    const float g_sc = (do_scale_pair != nullptr) ? do_scale_pair[0] : 1.0f;
 
     extern __shared__ __align__(16) uint16_t s_buf[];
 
@@ -122,7 +124,7 @@ __device__ __forceinline__ void attn_pack_nvfp4_impl(
                     if constexpr (N_BLK16 >= 8)  dot += __shfl_xor_sync(0xffffffffu, dot, 4);
                     if constexpr (N_BLK16 == 16) dot += __shfl_xor_sync(0xffffffffu, dot, 8);
                     if (db == 0 && r < tok_len) {
-                        Delta_out[th_off] = dot;
+                        Delta_out[th_off] = dot * g_sc;
                         if (sink != nullptr && d_sink_f32 != nullptr) {
                             dsink_acc -= fast_ex2_f32(sv_log2 - LSE_log2[th_off]) * dot;
                         }
@@ -160,9 +162,10 @@ __device__ __forceinline__ void attn_pack_nvfp4_impl(
                 }
             } else {
                 uint32_t sfb; float inv_s;
-                ue4m3_scale_from_amax(am16, sfb, inv_s);
-                uint32_t p0 = cvt_f32x8_to_e2m1x8_u32(f[0]*inv_s, f[1]*inv_s, f[2]*inv_s, f[3]*inv_s, f[4]*inv_s, f[5]*inv_s, f[6]*inv_s, f[7]*inv_s);
-                uint32_t p1 = cvt_f32x8_to_e2m1x8_u32(f[8]*inv_s, f[9]*inv_s, f[10]*inv_s, f[11]*inv_s, f[12]*inv_s, f[13]*inv_s, f[14]*inv_s, f[15]*inv_s);
+                ue4m3_scale_from_amax(am16 * g_sc, sfb, inv_s);
+                float mul_s = inv_s * g_sc;
+                uint32_t p0 = cvt_f32x8_to_e2m1x8_u32(f[0]*mul_s, f[1]*mul_s, f[2]*mul_s, f[3]*mul_s, f[4]*mul_s, f[5]*mul_s, f[6]*mul_s, f[7]*mul_s);
+                uint32_t p1 = cvt_f32x8_to_e2m1x8_u32(f[8]*mul_s, f[9]*mul_s, f[10]*mul_s, f[11]*mul_s, f[12]*mul_s, f[13]*mul_s, f[14]*mul_s, f[15]*mul_s);
                 int64_t r_off = (D_FP4 == 64)  ? (int64_t)swz_fp8<32>(r, db * 8)
                               : (D_FP4 == 128) ? (int64_t)swz_fp8<64>(r, db * 8)
                                                : (int64_t)(((db * 8) >> 6) * (TILE_R * 64) + swz_fp8<64>(r, (db * 8) & 63));
@@ -205,9 +208,10 @@ __device__ __forceinline__ void attn_pack_nvfp4_impl(
             );
             if constexpr (TRANS_SP4) am = attn_bfly_max_1_f32(am);
             uint32_t sfb; float inv_s;
-            ue4m3_scale_from_amax(am, sfb, inv_s);
-            uint32_t p0 = cvt_f32x8_to_e2m1x8_u32(f[0]*inv_s, f[1]*inv_s, f[2]*inv_s, f[3]*inv_s, f[4]*inv_s, f[5]*inv_s, f[6]*inv_s, f[7]*inv_s);
-            uint32_t p1 = cvt_f32x8_to_e2m1x8_u32(f[8]*inv_s, f[9]*inv_s, f[10]*inv_s, f[11]*inv_s, f[12]*inv_s, f[13]*inv_s, f[14]*inv_s, f[15]*inv_s);
+            ue4m3_scale_from_amax(am * g_sc, sfb, inv_s);
+            float mul_s = inv_s * g_sc;
+            uint32_t p0 = cvt_f32x8_to_e2m1x8_u32(f[0]*mul_s, f[1]*mul_s, f[2]*mul_s, f[3]*mul_s, f[4]*mul_s, f[5]*mul_s, f[6]*mul_s, f[7]*mul_s);
+            uint32_t p1 = cvt_f32x8_to_e2m1x8_u32(f[8]*mul_s, f[9]*mul_s, f[10]*mul_s, f[11]*mul_s, f[12]*mul_s, f[13]*mul_s, f[14]*mul_s, f[15]*mul_s);
             int64_t out_d = tile_id * D_PAD + d;
             *reinterpret_cast<uint2*>(tr_fp4 + tile_id * (D_PAD * TR_ROW_B) + swz_fp8<TR_ROW_B>(d, tb * 8)) = make_uint2(p0, p1);
             if constexpr (TRANS_SP4) {
@@ -224,9 +228,9 @@ extern "C" __global__ void NAME( \
     const __nv_bfloat16* src, uint8_t* rfp4, uint8_t* sfr, uint8_t* rfp8, uint8_t* sf8, \
     uint8_t* tfp4, uint8_t* sft, \
     const __nv_bfloat16* O_in, const float* LSE_log2, const __nv_bfloat16* sink, \
-    float* Delta_out, float* d_sink_f32, \
+    float* Delta_out, float* d_sink_f32, const float* do_scale_pair, \
     int T, int H, int D_in \
-) { attn_pack_nvfp4_impl<TR, DP, TAIL, ER, ET, SP4>(src, rfp4, sfr, rfp8, sf8, tfp4, sft, O_in, LSE_log2, sink, Delta_out, d_sink_f32, T, H, D_in); }
+) { attn_pack_nvfp4_impl<TR, DP, TAIL, ER, ET, SP4>(src, rfp4, sfr, rfp8, sf8, tfp4, sft, O_in, LSE_log2, sink, Delta_out, d_sink_f32, do_scale_pair, T, H, D_in); }
 
 // Flat Row-Major Quantizer for Gather-Sparse KV: [N_rows, D_in] BF16 -> NVFP4 (+ optional MXFP8-64 tail)
 // Grid: (cdiv(N_rows * (D_PAD/16), 256), 1, 1), Block: (256, 1, 1)

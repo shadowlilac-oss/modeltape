@@ -19,7 +19,8 @@ __device__ __forceinline__ void attn_nvfp4_bwd_dq_d128_impl(
     const int32_t* __restrict__ doc_end,
     __nv_bfloat16* __restrict__ dQ_out,
     int T, int H_q, int H_k, int D_k,
-    int causal, int window_size, float sm_scale, float softcap
+    int causal, int window_size, float sm_scale, float softcap,
+    const float* __restrict__ do_scale_pair
 ) {
     ptx_pragma_mma_throughput();
     constexpr int BQ = 128, BK = 128, N_STG = 3;
@@ -420,13 +421,14 @@ __device__ __forceinline__ void attn_nvfp4_bwd_dq_d128_impl(
         }
     }
 
+    float out_sc = (do_scale_pair != nullptr) ? (ATTN_PRESCALE_INV * do_scale_pair[1]) : ATTN_PRESCALE_INV;
     if (r_hi < T) {
         __nv_bfloat16* dst = dQ_out + ((int64_t)r_hi * H_q + hq) * D_k;
         #pragma unroll
         for (int dn = 0; dn < N_DN; ++dn) {
             int col = dn * 8 + lt * 2;
-            if (col + 1 < D_k)      *reinterpret_cast<uint32_t*>(dst + col) = f32x2_to_bf16x2(dq_acc[0][dn] * ATTN_PRESCALE_INV, dq_acc[1][dn] * ATTN_PRESCALE_INV);
-            else if (col < D_k)     dst[col] = __float2bfloat16(dq_acc[0][dn] * ATTN_PRESCALE_INV);
+            if (col + 1 < D_k)      *reinterpret_cast<uint32_t*>(dst + col) = f32x2_to_bf16x2(dq_acc[0][dn] * out_sc, dq_acc[1][dn] * out_sc);
+            else if (col < D_k)     dst[col] = __float2bfloat16(dq_acc[0][dn] * out_sc);
         }
     }
     if (r_lo < T) {
@@ -434,8 +436,8 @@ __device__ __forceinline__ void attn_nvfp4_bwd_dq_d128_impl(
         #pragma unroll
         for (int dn = 0; dn < N_DN; ++dn) {
             int col = dn * 8 + lt * 2;
-            if (col + 1 < D_k)      *reinterpret_cast<uint32_t*>(dst + col) = f32x2_to_bf16x2(dq_acc[2][dn] * ATTN_PRESCALE_INV, dq_acc[3][dn] * ATTN_PRESCALE_INV);
-            else if (col < D_k)     dst[col] = __float2bfloat16(dq_acc[2][dn] * ATTN_PRESCALE_INV);
+            if (col + 1 < D_k)      *reinterpret_cast<uint32_t*>(dst + col) = f32x2_to_bf16x2(dq_acc[2][dn] * out_sc, dq_acc[3][dn] * out_sc);
+            else if (col < D_k)     dst[col] = __float2bfloat16(dq_acc[2][dn] * out_sc);
         }
     }
 }
@@ -445,13 +447,15 @@ extern "C" __global__ __launch_bounds__(384, 1) void mt_attn_nvfp4_bwd_dq_d64(
     const uint8_t* k, const uint8_t* sfk, const uint8_t* v, const uint8_t* sfv,
     const uint8_t* kt, const uint8_t* sfkt, const float* lse, const float* delta,
     const int32_t* ds, const int32_t* de, __nv_bfloat16* dq,
-    int T, int Hq, int Hk, int Dk, int causal, int win, float scale, float cap
-) { attn_nvfp4_bwd_dq_d128_impl<64>(q,sfq,d_o,sfdo,k,sfk,v,sfv,kt,sfkt,lse,delta,ds,de,dq,T,Hq,Hk,Dk,causal,win,scale,cap); }
+    int T, int Hq, int Hk, int Dk, int causal, int win, float scale, float cap,
+    const float* do_scale_pair
+) { attn_nvfp4_bwd_dq_d128_impl<64>(q,sfq,d_o,sfdo,k,sfk,v,sfv,kt,sfkt,lse,delta,ds,de,dq,T,Hq,Hk,Dk,causal,win,scale,cap,do_scale_pair); }
 
 extern "C" __global__ __launch_bounds__(384, 1) void mt_attn_nvfp4_bwd_dq_d128(
     const uint8_t* q, const uint8_t* sfq, const uint8_t* d_o, const uint8_t* sfdo,
     const uint8_t* k, const uint8_t* sfk, const uint8_t* v, const uint8_t* sfv,
     const uint8_t* kt, const uint8_t* sfkt, const float* lse, const float* delta,
     const int32_t* ds, const int32_t* de, __nv_bfloat16* dq,
-    int T, int Hq, int Hk, int Dk, int causal, int win, float scale, float cap
-) { attn_nvfp4_bwd_dq_d128_impl<128>(q,sfq,d_o,sfdo,k,sfk,v,sfv,kt,sfkt,lse,delta,ds,de,dq,T,Hq,Hk,Dk,causal,win,scale,cap); }
+    int T, int Hq, int Hk, int Dk, int causal, int win, float scale, float cap,
+    const float* do_scale_pair
+) { attn_nvfp4_bwd_dq_d128_impl<128>(q,sfq,d_o,sfdo,k,sfk,v,sfv,kt,sfkt,lse,delta,ds,de,dq,T,Hq,Hk,Dk,causal,win,scale,cap,do_scale_pair); }

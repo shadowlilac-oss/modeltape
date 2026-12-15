@@ -23,6 +23,7 @@ def launch_pack_nvfp4(
     sink: GpuTensor | None = None,
     delta: GpuTensor | None = None,
     dsink_f32: GpuTensor | None = None,
+    do_scale: GpuTensor | None = None,
 ) -> None:
     cu = CU_ATTN_PACK_D128 if d_pad <= 128 else CU_ATTN_PACK_WIDE
     fn = ctx.get_csrc_fn(cu, name)
@@ -43,6 +44,7 @@ def launch_pack_nvfp4(
             c_ptr(sink.ptr if sink is not None else 0),
             c_ptr(delta.ptr if delta is not None else 0),
             c_ptr(dsink_f32.ptr if dsink_f32 is not None else 0),
+            c_ptr(do_scale.ptr if do_scale is not None else 0),
             c_i32(T), c_i32(H), c_i32(D_in),
         ],
         stream, smem_bytes=smem,

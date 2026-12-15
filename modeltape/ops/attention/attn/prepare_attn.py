@@ -99,6 +99,7 @@ def prepare_attn_bwd(ctx: ExecContext, node: Node) -> None:
         if mode in ("nvfp4", "nvfp4_qat", "nvfp4_sp"):
             bkt = nvfp4_bucket(D_k, D_v)
             dqk_pad, dv_pad = (128, 128) if bkt == "d128" else ((192, 128) if bkt == "mla192" else (256, 256))
+            ctx.alloc_scratch(node.id, "do_scale", (2,), "f32")
             ctx.alloc_scratch(node.id, "dk_f16", (T * H_k, dqk_pad), "u16")
             ctx.alloc_scratch(node.id, "dv_f16", (T * H_k, dv_pad), "u16")
         else:
@@ -107,6 +108,7 @@ def prepare_attn_bwd(ctx: ExecContext, node: Node) -> None:
         return
 
     if mode in ("nvfp4", "nvfp4_qat", "nvfp4_sp"):
+        ctx.alloc_scratch(node.id, "do_scale", (2,), "f32")
         bkt = nvfp4_dense_bucket(D_k, D_v, mode)
         if bkt in ("d64", "d128"):
             d_pad = 64 if bkt == "d64" else 128
