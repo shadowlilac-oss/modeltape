@@ -17,11 +17,14 @@ from modeltape.optim._soap_batch import (
 )
 from modeltape.optim.base import Optimizer
 from modeltape.optim.q_adafactor import (
+    HYPERBALL_CU,
     _MASTER_SUFFIX,
     _MOM_MODE_MAP,
     _alloc_mom_buffers,
     _c_u32,
+    _measure_hyperball_radius,
     _resolve_or_init_master,
+    _should_use_hyperball,
 )
 from modeltape.runtime.cuda_driver import c_f32, c_i32, c_i64, c_ptr
 from modeltape.runtime.tensor import GpuTensor
@@ -59,6 +62,7 @@ class _SoapState:
     is_identity: bool = True
     tensor_scale: float = 1.0
     inv_tensor_scale: float = 1.0
+    hb_radius: float = 0.0
     m_data: GpuTensor | None = None
     m_scale: GpuTensor | None = None
     # BL4-SR (0.5625 B/p) variance for 2D params, or FP32 v_full for 1D params
@@ -87,12 +91,12 @@ def _plan_soap_params(
     max_soap_aspect: float,
     min_embed_dim: int,
 ) -> tuple[
-    list[tuple[int, GpuTensor, bool, int, int, int, int, int, int, bool, bool]],
+    list[tuple[int, GpuTensor, bool, bool, int, int, int, int, int, int, bool, bool]],
     dict[int, int],
     int,
 ]:
     """Classify parameters into 1D AdamW, 2D diagonal BL4-ECO (lookup/embed), or 2D Kronecker SOAP."""
-    plan: list[tuple[int, GpuTensor, bool, int, int, int, int, int, int, bool, bool]] = []
+    plan: list[tuple[int, GpuTensor, bool, bool, int, int, int, int, int, int, bool, bool]] = []
     pool_counts: dict[int, int] = {}
     max_rot_numel = 0
     for idx, p in enumerate(params):
@@ -100,6 +104,7 @@ def _plan_soap_params(
         bm = bn = nb_l = nb_r = 0
         use_left = use_right = False
         use_2d_bl4 = False
+        is_lookup = False
         if is_nd_cand:
             N = int(p.shape[-1])
             M = int(p.numel // N)
@@ -121,7 +126,7 @@ def _plan_soap_params(
                     max_rot_numel = max(max_rot_numel, p.numel)
         else:
             M, N = 1, p.numel
-        plan.append((idx, p, use_2d_bl4, M, N, bm, bn, nb_l, nb_r, use_left, use_right))
+        plan.append((idx, p, use_2d_bl4, is_lookup, M, N, bm, bn, nb_l, nb_r, use_left, use_right))
     return plan, pool_counts, max_rot_numel
 
 
@@ -157,6 +162,7 @@ class QSOAP(Optimizer):
         scale_hysteresis: bool = True,
         nesterov: bool = True,
         cautious: bool = True,
+        hyperball: bool = False,
         seed: int = 4242,
         fused_batch: bool = True,
         strict_spills: bool = True,
@@ -188,6 +194,7 @@ class QSOAP(Optimizer):
         self.use_hyst = bool(scale_hysteresis)
         self.use_nesterov = bool(nesterov and self.mom_mode != 0)
         self.use_cautious = bool(cautious and self.mom_mode != 0)
+        self.hyperball = bool(hyperball)
         self.base_seed = int(seed)
         self._fused_batch = bool(fused_batch)
         self._state: dict[int, _SoapState] = {}
@@ -205,6 +212,8 @@ class QSOAP(Optimizer):
         fn_eye = self._fn(SOAP_GRAM_QR_CU, "mt_soap_init_eye_bf16")
         fn_amax = self._fn(ADAMW_CU, "mt_opt_amax_bf16")
         fn_qinit = self._fn(ADAMW_CU, "mt_opt_quant_master_init")
+        need_hb_cubin = self.hyperball or any(bool(getattr(p, "hyperball", False)) for p in self.params)
+        fn_frob_sq = self._fn(HYPERBALL_CU, "mt_opt_frob_sq_bf16") if need_hb_cubin else None
         amax_buf = GpuTensor.alloc((1,), "i32", zero=True)
 
         # Pass 1: classify each parameter & count total Kronecker blocks per block size B for contiguous pooling.
@@ -232,11 +241,18 @@ class QSOAP(Optimizer):
             max_qr_elems = max(max_qr_elems, chunk * B * B)
 
         # Pass 2: create per-param states with zero-copy views into the contiguous pools.
-        for idx, p, use_2d_bl4, M, N, bm, bn, nb_l, nb_r, use_left, use_right in plan:
+        has_any_hb = False
+        for idx, p, use_2d_bl4, is_lookup, M, N, bm, bn, nb_l, nb_r, use_left, use_right in plan:
             m_mode_p = self.mom_mode if (use_2d_bl4 or self.mom_mode != 0) else 1
             m_data, m_scale = _alloc_mom_buffers(p.numel, m_mode_p)
 
             if use_2d_bl4:
+                hb_radius = 0.0
+                if fn_frob_sq is not None and _should_use_hyperball(p, self.hyperball, is_2d=True, is_lookup=is_lookup):
+                    hb_radius = _measure_hyperball_radius(p, self.drv, self.stream, fn_frob_sq, amax_buf)
+                    if hb_radius > 0.0:
+                        has_any_hb = True
+                        max_rot_numel = max(max_rot_numel, p.numel)
                 p_mode, q_data, q_scale, tensor_scale, inv_tensor_scale, adopted = _resolve_or_init_master(
                     p, self.master_mode, self.drv, self.stream, fn_amax, fn_qinit, amax_buf
                 )
@@ -264,7 +280,7 @@ class QSOAP(Optimizer):
                     idx=idx, use_soap=True, master_mode=p_mode, adopted_master=adopted,
                     M=M, N=N, bm=bm, bn=bn, nb_l=nb_l, nb_r=nb_r, use_left=use_left, use_right=use_right,
                     is_identity=True, tensor_scale=tensor_scale, inv_tensor_scale=inv_tensor_scale,
-                    m_data=m_data, m_scale=m_scale, v_data=v_data, v_scale=v_scale,
+                    hb_radius=hb_radius, m_data=m_data, m_scale=m_scale, v_data=v_data, v_scale=v_scale,
                     q_data=q_data, q_scale=q_scale, L_stat=L_stat, R_stat=R_stat, Q_L=Q_L, Q_R=Q_R,
                 )
             else:
@@ -282,12 +298,17 @@ class QSOAP(Optimizer):
                 self.params, self._state, self.drv
             )
 
-        # Shared workspace sized to max(largest rotated tensor, L2-resident batch chunk), never vocab tables!
+        # Shared workspace sized to max(largest rotated/hyperball tensor, L2-resident batch chunk), never vocab tables!
         ws_rot_elems = max(max_rot_numel, batch_ws_elems)
         self._ws_a: GpuTensor | None = GpuTensor.alloc((ws_rot_elems,), "bf16", zero=False) if ws_rot_elems > 0 else None
         self._ws_b: GpuTensor | None = GpuTensor.alloc((ws_rot_elems,), "bf16", zero=False) if ws_rot_elems > 0 else None
         self._ws_z: GpuTensor | None = GpuTensor.alloc((max_qr_elems,), "f32", zero=False) if max_qr_elems > 0 else None
         self._ws_q: GpuTensor | None = GpuTensor.alloc((max_qr_elems,), "bf16", zero=False) if max_qr_elems > 0 else None
+        self._hb_stats: GpuTensor | None = GpuTensor.alloc((3,), "f32", zero=True) if has_any_hb else None
+
+    def _sync_state_tables(self) -> None:
+        for b in self._shape_batches:
+            b.sync_state_tables(self.drv)
 
     def _refresh_eigenbasis_gpu(
         self, stat_ptr: int, q_ptr: int, nb: int, B: int, n_iters: int
@@ -357,6 +378,7 @@ class QSOAP(Optimizer):
             "rot_cu": SOAP_ROT_STEP_CU,
             "eco": {},
             "diag": {},
+            "hb_apply": {},
         }
 
         active_ids = {id(p) for p in self.params}
@@ -374,6 +396,12 @@ class QSOAP(Optimizer):
             fn_rl_nb = self._fn(SOAP_FUSED_BATCH_CU, "mt_soap_rot_left_batched_n_hmma")
             fn_rr_bl4 = self._fn(SOAP_FUSED_BATCH_CU, "mt_soap_rot_right_n_bl4_batched_hmma")
             fns_rr_eco: dict[int, ctypes.c_void_p] = {}
+            fn_rr_hb_prep = (
+                self._fn(HYPERBALL_CU, "mt_soap_rot_right_t_hb_prep_batched_hmma")
+                if any(b.use_hyperball and r for b, _, r in batch_plan)
+                else None
+            )
+            fns_hb_batch_apply: dict[int, ctypes.c_void_p] = {}
 
         # On refresh steps, run Gram EMAs and QR refresh strictly for pools/params active in `self.params`.
         if refresh_q and self._stat_pools:
@@ -429,17 +457,31 @@ class QSOAP(Optimizer):
                 continue
             eff_eco = _effective_eco_alpha(self.eco_alpha, self.use_sr, batch.master_mode)
             if ready:
-                fn_rr_eco = fns_rr_eco.get(batch.master_mode)
-                if fn_rr_eco is None:
-                    fn_rr_eco = self._fn(
-                        SOAP_FUSED_BATCH_CU,
-                        f"mt_soap_rot_right_t_eco_batched_hmma_{_MASTER_SUFFIX[batch.master_mode]}",
+                if batch.use_hyperball:
+                    fn_hb_app = fns_hb_batch_apply.get(batch.master_mode)
+                    if fn_hb_app is None:
+                        fn_hb_app = self._fn(
+                            HYPERBALL_CU,
+                            f"mt_hb_eco_apply_batched_{_MASTER_SUFFIX[batch.master_mode]}",
+                        )
+                        fns_hb_batch_apply[batch.master_mode] = fn_hb_app
+                    launch_batch_fused_step(
+                        self, batch, t, bc1, bc2, eff_eco, refresh_q,
+                        fn_gl_b, fn_gr_b, fn_rl_tb, fn_rl_nb, fn_rr_bl4, None,
+                        fn_rr_hb_prep, fn_hb_app,
                     )
-                    fns_rr_eco[batch.master_mode] = fn_rr_eco
-                launch_batch_fused_step(
-                    self, batch, t, bc1, bc2, eff_eco, refresh_q,
-                    fn_gl_b, fn_gr_b, fn_rl_tb, fn_rl_nb, fn_rr_bl4, fn_rr_eco,
-                )
+                else:
+                    fn_rr_eco = fns_rr_eco.get(batch.master_mode)
+                    if fn_rr_eco is None:
+                        fn_rr_eco = self._fn(
+                            SOAP_FUSED_BATCH_CU,
+                            f"mt_soap_rot_right_t_eco_batched_hmma_{_MASTER_SUFFIX[batch.master_mode]}",
+                        )
+                        fns_rr_eco[batch.master_mode] = fn_rr_eco
+                    launch_batch_fused_step(
+                        self, batch, t, bc1, bc2, eff_eco, refresh_q,
+                        fn_gl_b, fn_gr_b, fn_rl_tb, fn_rl_nb, fn_rr_bl4, fn_rr_eco,
+                    )
             else:
                 for p in active_ps:
                     step_unfused_param(self, p, self._state[id(p)], t, bc1, bc2, eff_eco, refresh_q, fns)
@@ -490,8 +532,8 @@ class QSOAP(Optimizer):
         self._stat_pools.clear()
         self._q_pools.clear()
         self._pool_param_ids.clear()
-        for w in (self._ws_a, self._ws_b, self._ws_z, self._ws_q):
+        for w in (self._ws_a, self._ws_b, self._ws_z, self._ws_q, self._hb_stats):
             if w is not None:
                 w.free()
-        self._ws_a = self._ws_b = self._ws_z = self._ws_q = None
+        self._ws_a = self._ws_b = self._ws_z = self._ws_q = self._hb_stats = None
         super().close()
