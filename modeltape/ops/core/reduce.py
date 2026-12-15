@@ -7,11 +7,12 @@ import ctypes
 from modeltape.ir.graph import Node, numel
 from modeltape.ir.ops import OpKind
 from modeltape.ops._ctx import ExecContext, cdiv, extract_bwd_parts
-from modeltape.runtime.cuda_driver import c_f32, c_i64, c_ptr
+from modeltape.runtime.cuda_driver import c_f32, c_i32, c_i64, c_ptr
 from modeltape.runtime.tensor import GpuTensor
 
 _BASIC_SRC = "core/basic_ops.cu"
 _REDUCE_SRC = "core/reduce_ops.cu"
+_EXTRA_SRC = "core/elem_extra.cu"
 
 
 def _reduce_layout(x_shape: tuple[int, ...], dim: int | None) -> tuple[int, int, int]:
@@ -36,6 +37,9 @@ def _reduce_split_r(outer: int, R: int, inner: int) -> int:
 
 def prepare_reduce(ctx: ExecContext, node: Node) -> None:
     x, out = node.inputs[0], node.outputs[0]
+    if node.op in (OpKind.REDUCE_MAX, OpKind.REDUCE_MIN):
+        ctx.alloc_aux(out.id, "argidx", out.shape if out.shape else (1,), "i32")
+        return
     outer, R, inner = _reduce_layout(x.shape, node.attrs.get("dim", None))
     if out.dtype != "f32" and _reduce_split_r(outer, R, inner) > 1:
         ctx.alloc_scratch(node.id, "red_f32", out.shape if out.shape else (1,), "f32")
@@ -47,6 +51,23 @@ def launch_reduce_fwd(
     drv = ctx.drv
     x, out = ins[0], outs[0]
     outer, R, inner = _reduce_layout(x.shape, node.attrs.get("dim", None))
+    if node.op in (OpKind.REDUCE_MAX, OpKind.REDUCE_MIN):
+        suffix = "f32" if out.dtype == "f32" else "bf16"
+        argidx = ctx.aux.get((node.outputs[0].id, "argidx"))
+        fn = ctx.get_csrc_fn(_EXTRA_SRC, f"mt_reduce_minmax_fwd_{suffix}")
+        if inner == 1:
+            grid = cdiv(max(1, outer), 8) if R <= 1024 else max(1, outer)
+        else:
+            grid = cdiv(outer * inner, 256)
+        drv.launch(
+            fn, (grid, 1, 1), (256, 1, 1),
+            [
+                c_ptr(x.ptr), c_ptr(out.ptr), c_ptr(argidx.ptr if argidx is not None else 0),
+                c_i64(outer), c_i64(R), c_i64(inner), c_i32(1 if node.op == OpKind.REDUCE_MAX else 0),
+            ],
+            stream,
+        )
+        return
     scale = 1.0 if node.op == OpKind.REDUCE_SUM else (1.0 / max(1, R))
     split_r = _reduce_split_r(outer, R, inner)
 
@@ -110,9 +131,20 @@ def launch_reduce_fwd(
 def launch_reduce_bwd(
     ctx: ExecContext, node: Node, ins: list[GpuTensor], outs: list[GpuTensor], stream: ctypes.c_void_p
 ) -> None:
-    dys, fwd_ins, _, grad_map, _ = extract_bwd_parts(node, ins, outs)
+    dys, fwd_ins, _, grad_map, fwd_out_ids = extract_bwd_parts(node, ins, outs)
     dy, x, dx = dys[0], fwd_ins[0], grad_map[0]
     outer, R, inner = _reduce_layout(x.shape, node.attrs.get("dim", None))
+    if node.op in (OpKind.BWD_REDUCE_MAX, OpKind.BWD_REDUCE_MIN):
+        ctx.drv.memset_async(dx.ptr, 0, dx.nbytes, stream)
+        argidx = ctx.get_aux(fwd_out_ids[0], "argidx")
+        suffix = "f32" if dx.dtype == "f32" else "bf16"
+        fn = ctx.get_csrc_fn(_EXTRA_SRC, f"mt_reduce_minmax_bwd_{suffix}")
+        ctx.drv.launch(
+            fn, (cdiv(max(1, outer * inner), 256), 1, 1), (256, 1, 1),
+            [c_ptr(dy.ptr), c_ptr(argidx.ptr), c_ptr(dx.ptr), c_i64(outer), c_i64(R), c_i64(inner)],
+            stream,
+        )
+        return
     scale = 1.0 if node.op == OpKind.BWD_REDUCE_SUM else (1.0 / max(1, R))
     suffix = "f32" if dx.dtype == "f32" else "bf16"
     fn = ctx.get_csrc_fn(_REDUCE_SRC, f"mt_reduce_bwd_{suffix}")

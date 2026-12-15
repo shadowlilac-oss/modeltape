@@ -16,6 +16,8 @@ from modeltape.ops.elementwise.fused import (
     prepare_fused_gated_gemm_quant,
 )
 from modeltape.ops.elementwise.norms import (
+    launch_layernorm_bwd,
+    launch_layernorm_fwd,
     launch_res_rmsnorm_bwd,
     launch_res_rmsnorm_fwd,
     launch_rmsnorm_bwd,
@@ -43,7 +45,10 @@ from modeltape.ops.elementwise.rope import (
 from modeltape.runtime.tensor import GpuTensor
 
 _FUSED_PREP = frozenset({OpKind.FUSED_ELEMWISE, OpKind.FUSED_ELEMWISE_BWD})
-_NORM_PREP = frozenset({OpKind.RMSNORM, OpKind.RES_RMSNORM, OpKind.BWD_RMSNORM, OpKind.BWD_RES_RMSNORM})
+_NORM_PREP = frozenset({
+    OpKind.RMSNORM, OpKind.RES_RMSNORM, OpKind.BWD_RMSNORM, OpKind.BWD_RES_RMSNORM,
+    OpKind.LAYERNORM, OpKind.BWD_LAYERNORM,
+})
 _ROPE_PREP = frozenset({OpKind.ROPE, OpKind.BWD_ROPE, OpKind.QK_NORM_ROPE, OpKind.BWD_QK_NORM_ROPE})
 _QGLU_PREP = frozenset({OpKind.FUSED_GATED_ACT, OpKind.PAIR_GLU})
 
@@ -52,6 +57,8 @@ _LAUNCH_DISPATCH = {
     OpKind.FUSED_ELEMWISE_BWD: launch_fused_elemwise_bwd,
     OpKind.RMSNORM: launch_rmsnorm_fwd,
     OpKind.BWD_RMSNORM: launch_rmsnorm_bwd,
+    OpKind.LAYERNORM: launch_layernorm_fwd,
+    OpKind.BWD_LAYERNORM: launch_layernorm_bwd,
     OpKind.RES_RMSNORM: launch_res_rmsnorm_fwd,
     OpKind.BWD_RES_RMSNORM: launch_res_rmsnorm_bwd,
     OpKind.ROPE: launch_rope_fwd,

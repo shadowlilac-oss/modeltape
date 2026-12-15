@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from modeltape.ir.graph import Node, Value, numel
-from modeltape.ir.ops import ELEMWISE_POINTWISE_OPS, OpKind
+from modeltape.ir.ops import COMPARISON_OPS, ELEMWISE_POINTWISE_OPS, OpKind
 
 _COLLECTIVE_DUALS: dict[OpKind, OpKind] = {
     OpKind.ALL_REDUCE: OpKind.ALL_REDUCE,
@@ -48,6 +48,8 @@ _MACRO_BWD_MAP: dict[OpKind, OpKind] = {
     OpKind.LOGSUMEXP: OpKind.BWD_LOGSUMEXP,
     OpKind.REDUCE_SUM: OpKind.BWD_REDUCE_SUM,
     OpKind.REDUCE_MEAN: OpKind.BWD_REDUCE_MEAN,
+    OpKind.REDUCE_MAX: OpKind.BWD_REDUCE_MAX,
+    OpKind.REDUCE_MIN: OpKind.BWD_REDUCE_MIN,
 }
 
 
@@ -220,9 +222,15 @@ def vjp_pointwise_op(
             ctx.add_grad(nd.inputs[0], dx, st)
         return True
 
+    if op in COMPARISON_OPS:
+        return True
+
     if op in ELEMWISE_POINTWISE_OPS:
         dy = req_g(0)
-        diff_indices = [k for k, v in enumerate(ins) if ctx.needs_grad(v)]
+        if op == OpKind.WHERE:
+            diff_indices = [k for k in (1, 2) if ctx.needs_grad(ins[k])]
+        else:
+            diff_indices = [k for k, v in enumerate(ins) if ctx.needs_grad(v)]
         if not diff_indices:
             return True
         out_specs = [
@@ -291,7 +299,7 @@ def vjp_macro_op(
     elif nd.op in (OpKind.GEMM, OpKind.EMBED, OpKind.FUSED_GATED_ACT):
         bwd_inputs = dys + ins
         ckpt_attrs = {"n_fwd_ins": len(ins)}
-    elif nd.op == OpKind.RMSNORM:
+    elif nd.op in (OpKind.RMSNORM, OpKind.LAYERNORM):
         bwd_inputs = dys + ins
         ckpt_attrs = {"n_fwd_ins": len(ins), "rmsnorm_fwd_out_id": outs[0].id}
     elif nd.op == OpKind.RES_RMSNORM:

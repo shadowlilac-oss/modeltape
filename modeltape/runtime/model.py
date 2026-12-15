@@ -355,6 +355,16 @@ class Model:
             )
         return "\n".join(lines)
 
+    def train(self, mode: bool = True) -> Model:
+        """Enable or disable training-only ops (e.g. dropout)."""
+        if self.executor is not None:
+            self.executor.training = bool(mode)
+        return self
+
+    def eval(self) -> Model:
+        """Switch model to evaluation mode (dropout becomes exact identity)."""
+        return self.train(False)
+
     def close(self) -> None:
         if self.executor is not None:
             self.executor.close()

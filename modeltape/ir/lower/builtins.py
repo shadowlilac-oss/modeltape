@@ -125,6 +125,47 @@ def _emit_multi_output_builtin(
     return None
 
 
+def _promote_tensor_pair(
+    lowerer: Any, a: Any, b: Any, recomp: str | None, stage: int, fallback_dtype: str = "bf16"
+) -> tuple[Value, Value, str]:
+    """Promote two scalar/tensor operands to matching tensor Values and common dtype."""
+    if not isinstance(a, Value) and not isinstance(b, Value):
+        ca = lowerer.graph.emit(
+            OpKind.CONSTANT, (), [("const", (), fallback_dtype)],
+            attrs={"value": float(a)}, recompute_group=recomp, stage=stage,
+        ).outputs[0]
+        cb = lowerer.graph.emit(
+            OpKind.CONSTANT, (), [("const", (), fallback_dtype)],
+            attrs={"value": float(b)}, recompute_group=recomp, stage=stage,
+        ).outputs[0]
+        return ca, cb, fallback_dtype
+    if isinstance(a, Value) and not isinstance(b, Value):
+        c = lowerer.graph.emit(
+            OpKind.CONSTANT, (), [("const", (), a.dtype)],
+            attrs={"value": float(b)}, recompute_group=recomp, stage=stage,
+        ).outputs[0]
+        return a, c, a.dtype
+    if not isinstance(a, Value) and isinstance(b, Value):
+        c = lowerer.graph.emit(
+            OpKind.CONSTANT, (), [("const", (), b.dtype)],
+            attrs={"value": float(a)}, recompute_group=recomp, stage=stage,
+        ).outputs[0]
+        return c, b, b.dtype
+    assert isinstance(a, Value) and isinstance(b, Value)
+    out_dt = "f32" if ("f32" in (a.dtype, b.dtype)) else a.dtype
+    if a.dtype != out_dt:
+        a = lowerer.graph.emit(
+            OpKind.CAST, (a,), [("cast", (), out_dt)],
+            attrs={"dtype": out_dt}, recompute_group=recomp, stage=stage,
+        ).outputs[0]
+    if b.dtype != out_dt:
+        b = lowerer.graph.emit(
+            OpKind.CAST, (b,), [("cast", (), out_dt)],
+            attrs={"dtype": out_dt}, recompute_group=recomp, stage=stage,
+        ).outputs[0]
+    return a, b, out_dt
+
+
 def emit_builtin(
     lowerer: Any,
     name: str,
@@ -135,6 +176,62 @@ def emit_builtin(
     """Lower a built-in .tape op call into one SSA IR Node."""
     op = BUILTIN_CALL_MAP[name]
     in_vals, attrs, pos_eval, kw_tensor_keys = _split_builtin_args(lowerer, args, kwargs, env)
+    recomp = lowerer._cur_recomp()
+    stage = lowerer._cur_stage()
+
+    # Compile-time scalar min/max/abs fallback (e.g. inside template expressions)
+    if not in_vals:
+        if name in ("min", "minimum"):
+            return min(pos_eval)
+        if name in ("max", "maximum"):
+            return max(pos_eval)
+        if name == "abs":
+            return abs(pos_eval[0])
+
+    # Overload min/max: 2 tensors or (tensor, float) -> elementwise MINIMUM/MAXIMUM; else reduction
+    if op in (OpKind.REDUCE_MIN, OpKind.REDUCE_MAX) and "dim" not in attrs and len(pos_eval) == 2:
+        if isinstance(pos_eval[1], Value) or isinstance(pos_eval[1], float) or isinstance(pos_eval[0], float):
+            op = OpKind.MINIMUM if op == OpKind.REDUCE_MIN else OpKind.MAXIMUM
+
+    if op in (OpKind.MINIMUM, OpKind.MAXIMUM):
+        if len(pos_eval) != 2:
+            raise LowerError(f"{name}(a, b) expects 2 arguments")
+        va, vb, out_dt = _promote_tensor_pair(lowerer, pos_eval[0], pos_eval[1], recomp, stage)
+        return lowerer.graph.emit(
+            op, (va, vb), [(name, (), out_dt)], {}, recompute_group=recomp, stage=stage,
+        ).outputs[0]
+
+    if op == OpKind.WHERE:
+        if len(pos_eval) != 3 or not isinstance(pos_eval[0], Value):
+            raise LowerError("where(cond, a, b) expects a condition tensor and two values")
+        va, vb, out_dt = _promote_tensor_pair(
+            lowerer, pos_eval[1], pos_eval[2], recomp, stage, fallback_dtype=pos_eval[0].dtype
+        )
+        return lowerer.graph.emit(
+            op, (pos_eval[0], va, vb), [("where", (), out_dt)], {}, recompute_group=recomp, stage=stage,
+        ).outputs[0]
+
+    if op == OpKind.DROPOUT:
+        p = float(attrs.pop("_pos_1", attrs.get("p", 0.1)))
+        if p < 0.0 or p >= 1.0:
+            raise LowerError(f"dropout probability p must be in [0, 1), got {p}")
+        if p == 0.0:
+            return in_vals[0]
+        attrs["p"] = p
+        attrs["dropout_salt"] = lowerer.next_dropout_salt()
+
+    if op == OpKind.CLAMP:
+        if "_pos_1" in attrs and "min" not in attrs:
+            attrs["min"] = float(attrs.pop("_pos_1"))
+        if "_pos_2" in attrs and "max" not in attrs:
+            attrs["max"] = float(attrs.pop("_pos_2"))
+
+    if op == OpKind.TRANSPOSE:
+        if "_pos_1" in attrs and "dim0" not in attrs:
+            attrs["dim0"] = int(attrs.pop("_pos_1"))
+        if "_pos_2" in attrs and "dim1" not in attrs:
+            attrs["dim1"] = int(attrs.pop("_pos_2"))
+
     if op == OpKind.DCA_MIX:
         attrs["_dca_name"] = name
 
@@ -150,7 +247,7 @@ def emit_builtin(
         attrs["has_w_i"] = has_w_i
         attrs["has_indices"] = has_idx
         out_specs = [("idx_kl", (), "f32")]
-    elif op in (OpKind.REDUCE_SUM, OpKind.REDUCE_MEAN):
+    elif op in (OpKind.REDUCE_SUM, OpKind.REDUCE_MEAN, OpKind.REDUCE_MAX, OpKind.REDUCE_MIN):
         if "_pos_1" in attrs and "dim" not in attrs:
             attrs["dim"] = attrs.pop("_pos_1")
         if "_pos_2" in attrs and "keepdim" not in attrs:
@@ -181,7 +278,7 @@ def emit_builtin(
         in_vals,
         out_specs,
         attrs,
-        recompute_group=lowerer._cur_recomp(),
-        stage=lowerer._cur_stage(),
+        recompute_group=recomp,
+        stage=stage,
     )
     return nd.outputs[0]
