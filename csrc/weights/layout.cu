@@ -2,7 +2,7 @@
 // Zero spills, pure csrc/common/ptx_mem.cuh primitives.
 
 #include <stdint.h>
-#include "common/ptx_mem.cuh"
+#include "common/ptx/ptx_mem.cuh"
 
 template <typename T>
 __device__ __forceinline__ void wq_transpose_2d_impl(

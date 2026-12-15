@@ -1,6 +1,6 @@
 /* Recursive Sugiyama-style hierarchical DAG layout for collapsible .tape scopes */
 
-import { fmtMs, precLabel } from '../utils.js';
+import { fmtMs, precLabel } from '../format.js';
 
 export function visibleNodesForScope(scope, ctx) {
   if (!scope) return [];

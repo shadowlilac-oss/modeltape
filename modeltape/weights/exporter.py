@@ -10,16 +10,16 @@ from typing import TYPE_CHECKING, Any
 
 from modeltape.ir.graph import nbytes as calc_nbytes, numel
 from modeltape.runtime.tensor import GpuTensor
-from modeltape.weights.expr import _apply_gpu_ops, _estimate_ops_scratch_bytes
-from modeltape.weights.kernels import _WeightQuantKernels
-from modeltape.weights.safetensors_utils import (
+from modeltape.weights.quant.expr import _apply_gpu_ops, _estimate_ops_scratch_bytes
+from modeltape.weights.quant.kernels import _WeightQuantKernels
+from modeltape.weights.safetensors.codec import (
     MT_TO_ST_DTYPE,
     dtype_bytes,
     normalize_slice_key,
     resolve_reshape,
 )
-from modeltape.weights.safetensors_writer import ShardedSafeTensorsWriter
-from modeltape.weights.staging import (
+from modeltape.weights.safetensors.writer import ShardedSafeTensorsWriter
+from modeltape.weights.quant.staging import (
     _QUANT_DTYPES,
     _GpuStagingBuffer,
     _align256,

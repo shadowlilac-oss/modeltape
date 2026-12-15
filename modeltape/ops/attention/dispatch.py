@@ -17,16 +17,16 @@ from .config import (
     OP_SPARSE_INDEX_KL,
     resolve_attn_mode,
 )
-from .dense_mxfp8_bf16 import (
+from .attn.dense_mxfp8_bf16 import (
     launch_bf16_bwd,
     launch_bf16_fwd,
     launch_mxfp8_bwd,
     launch_mxfp8_fwd,
 )
-from .dense_nvfp4 import launch_nvfp4_bwd, launch_nvfp4_fwd
-from .dsa_kl import launch_bwd_sparse_index_kl, launch_sparse_index_kl
-from .gather import launch_gather_bwd, launch_gather_fwd
-from .indexer import launch_sparse_index
+from .attn.dense_nvfp4 import launch_nvfp4_bwd, launch_nvfp4_fwd
+from .indexer.dsa_kl import launch_bwd_sparse_index_kl, launch_sparse_index_kl
+from .attn.gather import launch_gather_bwd, launch_gather_fwd
+from .indexer.indexer import launch_sparse_index
 
 
 def launch_attn_fwd(

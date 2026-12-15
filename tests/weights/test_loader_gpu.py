@@ -14,8 +14,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from modeltape import Model, SafeTensors
+from tests._dummy_models import DUMMY_DENSE_GQA
 from modeltape.runtime.tensor import bf16_bytes_to_f32_numpy, f32_to_bf16_bytes
-from modeltape.weights.kernels import WEIGHT_KERNEL_MODULES
+from modeltape.weights.quant.kernels import WEIGHT_KERNEL_MODULES
 from tests.weights.helpers import (
     cosine_sim,
     decode_e2m1_packed,
@@ -283,7 +284,7 @@ def test_gpu_5_scalesweep_beats_rtn_all_formats() -> None:
 
 def test_gpu_6_streaming_calib_wmse_and_gptq() -> None:
     T, V, D, H, H_kv, Dh, F_dim, L = 32, 64, 64, 4, 2, 16, 128, 2
-    m_ref = Model(ROOT / "models" / "llama3_8b.tape", cudagraph=False, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=42)
+    m_ref = Model.from_source(DUMMY_DENSE_GQA, cudagraph=False, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=42)
     rng = np.random.default_rng(606)
     calib_toks = rng.integers(0, V, size=(4, T), dtype=np.int32)
     eval_toks = calib_toks[0]
@@ -299,7 +300,7 @@ def test_gpu_6_streaming_calib_wmse_and_gptq() -> None:
 
         results: dict[str, float] = {}
         for qmode, use_calib in (("rtn", False), ("mse", False), ("wmse", True), ("gptq", True)):
-            m_q = Model(ROOT / "models" / "llama3_8b.tape", init=False, cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T)
+            m_q = Model.from_source(DUMMY_DENSE_GQA, init=False, cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T)
             assert m_q.executor is not None and m_q.executor.param_allocated_bytes() == 0
             with SafeTensors(ckpt_dir) as hf:
                 with m_q.weight_loader(
@@ -323,7 +324,7 @@ def test_gpu_6_streaming_calib_wmse_and_gptq() -> None:
         print("  [Calib Llama3] |loss - bf16_ref|: " + ", ".join(f"{k}={v:.4f}" for k, v in results.items()))
         assert all(math.isfinite(v) and v < 1.0 for v in results.values())
     m_ref.close()
-    print("[GB10 PASS] 6. Layer-by-layer streaming calibration (wmse + gptq) on llama3_8b.tape verified!")
+    print("[GB10 PASS] 6. Layer-by-layer streaming calibration (wmse + gptq) on dummy dense model verified!")
 
 
 def run_loader_gpu_tests() -> None:

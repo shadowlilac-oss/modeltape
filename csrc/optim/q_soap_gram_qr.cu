@@ -3,10 +3,10 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include "common/hmma_gemm.cuh"
-#include "common/ptx_math.cuh"
-#include "common/ptx_mem.cuh"
-#include "common/ptx_mma.cuh"
-#include "common/ptx_quant.cuh"
+#include "common/ptx/ptx_math.cuh"
+#include "common/ptx/ptx_mem.cuh"
+#include "common/ptx/ptx_mma.cuh"
+#include "common/ptx/ptx_quant.cuh"
 #include "common/reduce.cuh"
 #include "common/swizzle.cuh"
 

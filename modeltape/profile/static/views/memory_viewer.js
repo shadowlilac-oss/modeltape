@@ -7,7 +7,7 @@ import {
   hideTooltip,
   setupHiDpiCanvas,
   showTooltip,
-} from './utils.js';
+} from './format.js';
 
 const KIND_COLORS = {
   activation: '#1a73e8',

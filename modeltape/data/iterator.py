@@ -8,9 +8,9 @@ import time
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
-from modeltape.data.pack_types import PackedBatch, PackedDoc
+from modeltape.data.packing.pack_types import PackedBatch, PackedDoc
 from modeltape.data.ring_buffer import _LoaderCheckpoint, _RingSlot
-from modeltape.data.source_base import _RawChunk
+from modeltape.data.sources.source_base import _RawChunk
 
 if TYPE_CHECKING:
     from modeltape.data.loader import PackedDataLoader

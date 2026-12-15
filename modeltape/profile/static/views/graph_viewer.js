@@ -1,6 +1,6 @@
 /* Tab 6: Classic TensorBoard Model Graph Explorer — Interactive Pan/Zoom Hierarchical Collapsible DAG */
 
-import { escHtml, getThemeColors, hideTooltip, showTooltip } from './utils.js';
+import { escHtml, getThemeColors, hideTooltip, showTooltip } from './format.js';
 import { renderLegendHtml } from './graph/styles.js';
 import { computeAbsoluteLayout, countVisibleOps } from './graph/layout.js';
 import { renderGraphSvg, renderMinimapSvg } from './graph/renderer.js';

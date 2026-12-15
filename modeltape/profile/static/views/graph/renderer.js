@@ -1,6 +1,6 @@
 /* SVG graph & minimap renderer with outer-highway edge routing */
 
-import { escHtml, fmtMs, precLabel } from '../utils.js';
+import { escHtml, fmtMs, precLabel } from '../format.js';
 import { boxStyle } from './styles.js';
 
 function buildEdgesAndPills(lay, tc, edgeColor, bwdEdgeColor, auxEdgeColor) {

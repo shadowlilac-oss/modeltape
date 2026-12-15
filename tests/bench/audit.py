@@ -15,7 +15,8 @@ DIR_SASS_EXPECTATIONS: dict[str, tuple[str, ...]] = {
     "core": ("LDG.E.EF.ENL2.LTC256B.256", "STG.E.EF.ENL2.256", "REDG", "SHFL.BFLY"),
     "weights": ("F2FP.", "LDG.E.EF.ENL2.LTC256B.256", "STG.E.EF.ENL2.256", "SHFL.BFLY"),
     "train": ("LDG.E.EF.ENL2.LTC256B.256", "STG.E.EF.ENL2.256", "SHFL.BFLY"),
-    "elementwise": ("HMMA.16816.F32", "OMMA.SF.SP", "LDG.E.EF.ENL2.LTC256B.256", "STG.E.EF.ENL2.256", "UBLKRED", "MUFU.RSQ", "MUFU.TANH", "SHFL.BFLY"),
+    "elementwise": ("LDG.E.EF.ENL2.LTC256B.256", "STG.E.EF.ENL2.256", "UBLKRED", "MUFU.RSQ", "MUFU.TANH", "SHFL.BFLY"),
+    "loss_ce": ("HMMA.16816.F32", "OMMA.SF.SP", "LDG.E.EF.ENL2.LTC256B.256", "STG.E.EF.ENL2.256", "MUFU.EX2", "MUFU.TANH", "F2FP.", "SHFL.BFLY"),
     "gemm": ("HMMA.16816.F32", "QMMA.SF.16832", "OMMA.SF.16864", "OMMA.SF.SP", "UTMALDG.2D", "UGETNEXTWORKID", "F2FP."),
     "moe": ("OMMA.SF.16864", "OMMA.SF.SP", "REDG", "UTMALDG.2D", "UGETNEXTWORKID", "MUFU.TANH", "F2FP.", "SHFL.BFLY"),
     "attention": (
@@ -35,7 +36,7 @@ DIR_SASS_EXPECTATIONS: dict[str, tuple[str, ...]] = {
 
 ENGINE_TO_CSRC_DIRS: dict[str, tuple[str, ...]] = {
     "elem": ("core", "elementwise"),
-    "ce": ("elementwise",),
+    "ce": ("loss_ce",),
     "gemm": ("gemm",),
     "moe": ("moe",),
     "attn": ("attention",),

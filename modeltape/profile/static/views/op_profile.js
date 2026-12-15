@@ -9,7 +9,7 @@ import {
   phaseBadgeHtml,
   precisionBadgeHtml,
   spillBadgeHtml,
-} from './utils.js';
+} from './format.js';
 
 export function renderOpProfile(container, data) {
   const flatOps = data.flat_ops || [];

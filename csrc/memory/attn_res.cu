@@ -3,9 +3,9 @@
 // x: [T, D], bank: [T, M, D], w_q: [D] -> out: [T, D]
 #include <cuda_bf16.h>
 #include <stdint.h>
-#include "common/ptx_math.cuh"
-#include "common/ptx_mem.cuh"
-#include "common/ptx_quant.cuh"
+#include "common/ptx/ptx_math.cuh"
+#include "common/ptx/ptx_mem.cuh"
+#include "common/ptx/ptx_quant.cuh"
 #include "common/reduce.cuh"
 
 static constexpr int ATTNRES_MAX_K = 65;

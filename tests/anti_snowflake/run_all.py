@@ -10,14 +10,14 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tests.anti_snowflake.cases_attn import cliff_attn, stress_attn
-from tests.anti_snowflake.cases_elem import cliff_elem, stress_elem
-from tests.anti_snowflake.cases_gemm import cliff_gemm, stress_gemm
-from tests.anti_snowflake.cases_hf import stress_hf
-from tests.anti_snowflake.cases_linear import cliff_linear, stress_linear
-from tests.anti_snowflake.cases_memory import cliff_memory, stress_memory
-from tests.anti_snowflake.cases_moe import cliff_moe, stress_moe
-from tests.anti_snowflake.cases_optim import cliff_optim, stress_optim
+from tests.anti_snowflake.cases.attn import cliff_attn, stress_attn
+from tests.anti_snowflake.cases.elem import cliff_elem, stress_elem
+from tests.anti_snowflake.cases.gemm import cliff_gemm, stress_gemm
+from tests.anti_snowflake.cases.hf import stress_hf
+from tests.anti_snowflake.cases.linear import cliff_linear, stress_linear
+from tests.anti_snowflake.cases.memory import cliff_memory, stress_memory
+from tests.anti_snowflake.cases.moe import cliff_moe, stress_moe
+from tests.anti_snowflake.cases.optim import cliff_optim, stress_optim
 from tests.anti_snowflake.harness import RESULTS, audit_no_magic_shape_hardcoding
 
 ENGINE_MAP = {

@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, Literal
 
-from modeltape.data.pack_types import PackedDoc
-from modeltape.data.source_base import _RawChunk
+from modeltape.data.packing.pack_types import PackedDoc
+from modeltape.data.sources.source_base import _RawChunk
 from modeltape.data.tokenizer import _TokenizerAdapter
 
 

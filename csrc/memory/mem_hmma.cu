@@ -3,8 +3,8 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include "common/hmma_gemm.cuh"
-#include "common/ptx_mem.cuh"
-#include "common/ptx_quant.cuh"
+#include "common/ptx/ptx_mem.cuh"
+#include "common/ptx/ptx_quant.cuh"
 
 // Vectorized 256-bit FP32 -> BF16 cast (used for AttnRes/PLE/Engram sparse scatter buffers).
 extern "C" __global__ void mt_mem_cast_f32_to_bf16_vec(

@@ -4,9 +4,9 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include "common/hmma_gemm.cuh"
-#include "common/ptx_math.cuh"
-#include "common/ptx_mem.cuh"
-#include "common/ptx_quant.cuh"
+#include "common/ptx/ptx_math.cuh"
+#include "common/ptx/ptx_mem.cuh"
+#include "common/ptx/ptx_quant.cuh"
 
 __device__ __forceinline__ void ple_store_epilogue_pair(
     __nv_bfloat16* g_out, __nv_bfloat16* h_out, const __nv_bfloat16* ep,

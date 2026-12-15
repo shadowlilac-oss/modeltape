@@ -176,7 +176,7 @@ def quantize_moe_weights_into(
     x_sp, a_sp, do_sp, _, _ = _mode_flags(precision)
 
     # 1. On-GPU amax/outer scales for W1 & W2 -> scales[0..5]
-    fn_sw = ctx.get_csrc_fn("moe/quant_flat.cu", "mt_moe_compute_scales_w")
+    fn_sw = ctx.get_csrc_fn("moe/quant/quant_flat.cu", "mt_moe_compute_scales_w")
     drv.launch(
         fn_sw, (1, 1, 1), (256, 1, 1),
         [
@@ -188,7 +188,7 @@ def quantize_moe_weights_into(
 
     # 2. Dual-quant W1 (fuses w_gate + w_up -> interleaved [g, u] + zero-padding)
     fn_w1_name = "mt_moe_dual_quant_w1_d32" if x_sp else "mt_moe_dual_quant_w1_d16"
-    fn_w1 = ctx.get_csrc_fn("moe/quant_dual.cu", fn_w1_name)
+    fn_w1 = ctx.get_csrc_fn("moe/quant/quant_dual.cu", fn_w1_name)
     num_nt1 = N1_pad // 128
     num_kt1 = H_pad // 128
     drv.launch(
@@ -211,7 +211,7 @@ def quantize_moe_weights_into(
         fn_w2_name = "mt_moe_dual_quant_w2_d32_16"
     else:
         fn_w2_name = "mt_moe_dual_quant_w2_d16_16"
-    fn_w2 = ctx.get_csrc_fn("moe/quant_dual.cu", fn_w2_name)
+    fn_w2 = ctx.get_csrc_fn("moe/quant/quant_dual.cu", fn_w2_name)
     num_nt2 = H_pad // 128
     num_kt2 = I_pad // 128
     drv.launch(

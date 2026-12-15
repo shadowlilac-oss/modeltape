@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from modeltape import DistConfig, Model
-from modeltape.weights.safetensors_writer import ShardedSafeTensorsWriter
+from modeltape.weights.safetensors.writer import ShardedSafeTensorsWriter
 
 _E2M1_LUT: Any = None
 _E4M3_LUT: Any = None

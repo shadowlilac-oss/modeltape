@@ -9,11 +9,11 @@ from typing import TYPE_CHECKING
 from modeltape.ir.graph import nbytes as calc_nbytes, numel
 from modeltape.ir.ops import OpKind
 from modeltape.runtime.tensor import GpuTensor
-from modeltape.weights.expr import WeightExpr, _apply_gpu_ops, _estimate_ops_scratch_bytes
-from modeltape.weights.safetensors_slice import SafeTensorSlice
-from modeltape.weights.safetensors_utils import _convert_raw_bytes, dtype_bytes, evict_page_cache
-from modeltape.weights.specs import _Fp8Spec, _Mxfp4Spec, _Nvfp4Spec
-from modeltape.weights.staging import (
+from modeltape.weights.quant.expr import WeightExpr, _apply_gpu_ops, _estimate_ops_scratch_bytes
+from modeltape.weights.safetensors.slice import SafeTensorSlice
+from modeltape.weights.safetensors.codec import _convert_raw_bytes, dtype_bytes, evict_page_cache
+from modeltape.weights.quant.specs import _Fp8Spec, _Mxfp4Spec, _Nvfp4Spec
+from modeltape.weights.quant.staging import (
     _QUANT_DTYPES,
     _RAW_DTYPES,
     _align256,

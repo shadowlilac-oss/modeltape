@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from modeltape.runtime.tensor import GpuTensor
-from modeltape.weights.safetensors_reader import SafeTensors
-from modeltape.weights.safetensors_utils import MT_TO_ST_DTYPE, _fsync_and_replace
-from modeltape.weights.safetensors_writer import ShardedSafeTensorsWriter
-from modeltape.weights.staging import (
+from modeltape.weights.safetensors.reader import SafeTensors
+from modeltape.weights.safetensors.codec import MT_TO_ST_DTYPE, _fsync_and_replace
+from modeltape.weights.safetensors.writer import ShardedSafeTensorsWriter
+from modeltape.weights.quant.staging import (
     _CACHE_FORMAT_VERSION,
     _QUANT_DTYPES,
     _iter_gpu_chunks,

@@ -2,8 +2,8 @@
 // Strictly 0 register spills, 256-bit streaming LDG, SHFL.BFLY block_reduce_sum_256 (reuses csrc/common/).
 #include <cuda_bf16.h>
 #include <stdint.h>
-#include "common/ptx_mem.cuh"
-#include "common/ptx_quant.cuh"
+#include "common/ptx/ptx_mem.cuh"
+#include "common/ptx/ptx_quant.cuh"
 #include "common/reduce.cuh"
 
 // ============================================================================

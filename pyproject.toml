@@ -15,7 +15,7 @@ cuda = ["cuda-python>=12.6"]
 tensorboard = ["tensorboard>=2.14", "werkzeug>=2.3"]
 
 [project.entry-points."tensorboard_plugins"]
-modeltape_xprof = "modeltape.profile.tb_plugin:ModelTapeXProfPluginLoader"
+modeltape_xprof = "modeltape.profile.server.tb_plugin:ModelTapeXProfPluginLoader"
 
 [tool.setuptools.packages.find]
 include = ["modeltape*"]

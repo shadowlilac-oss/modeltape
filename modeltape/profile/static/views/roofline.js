@@ -11,7 +11,7 @@ import {
   precisionBadgeHtml,
   showTooltip,
   spillBadgeHtml,
-} from './utils.js';
+} from './format.js';
 
 export function renderRoofline(container, data) {
   const allPoints = data.points || [];

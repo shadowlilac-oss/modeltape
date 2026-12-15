@@ -7,8 +7,8 @@ from modeltape.ir.ops import OpKind
 from modeltape.ops._ctx import ExecContext
 
 from .config import OP_BWD_SPARSE_INDEX_KL, OP_SPARSE_INDEX_KL
-from .prepare_attn import prepare_attn_bwd, prepare_attn_fwd
-from .prepare_idx import prepare_bwd_sparse_index_kl, prepare_sparse_index, prepare_sparse_index_kl
+from .attn.prepare_attn import prepare_attn_bwd, prepare_attn_fwd
+from .indexer.prepare_idx import prepare_bwd_sparse_index_kl, prepare_sparse_index, prepare_sparse_index_kl
 
 
 def prepare_attention(ctx: ExecContext, node: Node) -> None:

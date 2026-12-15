@@ -1,15 +1,15 @@
 """Zero-PyTorch GB10 streaming DataLoader and padding-free bin-packer for modeltape."""
 
-from modeltape.data.bin_dataset import PreTokenizedBinDataset
+from modeltape.data.sources.bin_dataset import PreTokenizedBinDataset
 from modeltape.data.loader import PackedDataLoader
-from modeltape.data.pack_types import (
+from modeltape.data.packing.pack_types import (
     IGNORE_INDEX,
     PackedBatch,
     PackedDoc,
     PackerSnapshot,
     PackerStats,
 )
-from modeltape.data.packer import StreamingBinPacker
+from modeltape.data.packing.packer import StreamingBinPacker
 
 __all__ = [
     "IGNORE_INDEX",

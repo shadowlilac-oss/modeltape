@@ -25,6 +25,7 @@ from modeltape.train.schedule import (
     WSDSchedule,
     schedule_from_state_dict,
 )
+from tests._dummy_models import DUMMY_DENSE_GQA
 
 
 def _cosine_sim(a, b) -> float:
@@ -42,7 +43,7 @@ def _cosine_sim(a, b) -> float:
 def test_0_zero_forbidden_imports() -> None:
     forbidden = {"torch", "tensorflow", "google", "jax", "flax"}
     train_dir = ROOT / "modeltape" / "train"
-    py_files = sorted(train_dir.glob("*.py"))
+    py_files = sorted(train_dir.rglob("*.py"))
     assert len(py_files) >= 10, f"Expected decomposed train modules, found {[p.name for p in py_files]}"
     for pf in py_files:
         tree = ast.parse(pf.read_text(encoding="utf-8"), filename=str(pf))
@@ -204,7 +205,7 @@ def test_2_grad_accum_clip_and_nan_guard() -> None:
     )
 
     T, V, D, H, H_kv, Dh, F_dim, L = 32, 64, 64, 4, 2, 16, 128, 2
-    model = Model(ROOT / "models" / "llama3_8b.tape", cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=101)
+    model = Model.from_source(DUMMY_DENSE_GQA, cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=101)
     rng = np.random.default_rng(2026)
 
     K = 4
@@ -301,7 +302,7 @@ def test_4_param_groups_and_freezing() -> None:
     }
 
     for opt_cls in (QSOAP, QAdafactor):
-        model = Model(ROOT / "models" / "llama3_8b.tape", cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=77)
+        model = Model.from_source(DUMMY_DENSE_GQA, cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=77)
         groups = build_param_groups(
             model,
             lr=1e-3,
@@ -340,8 +341,8 @@ def test_4_param_groups_and_freezing() -> None:
         opt.close()
         model.close()
 
-    m_a = Model(ROOT / "models" / "llama3_8b.tape", cudagraph=True, L=1, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=55)
-    m_b = Model(ROOT / "models" / "llama3_8b.tape", cudagraph=True, L=1, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=55)
+    m_a = Model.from_source(DUMMY_DENSE_GQA, cudagraph=True, L=1, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=55)
+    m_b = Model.from_source(DUMMY_DENSE_GQA, cudagraph=True, L=1, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=55)
     opt_a = QSOAP(m_a.params(), lr=1e-3, wd=0.01, master_dtype="fp4", seed=4242)
     opt_b = QSOAP(m_b.params(), lr=1e-3, wd=0.01, master_dtype="fp4", seed=4242)
     groups_b = build_param_groups(m_b, lr=1e-3, wd=0.01, no_decay_1d=False, no_decay_embed=False)

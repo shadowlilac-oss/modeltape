@@ -15,9 +15,9 @@ from modeltape.weights.cache import (
     try_load_from_cache,
     write_cache_atomic,
 )
-from modeltape.weights.calib import _CalibStreamer, _normalize_calib_batches
-from modeltape.weights.expr import WeightExpr
-from modeltape.weights.kernels import _WeightQuantKernels
+from modeltape.weights.quant.calib import _CalibStreamer, _normalize_calib_batches
+from modeltape.weights.quant.expr import WeightExpr
+from modeltape.weights.quant.kernels import _WeightQuantKernels
 from modeltape.weights.loader_ops import load_concat_param, load_param, load_slice_param
 from modeltape.weights.loader_stage import (
     alloc_raw_dst,
@@ -27,10 +27,10 @@ from modeltape.weights.loader_stage import (
     stage_expr_to_gpu,
     store_staged_into_dst,
 )
-from modeltape.weights.safetensors_reader import SafeTensors
-from modeltape.weights.safetensors_slice import SafeTensorSlice
-from modeltape.weights.specs import _infer_fp8_spec, _infer_mxfp4_spec, _infer_nvfp4_spec
-from modeltape.weights.staging import _ALL_TARGET_DTYPES, _GpuStagingBuffer
+from modeltape.weights.safetensors.reader import SafeTensors
+from modeltape.weights.safetensors.slice import SafeTensorSlice
+from modeltape.weights.quant.specs import _infer_fp8_spec, _infer_mxfp4_spec, _infer_nvfp4_spec
+from modeltape.weights.quant.staging import _ALL_TARGET_DTYPES, _GpuStagingBuffer
 
 if TYPE_CHECKING:
     from modeltape.runtime.model import Model
@@ -40,7 +40,7 @@ class WeightLoader:
     """Context manager for streaming HF `.safetensors` weights straight into ModelTape GPU params.
 
     Usage:
-        model = Model("./models/llama3_8b.tape", T=4096, init=False)
+        model = Model("./my_model.tape", T=4096, init=False)
         hf = SafeTensors("/path/to/hf_ckpt")
         with model.weight_loader(hf, default_dtype="fp4", quant="auto", calib=calib_toks, cache="/nvme/qcache") as wl:
             if not wl.cached:

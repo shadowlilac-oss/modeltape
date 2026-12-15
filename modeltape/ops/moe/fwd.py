@@ -51,25 +51,25 @@ def _launch_moe_aux_loss(
         tok_doc = ctx.get_aux(oid, "aux_tok_doc")
         doc_f = ctx.get_aux(oid, "aux_doc_f")
         drv.memset_async(doc_f.ptr, 0, doc_f.nbytes, stream)
-        fn_si = ctx.get_csrc_fn("moe/aux_loss.cu", "mt_moe_aux_seq_init")
+        fn_si = ctx.get_csrc_fn("moe/routing/aux_loss.cu", "mt_moe_aux_seq_init")
         drv.launch(
             fn_si, (1, 1, 1), (256, 1, 1),
             [c_ptr(cu_seqlens.ptr), c_ptr(doc_len.ptr), c_ptr(tok_doc.ptr), c_i32(T), c_i32(max_docs)],
             stream,
         )
-        fn_sa = ctx.get_csrc_fn("moe/aux_loss.cu", "mt_moe_aux_seq_accum")
+        fn_sa = ctx.get_csrc_fn("moe/routing/aux_loss.cu", "mt_moe_aux_seq_accum")
         drv.launch(
             fn_sa, (cdiv(TK, 256), 1, 1), (256, 1, 1),
             [c_ptr(topk_idx.ptr), c_ptr(tok_doc.ptr), c_ptr(doc_f.ptr), c_i32(TK), c_i32(K), c_i32(E)],
             stream,
         )
-        fn_ss = ctx.get_csrc_fn("moe/aux_loss.cu", "mt_moe_aux_seq_scale")
+        fn_ss = ctx.get_csrc_fn("moe/routing/aux_loss.cu", "mt_moe_aux_seq_scale")
         drv.launch(
             fn_ss, (cdiv(max_docs * E, 256), 1, 1), (256, 1, 1),
             [c_ptr(doc_f.ptr), c_ptr(doc_len.ptr), c_i32(max_docs), c_i32(E), c_i32(K)],
             stream,
         )
-        fn_lb = ctx.get_csrc_fn("moe/aux_loss.cu", "mt_moe_aux_lb_reduce")
+        fn_lb = ctx.get_csrc_fn("moe/routing/aux_loss.cu", "mt_moe_aux_lb_reduce")
         drv.launch(
             fn_lb, (cdiv(T, 8), 1, 1), (256, 1, 1),
             [
@@ -81,7 +81,7 @@ def _launch_moe_aux_loss(
         return
 
     aux_f_e = ctx.get_aux(oid, "aux_f_e")
-    fn_fe = ctx.get_csrc_fn("moe/aux_loss.cu", "mt_moe_aux_make_f_e")
+    fn_fe = ctx.get_csrc_fn("moe/routing/aux_loss.cu", "mt_moe_aux_make_f_e")
     drv.launch(
         fn_fe, (cdiv(E, 256), 1, 1), (256, 1, 1),
         [c_ptr(expert_counts.ptr), c_ptr(aux_f_e.ptr), c_i32(E), c_i32(TK)],
@@ -89,7 +89,7 @@ def _launch_moe_aux_loss(
     )
     if aux_mode == "global":
         ctx.transport.all_reduce(aux_f_e.ptr, aux_f_e.ptr, E, "f32", stream, op="avg")
-    fn_lb = ctx.get_csrc_fn("moe/aux_loss.cu", "mt_moe_aux_lb_reduce")
+    fn_lb = ctx.get_csrc_fn("moe/routing/aux_loss.cu", "mt_moe_aux_lb_reduce")
     drv.launch(
         fn_lb, (cdiv(T, 8), 1, 1), (256, 1, 1),
         [
@@ -194,7 +194,7 @@ def launch_moe_fwd(
         drv.memset_async(outs[2].ptr, 0, outs[2].nbytes, stream)
         lse_ptr = ctx.get_aux(oid, "router_lse").ptr
         rz_ptr = outs[2].ptr
-    fn_rt = ctx.get_csrc_fn("moe/router.cu", "mt_moe_router_topk_fwd")
+    fn_rt = ctx.get_csrc_fn("moe/routing/router.cu", "mt_moe_router_topk_fwd")
     drv.launch(
         fn_rt, (cdiv(T, 8), 1, 1), (256, 1, 1),
         [
@@ -212,7 +212,7 @@ def launch_moe_fwd(
     # 2. Zero-sync GPU routing plan (count -> optional aux lb_loss -> longest-first meta -> scatter)
     drv.memset_async(expert_counts.ptr, 0, expert_counts.nbytes, stream)
     drv.memset_async(expert_cursor.ptr, 0, expert_cursor.nbytes, stream)
-    fn_cnt = ctx.get_csrc_fn("moe/plan_scatter.cu", "mt_moe_count_experts")
+    fn_cnt = ctx.get_csrc_fn("moe/routing/plan_scatter.cu", "mt_moe_count_experts")
     drv.launch(fn_cnt, (cdiv(TK, 256), 1, 1), (256, 1, 1), [c_ptr(topk_idx.ptr), c_ptr(expert_counts.ptr), c_i32(TK)], stream)
 
     if return_aux:
@@ -221,7 +221,7 @@ def launch_moe_fwd(
             outs[1], T, E, K, TK, routing_mode, stream,
         )
 
-    fn_meta = ctx.get_csrc_fn("moe/plan_scatter.cu", "mt_moe_build_plan_meta")
+    fn_meta = ctx.get_csrc_fn("moe/routing/plan_scatter.cu", "mt_moe_build_plan_meta")
     drv.launch(
         fn_meta, (1, 1, 1), (256, 1, 1),
         [
@@ -236,7 +236,7 @@ def launch_moe_fwd(
         stream,
     )
 
-    fn_sc = ctx.get_csrc_fn("moe/plan_scatter.cu", "mt_moe_scatter_sorted")
+    fn_sc = ctx.get_csrc_fn("moe/routing/plan_scatter.cu", "mt_moe_scatter_sorted")
     drv.launch(
         fn_sc, (cdiv(TK, 256), 1, 1), (256, 1, 1),
         [
@@ -248,10 +248,10 @@ def launch_moe_fwd(
     )
 
     # 3. On-GPU X amax/scales + Coalesced Flat Quant X -> L2-resident NVFP4 / 4:8-Sparse
-    fn_sx = ctx.get_csrc_fn("moe/quant_flat.cu", "mt_moe_compute_scales_x")
+    fn_sx = ctx.get_csrc_fn("moe/quant/quant_flat.cu", "mt_moe_compute_scales_x")
     drv.launch(fn_sx, (1, 1, 1), (256, 1, 1), [c_ptr(x.ptr), c_ptr(scales.ptr), c_i64(T * D)], stream)
 
-    fn_fq = ctx.get_csrc_fn("moe/quant_flat.cu", "mt_moe_flat_quant_sp48" if x_sp else "mt_moe_flat_quant_dense")
+    fn_fq = ctx.get_csrc_fn("moe/quant/quant_flat.cu", "mt_moe_flat_quant_sp48" if x_sp else "mt_moe_flat_quant_dense")
     total16 = T * (H_pad // 16)
     drv.launch(
         fn_fq, (cdiv(total16, 256), 1, 1), (256, 1, 1),
@@ -272,7 +272,7 @@ def launch_moe_fwd(
         CU_TENSOR_MAP_SWIZZLE_128B if x_sp else CU_TENSOR_MAP_SWIZZLE_64B,
     )
     fn_up_name = "mt_moe_up_s_s" if x_sp else ("mt_moe_up_d_s" if a_sp else "mt_moe_up_d_d")
-    fn_up = ctx.get_csrc_fn("moe/up_glu.cu", fn_up_name)
+    fn_up = ctx.get_csrc_fn("moe/kernels/up_glu.cu", fn_up_name)
     drv.launch(
         fn_up, (max_m_tiles * (N1_pad // 128), 1, 1), (384, 1, 1),
         [
@@ -299,7 +299,7 @@ def launch_moe_fwd(
         128 if a_sp else 64, 128,
         CU_TENSOR_MAP_SWIZZLE_128B if a_sp else CU_TENSOR_MAP_SWIZZLE_64B,
     )
-    fn_down = ctx.get_csrc_fn("moe/down_dx.cu", "mt_moe_down_dx_s" if a_sp else "mt_moe_down_dx_d")
+    fn_down = ctx.get_csrc_fn("moe/kernels/down_dx.cu", "mt_moe_down_dx_s" if a_sp else "mt_moe_down_dx_d")
     swz_n = _choose_redg_swz_n(T, H_pad)
     drv.launch(
         fn_down, (max_m_tiles * (H_pad // 128), 1, 1), (384, 1, 1),

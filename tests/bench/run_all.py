@@ -16,16 +16,16 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tests.bench.attn import bench_attn
+from tests.bench.engines.attn import bench_attn
 from tests.bench.audit import audit_csrc_sass, audit_zero_torch_imports
-from tests.bench.ce import bench_ce
-from tests.bench.elem import bench_elem
-from tests.bench.gemm import bench_gemm
-from tests.bench.indexer import bench_indexer
-from tests.bench.linear import bench_linear
-from tests.bench.memory import bench_memory
-from tests.bench.moe import bench_moe
-from tests.bench.optim import bench_optim
+from tests.bench.engines.ce import bench_ce
+from tests.bench.engines.elem import bench_elem
+from tests.bench.engines.gemm import bench_gemm
+from tests.bench.engines.indexer import bench_indexer
+from tests.bench.engines.linear import bench_linear
+from tests.bench.engines.memory import bench_memory
+from tests.bench.engines.moe import bench_moe
+from tests.bench.engines.optim import bench_optim
 from tests.bench.runner import ALL_ROWS, BenchRow, print_summary_table, record_row
 
 ENGINE_DISPATCH: dict[str, Callable[[Path, bool], None]] = {

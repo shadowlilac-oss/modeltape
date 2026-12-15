@@ -12,7 +12,7 @@ import {
   precLabel,
   showTooltip,
   spillBadgeHtml,
-} from './utils.js';
+} from './format.js';
 
 export function renderOverview(container, data, { onSelectTool, onSelectStep }) {
   const kpis = data.kpis || {};

@@ -79,7 +79,7 @@ def _launch_moe_wgrads(
     slabs_w2 = max_k256 if a_col_sp else max_m_tiles
 
     # Gather-Col Quantize X_col (for dW1) & dO_col (for dW2, with SR)
-    fn_gx = ctx.get_csrc_fn("moe/quant_dual.cu", "mt_moe_gather_col_256" if dh_sp else "mt_moe_gather_col_128")
+    fn_gx = ctx.get_csrc_fn("moe/quant/quant_dual.cu", "mt_moe_gather_col_256" if dh_sp else "mt_moe_gather_col_128")
     drv.launch(
         fn_gx, (slabs_w1, H_pad // 64, 1), (256, 1, 1),
         [
@@ -93,7 +93,7 @@ def _launch_moe_wgrads(
         stream,
     )
 
-    fn_gdo = ctx.get_csrc_fn("moe/quant_dual.cu", "mt_moe_gather_col_256" if a_col_sp else "mt_moe_gather_col_128")
+    fn_gdo = ctx.get_csrc_fn("moe/quant/quant_dual.cu", "mt_moe_gather_col_256" if a_col_sp else "mt_moe_gather_col_128")
     drv.launch(
         fn_gdo, (slabs_w2, H_pad // 64, 1), (256, 1, 1),
         [
@@ -114,7 +114,7 @@ def _launch_moe_wgrads(
         128 if a_col_sp else 64, 128,
         CU_TENSOR_MAP_SWIZZLE_128B if a_col_sp else CU_TENSOR_MAP_SWIZZLE_64B,
     )
-    fn_dw2 = ctx.get_csrc_fn("moe/wgrad.cu", "mt_moe_wgrad_s_w2" if a_col_sp else "mt_moe_wgrad_d_w2")
+    fn_dw2 = ctx.get_csrc_fn("moe/kernels/wgrad.cu", "mt_moe_wgrad_s_w2" if a_col_sp else "mt_moe_wgrad_d_w2")
     drv.launch(
         fn_dw2, (E * (I_pad // 128) * (H_pad // 128), 1, 1), (384, 1, 1),
         [
@@ -138,7 +138,7 @@ def _launch_moe_wgrads(
         128 if dh_sp else 64, 128,
         CU_TENSOR_MAP_SWIZZLE_128B if dh_sp else CU_TENSOR_MAP_SWIZZLE_64B,
     )
-    fn_dw1 = ctx.get_csrc_fn("moe/wgrad.cu", "mt_moe_wgrad_s_w1" if dh_sp else "mt_moe_wgrad_d_w1")
+    fn_dw1 = ctx.get_csrc_fn("moe/kernels/wgrad.cu", "mt_moe_wgrad_s_w1" if dh_sp else "mt_moe_wgrad_d_w1")
     drv.launch(
         fn_dw1, (E * (N1_pad // 128) * (H_pad // 128), 1, 1), (384, 1, 1),
         [
@@ -203,7 +203,7 @@ def _launch_moe_router_bwd(
             doc_len_ptr = ctx.get_aux(oid, "aux_doc_len").ptr
         elif (oid, "aux_f_e") in ctx.aux:
             f_table_ptr = ctx.get_aux(oid, "aux_f_e").ptr
-    fn_rb = ctx.get_csrc_fn("moe/router.cu", "mt_moe_router_bwd_logits")
+    fn_rb = ctx.get_csrc_fn("moe/routing/router.cu", "mt_moe_router_bwd_logits")
     drv.launch(
         fn_rb, (cdiv(T, 8), 1, 1), (256, 1, 1),
         [
@@ -223,7 +223,7 @@ def _launch_moe_router_bwd(
 
     if has_dx_grad:
         launch_gemm_bf16_hmma(ctx, d_logits.ptr, w_router.ptr, dx_router.ptr, T, D, E, 1, stream)
-        fn_add = ctx.get_csrc_fn("moe/router.cu", "mt_add_bf16_inplace_256")
+        fn_add = ctx.get_csrc_fn("moe/routing/router.cu", "mt_add_bf16_inplace_256")
         n_el = T * D
         drv.launch(
             fn_add, (cdiv(cdiv(n_el, 16), 256), 1, 1), (256, 1, 1),
@@ -236,7 +236,7 @@ def _launch_moe_router_bwd(
         expert_counts = ctx.get_aux(oid, "expert_counts")
         use_global_f = 1 if (return_aux and aux_mode == "global" and (oid, "aux_f_e") in ctx.aux) else 0
         f_e_ptr = ctx.get_aux(oid, "aux_f_e").ptr if use_global_f else 0
-        fn_ub = ctx.get_csrc_fn("moe/aux_loss.cu", "mt_moe_update_router_bias")
+        fn_ub = ctx.get_csrc_fn("moe/routing/aux_loss.cu", "mt_moe_update_router_bias")
         drv.launch(
             fn_ub, (cdiv(E, 256), 1, 1), (256, 1, 1),
             [
@@ -327,14 +327,14 @@ def launch_moe_bwd(
     grad_wd = grad_map.get(4) or ctx.get_scratch(node.id, "sink_dwd")
 
     # 1. On-GPU backward scales + Coalesced Flat Quant dO (with unbiased E2M1 SR)
-    fn_sb = ctx.get_csrc_fn("moe/quant_flat.cu", "mt_moe_compute_scales_bwd")
+    fn_sb = ctx.get_csrc_fn("moe/quant/quant_flat.cu", "mt_moe_compute_scales_bwd")
     drv.launch(
         fn_sb, (1, 1, 1), (256, 1, 1),
         [c_ptr(dO.ptr), c_ptr(fwd_scales.ptr), c_ptr(bwd_scales.ptr), c_i64(T * D), c_i32(K)],
         stream,
     )
 
-    fn_fq_do = ctx.get_csrc_fn("moe/quant_flat.cu", "mt_moe_flat_quant_sp48" if do_sp else "mt_moe_flat_quant_dense")
+    fn_fq_do = ctx.get_csrc_fn("moe/quant/quant_flat.cu", "mt_moe_flat_quant_sp48" if do_sp else "mt_moe_flat_quant_dense")
     total16 = T * (H_pad // 16)
     drv.launch(
         fn_fq_do, (cdiv(total16, 256), 1, 1), (256, 1, 1),
@@ -354,7 +354,7 @@ def launch_moe_bwd(
         CU_TENSOR_MAP_SWIZZLE_128B if do_sp else CU_TENSOR_MAP_SWIZZLE_64B,
     )
     fn_bdh_name = "mt_moe_bwd_dh_sss" if do_sp else ("mt_moe_bwd_dh_dds" if a_col_sp else "mt_moe_bwd_dh_ddd")
-    fn_bdh = ctx.get_csrc_fn("moe/bwd_dh.cu", fn_bdh_name)
+    fn_bdh = ctx.get_csrc_fn("moe/kernels/bwd_dh.cu", fn_bdh_name)
     drv.launch(
         fn_bdh, (max_m_tiles * (I_pad // 128), 1, 1), (384, 1, 1),
         [
@@ -386,7 +386,7 @@ def launch_moe_bwd(
         128 if dh_sp else 64, 128,
         CU_TENSOR_MAP_SWIZZLE_128B if dh_sp else CU_TENSOR_MAP_SWIZZLE_64B,
     )
-    fn_dx = ctx.get_csrc_fn("moe/down_dx.cu", "mt_moe_down_dx_s" if dh_sp else "mt_moe_down_dx_d")
+    fn_dx = ctx.get_csrc_fn("moe/kernels/down_dx.cu", "mt_moe_down_dx_s" if dh_sp else "mt_moe_down_dx_d")
     swz_n = _choose_redg_swz_n(T, H_pad)
     drv.launch(
         fn_dx, (max_m_tiles * (H_pad // 128), 1, 1), (384, 1, 1),

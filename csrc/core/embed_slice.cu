@@ -2,8 +2,8 @@
 // Strictly 0 register spills, 256-bit streaming LDG/STG, REDG.E.ADD.F32x4 (reuses csrc/common/).
 #include <cuda_bf16.h>
 #include <stdint.h>
-#include "common/ptx_mem.cuh"
-#include "common/ptx_quant.cuh"
+#include "common/ptx/ptx_mem.cuh"
+#include "common/ptx/ptx_quant.cuh"
 
 // ============================================================================
 // Embedding Lookup (256-bit / 128-bit streaming + clean arbitrary-D tail, masked tok < 0 -> 0)

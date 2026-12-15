@@ -1,6 +1,6 @@
 /* Tab 7: Input Pipeline Analyzer — modeltape.data Packing, Grace 20-Core Tokenization & Ring-Buffer Telemetry */
 
-import { escHtml, fmtBytes, fmtMs, fmtNum, getThemeColors, hideTooltip, showTooltip } from './utils.js';
+import { escHtml, fmtBytes, fmtMs, fmtNum, getThemeColors, hideTooltip, showTooltip } from './format.js';
 
 export function renderInputPipeline(container, data) {
   const perStep = data.per_step || [];

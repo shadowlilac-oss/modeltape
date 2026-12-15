@@ -34,6 +34,8 @@ PY_CLASS_CAP = 420
 CU_MAX_KERNELS_FAIL = 18
 CU_MAX_KERNELS_WARN = 16
 CU_KERNEL_LINE_CAP = 450
+MAX_FILES_PER_DIR = 10
+FORBIDDEN_DUMPSTER_DIRS = frozenset({"utils", "util", "helpers", "misc", "stuff", "extras"})
 
 FORBIDDEN_LEGACY_FILES = (
     "csrc/attention/attn_flex.cu",
@@ -259,7 +261,7 @@ def gate2_legacy_monoliths(scopes: list[str] | None, findings: list[Finding]) ->
         if (REPO_ROOT / flat_rel).exists():
             findings.append(Finding("G2", "FAIL", flat_rel, 1, f"flat monolith still exists; replace with {pkg_rel}/"))
         pkg_dir = REPO_ROOT / pkg_rel
-        py_files = list(pkg_dir.glob("*.py")) if pkg_dir.is_dir() else []
+        py_files = list(pkg_dir.rglob("*.py")) if pkg_dir.is_dir() else []
         if not (pkg_dir / "__init__.py").is_file() or len(py_files) < 2:
             findings.append(Finding("G2", "FAIL", pkg_rel, 1, f"missing focused package ({len(py_files)} .py files, need >=2)"))
 
@@ -365,6 +367,29 @@ def gate5_deps_and_cache(files: list[Path], scopes: list[str] | None, findings: 
         findings.append(Finding("G5", "FAIL", cache_rel, 1, f"nvcc_cache check failed: {exc}"))
 
 
+def gate6_folder_hygiene(files: list[Path], findings: list[Finding]) -> None:
+    if (REPO_ROOT / "models").exists():
+        findings.append(Finding("G6", "FAIL", "models", 1, "hardcoded models/ folder must stay external to this repo"))
+    by_dir: dict[str, int] = defaultdict(int)
+    seen_dirs: set[str] = set()
+    for p in files:
+        if p.suffix == ".tape":
+            findings.append(Finding("G6", "FAIL", p.relative_to(REPO_ROOT).as_posix(), 1, "shipped .tape model file must live outside repo"))
+        parent = p.parent.relative_to(REPO_ROOT).as_posix()
+        by_dir[parent] += 1
+        cur = p.parent
+        while cur != REPO_ROOT:
+            drel = cur.relative_to(REPO_ROOT).as_posix()
+            if drel not in seen_dirs:
+                seen_dirs.add(drel)
+                if cur.name.lower() in FORBIDDEN_DUMPSTER_DIRS:
+                    findings.append(Finding("G6", "FAIL", drel, 1, f"forbidden generic dumpster folder `{cur.name}`"))
+            cur = cur.parent
+    for drel, count in sorted(by_dir.items()):
+        if count > MAX_FILES_PER_DIR:
+            findings.append(Finding("G6", "FAIL", drel, 1, f"{count} flat files > {MAX_FILES_PER_DIR} max/folder (add subfolders)"))
+
+
 def run_audit(scopes: list[str] | None = None) -> tuple[list[Finding], dict[str, tuple[int, str]]]:
     findings: list[Finding] = []
     max_by_cat: dict[str, tuple[int, str]] = {}
@@ -379,6 +404,7 @@ def run_audit(scopes: list[str] | None = None) -> tuple[list[Finding], dict[str,
     gate3_cuda_ptx_hygiene(files, findings)
     gate4_size_and_srp(files, findings)
     gate5_deps_and_cache(files, norm_scopes, findings)
+    gate6_folder_hygiene(files, findings)
     return findings, max_by_cat
 
 
@@ -397,7 +423,7 @@ def format_report(findings: list[Finding], max_by_cat: dict[str, tuple[int, str]
     by_gate: dict[str, list[Finding]] = defaultdict(list)
     for f in findings:
         by_gate[f.gate].append(f)
-    for gate in ("CLI", "G1", "G2", "G3", "G4", "G5"):
+    for gate in ("CLI", "G1", "G2", "G3", "G4", "G5", "G6"):
         glist = by_gate.get(gate, [])
         if glist:
             lines.append(f"\n[{gate}] ({len(glist)} items):")

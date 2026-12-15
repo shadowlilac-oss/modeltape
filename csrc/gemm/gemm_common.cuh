@@ -4,12 +4,12 @@
 
 #include <cuda_bf16.h>
 #include <stdint.h>
-#include "common/ptx_barrier.cuh"
-#include "common/ptx_mem.cuh"
-#include "common/ptx_mma.cuh"
-#include "common/ptx_prune.cuh"
-#include "common/ptx_quant.cuh"
-#include "common/ptx_tma.cuh"
+#include "common/ptx/ptx_barrier.cuh"
+#include "common/ptx/ptx_mem.cuh"
+#include "common/ptx/ptx_mma.cuh"
+#include "common/ptx/ptx_prune.cuh"
+#include "common/ptx/ptx_quant.cuh"
+#include "common/ptx/ptx_tma.cuh"
 #include "common/reduce.cuh"
 #include "common/swizzle.cuh"
 

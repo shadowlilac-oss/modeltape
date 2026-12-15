@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from modeltape.data.pack_types import PackedDoc
+from modeltape.data.packing.pack_types import PackedDoc
 
 
 class _TokenizerAdapter:
