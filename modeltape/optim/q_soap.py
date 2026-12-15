@@ -193,7 +193,7 @@ class QSOAP(Optimizer):
         self._state: dict[int, _SoapState] = {}
         self._stat_pools: dict[int, GpuTensor] = {}
         self._q_pools: dict[int, GpuTensor] = {}
-        self._pool_is_identity: dict[int, bool] = {}
+        self._pool_param_ids: dict[int, set[int]] = {}
         self._shape_batches: list[SoapShapeBatch] = []
         self._batched_param_ids: set[int] = set()
 
@@ -226,7 +226,7 @@ class QSOAP(Optimizer):
             )
             self._stat_pools[B] = stat_pool
             self._q_pools[B] = q_pool
-            self._pool_is_identity[B] = True
+            self._pool_param_ids[B] = set()
             pool_cursors[B] = 0
             chunk = min(total_nb, _qr_chunk_blocks(B))
             max_qr_elems = max(max_qr_elems, chunk * B * B)
@@ -251,12 +251,14 @@ class QSOAP(Optimizer):
                     L_stat = GpuTensor(ptr=self._stat_pools[bm].ptr + byte_off, shape=(nb_l, bm, bm), dtype="bf16", owns_memory=False)
                     Q_L = GpuTensor(ptr=self._q_pools[bm].ptr + byte_off, shape=(nb_l, bm, bm), dtype="bf16", owns_memory=False)
                     pool_cursors[bm] = cur + nb_l
+                    self._pool_param_ids[bm].add(id(p))
                 if use_right:
                     cur = pool_cursors[bn]
                     byte_off = cur * bn * bn * 2
                     R_stat = GpuTensor(ptr=self._stat_pools[bn].ptr + byte_off, shape=(nb_r, bn, bn), dtype="bf16", owns_memory=False)
                     Q_R = GpuTensor(ptr=self._q_pools[bn].ptr + byte_off, shape=(nb_r, bn, bn), dtype="bf16", owns_memory=False)
                     pool_cursors[bn] = cur + nb_r
+                    self._pool_param_ids[bn].add(id(p))
 
                 self._state[id(p)] = _SoapState(
                     idx=idx, use_soap=True, master_mode=p_mode, adopted_master=adopted,
@@ -357,8 +359,14 @@ class QSOAP(Optimizer):
             "diag": {},
         }
 
-        batch_ready: list[bool] = [b.sync_grad_ptrs(self.drv) for b in self._shape_batches]
-        has_ready_batch = any(batch_ready)
+        active_ids = {id(p) for p in self.params}
+        batch_plan: list[tuple[SoapShapeBatch, list[GpuTensor], bool]] = []
+        for b in self._shape_batches:
+            active_ps = [p for p in b.params if id(p) in active_ids]
+            ready = (len(active_ps) == len(b.params)) and b.sync_grad_ptrs(self.drv)
+            batch_plan.append((b, active_ps, ready))
+
+        has_ready_batch = any(ready for _, _, ready in batch_plan)
         if has_ready_batch:
             fn_gl_b = self._fn(SOAP_FUSED_BATCH_CU, "mt_soap_gram_left_ema_batched_hmma")
             fn_gr_b = self._fn(SOAP_FUSED_BATCH_CU, "mt_soap_gram_right_ema_batched_hmma")
@@ -367,16 +375,18 @@ class QSOAP(Optimizer):
             fn_rr_bl4 = self._fn(SOAP_FUSED_BATCH_CU, "mt_soap_rot_right_n_bl4_batched_hmma")
             fns_rr_eco: dict[int, ctypes.c_void_p] = {}
 
-        # On refresh steps, run all Gram EMAs first (batched symmetric upper-tri where available), then bulk QR.
+        # On refresh steps, run Gram EMAs and QR refresh strictly for pools/params active in `self.params`.
         if refresh_q and self._stat_pools:
-            for batch, ready in zip(self._shape_batches, batch_ready):
+            for batch, active_ps, ready in batch_plan:
+                if not active_ps:
+                    continue
                 if ready:
                     launch_batch_gram_ema(
                         self.drv, self.stream, batch, 0, len(batch.params),
                         self.shampoo_beta, fn_gl_b, fn_gr_b,
                     )
                 else:
-                    for p in batch.params:
+                    for p in active_ps:
                         if p.grad is not None:
                             self._launch_gram_ema(self._state[id(p)], p.grad.ptr, fns["gl"], fns["gr"])
             for p in self.params:
@@ -385,14 +395,38 @@ class QSOAP(Optimizer):
                 st = self._state[id(p)]
                 if st.use_soap and (st.use_left or st.use_right):
                     self._launch_gram_ema(st, p.grad.ptr, fns["gl"], fns["gr"])
+            refreshed_states: list[_SoapState] = []
             for B, stat_pool in self._stat_pools.items():
+                pool_pids = self._pool_param_ids[B]
+                if active_ids.isdisjoint(pool_pids):
+                    continue
                 q_pool = self._q_pools[B]
-                n_qr = 2 if self._pool_is_identity[B] else 1
-                self._refresh_eigenbasis_gpu(stat_pool.ptr, q_pool.ptr, stat_pool.shape[0], B, n_qr)
-                self._pool_is_identity[B] = False
+                if pool_pids.issubset(active_ids):
+                    n_qr = 2 if any(self._state[pid].is_identity for pid in pool_pids) else 1
+                    self._refresh_eigenbasis_gpu(stat_pool.ptr, q_pool.ptr, stat_pool.shape[0], B, n_qr)
+                    for pid in pool_pids:
+                        refreshed_states.append(self._state[pid])
+                else:
+                    for p in self.params:
+                        if p.grad is None:
+                            continue
+                        st = self._state[id(p)]
+                        if not st.use_soap:
+                            continue
+                        n_qr = 2 if st.is_identity else 1
+                        if st.use_left and st.bm == B and st.L_stat is not None and st.Q_L is not None:
+                            self._refresh_eigenbasis_gpu(st.L_stat.ptr, st.Q_L.ptr, st.nb_l, B, n_qr)
+                            refreshed_states.append(st)
+                        if st.use_right and st.bn == B and st.R_stat is not None and st.Q_R is not None:
+                            self._refresh_eigenbasis_gpu(st.R_stat.ptr, st.Q_R.ptr, st.nb_r, B, n_qr)
+                            refreshed_states.append(st)
+            for st in refreshed_states:
+                st.is_identity = False
 
         # Execute fused same-shape batches (L2-resident chunked rotations + fused BL4 & ECO epilogues).
-        for batch, ready in zip(self._shape_batches, batch_ready):
+        for batch, active_ps, ready in batch_plan:
+            if not active_ps:
+                continue
             eff_eco = _effective_eco_alpha(self.eco_alpha, self.use_sr, batch.master_mode)
             if ready:
                 fn_rr_eco = fns_rr_eco.get(batch.master_mode)
@@ -407,7 +441,7 @@ class QSOAP(Optimizer):
                     fn_gl_b, fn_gr_b, fn_rl_tb, fn_rl_nb, fn_rr_bl4, fn_rr_eco,
                 )
             else:
-                for p in batch.params:
+                for p in active_ps:
                     step_unfused_param(self, p, self._state[id(p)], t, bc1, bc2, eff_eco, refresh_q, fns)
 
         # Remaining params: 1D AdamW, 2D diagonal BL4-ECO (embeddings), and rare left-only SOAP tensors.
@@ -455,7 +489,7 @@ class QSOAP(Optimizer):
             t.free()
         self._stat_pools.clear()
         self._q_pools.clear()
-        self._pool_is_identity.clear()
+        self._pool_param_ids.clear()
         for w in (self._ws_a, self._ws_b, self._ws_z, self._ws_q):
             if w is not None:
                 w.free()
