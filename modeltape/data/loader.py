@@ -20,15 +20,15 @@ import time
 from collections.abc import Callable, Iterator
 from typing import Any, Literal
 
-from modeltape.data.bin_dataset import PreTokenizedBinDataset
-from modeltape.data.fadvise import _FadviseTracker
+from modeltape.data.sources.bin_dataset import PreTokenizedBinDataset
+from modeltape.data.sources.fadvise import _FadviseTracker
 from modeltape.data.formatting import SampleFormatter
 from modeltape.data.iterator import _PackedIterator
-from modeltape.data.pack_types import IGNORE_INDEX, PackedBatch, PackedDoc, PackerStats
-from modeltape.data.packer import StreamingBinPacker
+from modeltape.data.packing.pack_types import IGNORE_INDEX, PackedBatch, PackedDoc, PackerStats
+from modeltape.data.packing.packer import StreamingBinPacker
 from modeltape.data.ring_buffer import _LoaderCheckpoint, _RingBuffer
-from modeltape.data.source_base import _RawChunk
-from modeltape.data.sources import classify_source, open_source_chunks
+from modeltape.data.sources.source_base import _RawChunk
+from modeltape.data.sources.registry import classify_source, open_source_chunks
 from modeltape.data.tokenizer import _TokenizerAdapter
 
 __all__ = ["PackedDataLoader", "PreTokenizedBinDataset"]

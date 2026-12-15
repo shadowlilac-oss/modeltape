@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from modeltape.weights.safetensors_reader import (
+from modeltape.weights.safetensors.reader import (
     SafeTensors,
     SafeTensorSlice,
     _ShardHandle,
     _TensorMeta,
     load_safetensors,
 )
-from modeltape.weights.safetensors_utils import (
+from modeltape.weights.safetensors.codec import (
     MT_TO_ST_DTYPE,
     ST_DTYPE_INFO,
     _MT_TO_ST_DTYPE,
@@ -20,7 +20,7 @@ from modeltape.weights.safetensors_utils import (
     normalize_slice_key,
     resolve_reshape,
 )
-from modeltape.weights.safetensors_writer import ShardedSafeTensorsWriter, _PendingShard, save_safetensors
+from modeltape.weights.safetensors.writer import ShardedSafeTensorsWriter, _PendingShard, save_safetensors
 
 __all__ = [
     "MT_TO_ST_DTYPE", "ST_DTYPE_INFO", "SafeTensorSlice", "SafeTensors", "ShardedSafeTensorsWriter",

@@ -23,6 +23,14 @@ if str(ROOT) not in sys.path:
 from modeltape import Model
 from modeltape.codegen.nvcc_cache import SM121A_MAX_SMEM_BYTES, compile_csrc_file
 from modeltape.optim import QAdafactor, QSOAP
+from tests._dummy_models import (
+    DUMMY_DENSE_GQA,
+    DUMMY_HYBRID_GDN_MOE,
+    DUMMY_KDA_ATTNRES_MOE,
+    DUMMY_LOOPED_SHARED,
+    DUMMY_MLA_MHC_MOE,
+    DUMMY_SANDWICH_SWA_PLE,
+)
 from tests.bench.audit import ALL_SASS_PATTERNS, DIR_SASS_EXPECTATIONS, discover_csrc_modules
 
 
@@ -86,8 +94,8 @@ def _torch_rope(x: torch.Tensor, pos: torch.Tensor, theta: float) -> torch.Tenso
 def test_2_llama_fwd_bwd_parity_and_cudagraph() -> None:
     """Verify exact forward + backward gradient parity of llama3_8b.tape vs PyTorch FP32 reference + CUDA Graph parity."""
     T, V, D, H, H_kv, Dh, F_dim, L = 32, 64, 64, 4, 2, 16, 128, 2
-    m_eager = Model(ROOT / "models" / "llama3_8b.tape", cudagraph=False, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=123)
-    m_graph = Model(ROOT / "models" / "llama3_8b.tape", cudagraph=True,  L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=123)
+    m_eager = Model.from_source(DUMMY_DENSE_GQA, cudagraph=False, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=123)
+    m_graph = Model.from_source(DUMMY_DENSE_GQA, cudagraph=True,  L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=123)
 
     rng = np.random.default_rng(7)
     tokens = rng.integers(0, V, size=(T,), dtype=np.int32)
@@ -327,7 +335,7 @@ model CeMtpTest<T={T}, D={D}, V={V}, MAX_CU=10>:
 def test_4_ouro_looped_shared_weight_parity() -> None:
     """Verify Ouro looped model (R=3 shared core + @recompute + tied w_tok) matches PyTorch autograd!"""
     T, V, D, H, H_kv, Dh, F_dim = 32, 64, 64, 4, 2, 16, 128
-    m = Model(ROOT / "models" / "ouro_looped.tape", cudagraph=True, P=1, C=1, K_CODA=1, R=3, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=99)
+    m = Model.from_source(DUMMY_LOOPED_SHARED, cudagraph=True, P=1, C=1, K_CODA=1, R=3, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=99)
     rng = np.random.default_rng(19)
     tokens = rng.integers(0, V, size=(T,), dtype=np.int32)
     targets = rng.integers(0, V, size=(T,), dtype=np.int32)
@@ -386,13 +394,13 @@ def test_5_all_remaining_frontier_models_live_gpu() -> None:
     pos = np.arange(T, dtype=np.int32)
 
     configs = [
-        ("qwen4.tape", dict(L=4, V=V, D=64, H=4, H_kv=2, H_v=4, Dh=16, H_idx=2, D_idx=16, TOP_K=8, E=4, K_top=2, H_e=32, N_ENG=64, D_ENG=32, T=T)),
-        ("deepseek_v4.tape", dict(L=2, V=V, D=64, N_STR=4, H=2, D_NOPE=16, D_ROPE=16, D_V=16, D_C=32, H_IDX=2, D_IDX=16, TOP_K=8, E=4, K_TOP=2, H_E=32, N_ENG=64, D_ENG=32, T=T)),
-        ("gemma4.tape", dict(L=2, V=V, D=64, D_PLE=32, H=4, H_kv=2, Dh=16, F=128, SWA_WIN=8, T=T)),
-        ("kimi_k3.tape", dict(L=4, V=V, D=64, H=2, H_kv=2, H_v=4, Dh=16, D_NOPE=16, D_ROPE=16, D_V=16, D_C=32, E=4, K_top=2, H_e=32, T=T)),
+        ("dummy_hybrid_gdn_moe", DUMMY_HYBRID_GDN_MOE, dict(L=4, V=V, D=64, H=4, H_kv=2, H_v=4, Dh=16, H_idx=2, D_idx=16, TOP_K=8, E=4, K_top=2, H_e=32, N_ENG=64, D_ENG=32, T=T)),
+        ("dummy_mla_mhc_moe", DUMMY_MLA_MHC_MOE, dict(L=2, V=V, D=64, N_STR=4, H=2, D_NOPE=16, D_ROPE=16, D_V=16, D_C=32, H_IDX=2, D_IDX=16, TOP_K=8, E=4, K_TOP=2, H_E=32, N_ENG=64, D_ENG=32, T=T)),
+        ("dummy_sandwich_swa_ple", DUMMY_SANDWICH_SWA_PLE, dict(L=2, V=V, D=64, D_PLE=32, H=4, H_kv=2, Dh=16, F=128, SWA_WIN=8, T=T)),
+        ("dummy_kda_attnres_moe", DUMMY_KDA_ATTNRES_MOE, dict(L=4, V=V, D=64, H=2, H_kv=2, H_v=4, Dh=16, D_NOPE=16, D_ROPE=16, D_V=16, D_C=32, E=4, K_top=2, H_e=32, T=T)),
     ]
-    for fname, kw in configs:
-        m = Model(ROOT / "models" / fname, cudagraph=True, strict_spills=True, **kw)
+    for fname, src, kw in configs:
+        m = Model.from_source(src, cudagraph=True, strict_spills=True, **kw)
         l1 = m.fwd_bwd(tokens=tokens, targets=targets, pos=pos).item()
         l2 = m.fwd_bwd(tokens=tokens, targets=targets, pos=pos).item()
         assert math.isfinite(l1) and abs(l1 - l2) < 1e-5, f"{fname} unstable: {l1} vs {l2}"
@@ -414,8 +422,8 @@ def test_6_safetensors_and_external_optimizers() -> None:
     pos = np.arange(T, dtype=np.int32)
 
     # 1. Safetensors save/reload roundtrip (zero PyTorch!)
-    m1 = Model(ROOT / "models" / "ouro_looped.tape", cudagraph=True, P=1, C=1, K_CODA=1, R=2, V=V, D=D, H=4, H_kv=2, Dh=16, F=128, T=T, seed=1)
-    m2 = Model(ROOT / "models" / "ouro_looped.tape", cudagraph=True, P=1, C=1, K_CODA=1, R=2, V=V, D=D, H=4, H_kv=2, Dh=16, F=128, T=T, seed=2)
+    m1 = Model.from_source(DUMMY_LOOPED_SHARED, cudagraph=True, P=1, C=1, K_CODA=1, R=2, V=V, D=D, H=4, H_kv=2, Dh=16, F=128, T=T, seed=1)
+    m2 = Model.from_source(DUMMY_LOOPED_SHARED, cudagraph=True, P=1, C=1, K_CODA=1, R=2, V=V, D=D, H=4, H_kv=2, Dh=16, F=128, T=T, seed=2)
     with tempfile.TemporaryDirectory() as td:
         ckpt = Path(td) / "ouro.safetensors"
         m1.save(ckpt)
@@ -466,7 +474,7 @@ def test_7_zero_overhead_training_loop_and_profiler() -> None:
     from modeltape.train import ScalarLogger, WSDSchedule, clip_grad_norm
 
     T, V, D, H, H_kv, Dh, F_dim, L = 4096, 4096, 1024, 16, 4, 64, 2816, 8
-    m = Model(ROOT / "models" / "llama3_8b.tape", cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=42)
+    m = Model.from_source(DUMMY_DENSE_GQA, cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=42)
     opt = QSOAP(m.params(), lr=3e-4, wd=0.01, master_dtype="fp4", precond_freq=10)
 
     rng = np.random.default_rng(77)

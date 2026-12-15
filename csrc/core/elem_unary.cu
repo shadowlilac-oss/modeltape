@@ -2,9 +2,9 @@
 // Strictly 0 register spills, 256-bit streaming LDG/STG, zero duplicated PTX (reuses csrc/common/).
 #include <cuda_bf16.h>
 #include <stdint.h>
-#include "common/ptx_mem.cuh"
-#include "common/ptx_math.cuh"
-#include "common/ptx_quant.cuh"
+#include "common/ptx/ptx_mem.cuh"
+#include "common/ptx/ptx_math.cuh"
+#include "common/ptx/ptx_quant.cuh"
 
 // ============================================================================
 // 256-bit Streaming Scale & Neg Ops

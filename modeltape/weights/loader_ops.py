@@ -9,11 +9,11 @@ from typing import TYPE_CHECKING, Any
 from modeltape.dist.spec import ShardKind
 from modeltape.ir.graph import numel
 from modeltape.runtime.tensor import GpuTensor
-from modeltape.weights.expr import WeightExpr
-from modeltape.weights.safetensors_slice import SafeTensorSlice
-from modeltape.weights.safetensors_utils import dtype_bytes
-from modeltape.weights.specs import _Mxfp4Spec, _Nvfp4Spec
-from modeltape.weights.staging import _QUANT_DTYPES, _RAW_DTYPES, _compute_tensor_scale, _sweep_bounds
+from modeltape.weights.quant.expr import WeightExpr
+from modeltape.weights.safetensors.slice import SafeTensorSlice
+from modeltape.weights.safetensors.codec import dtype_bytes
+from modeltape.weights.quant.specs import _Mxfp4Spec, _Nvfp4Spec
+from modeltape.weights.quant.staging import _QUANT_DTYPES, _RAW_DTYPES, _compute_tensor_scale, _sweep_bounds
 
 if TYPE_CHECKING:
     from modeltape.weights.loader import WeightLoader

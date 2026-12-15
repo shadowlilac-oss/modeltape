@@ -1,6 +1,6 @@
 /* Color palettes, heat-map gradient & legend helpers for Model Graph Explorer */
 
-import { fmtMs, precLabel } from '../utils.js';
+import { fmtMs, precLabel } from '../format.js';
 
 export const STRUCTURE_PALETTE = {
   light: {

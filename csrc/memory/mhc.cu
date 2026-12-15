@@ -3,9 +3,9 @@
 // out[t, i, d] = sum_j M[i, j] * streams[t, j, d] + sigmoid(w_out[i]) * branch[t, d]
 #include <cuda_bf16.h>
 #include <stdint.h>
-#include "common/ptx_math.cuh"
-#include "common/ptx_mem.cuh"
-#include "common/ptx_quant.cuh"
+#include "common/ptx/ptx_math.cuh"
+#include "common/ptx/ptx_mem.cuh"
+#include "common/ptx/ptx_quant.cuh"
 #include "common/reduce.cuh"
 
 static constexpr int MHC_MAX_N = 8;

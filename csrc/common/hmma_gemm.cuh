@@ -4,11 +4,11 @@
 
 #include <cuda_bf16.h>
 #include <stdint.h>
-#include "ptx_barrier.cuh"
-#include "ptx_mem.cuh"
-#include "ptx_mma.cuh"
-#include "ptx_quant.cuh"
-#include "swizzle.cuh"
+#include "common/ptx/ptx_barrier.cuh"
+#include "common/ptx/ptx_mem.cuh"
+#include "common/ptx/ptx_mma.cuh"
+#include "common/ptx/ptx_quant.cuh"
+#include "common/swizzle.cuh"
 
 static constexpr int HMMA_MODE_NT = 0; // C[M,N] = A[M,K]   @ B[N,K]^T
 static constexpr int HMMA_MODE_NN = 1; // C[M,N] = A[M,K]   @ B[K,N]

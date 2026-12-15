@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from modeltape.profile.cost_model import (
+from modeltape.profile.analysis.cost_model import (
     NodeCostInfo,
     analyze_graph_costs,
     compute_node_flops_and_bytes,
     infer_active_precision,
 )
-from modeltape.profile.diagnostics import build_diagnostics
-from modeltape.profile.graph_export import serialize_ir_graph
-from modeltape.profile.hw_spec import (
+from modeltape.profile.analysis.diagnostics import build_diagnostics
+from modeltape.profile.export.graph_export import serialize_ir_graph
+from modeltape.profile.analysis.hw_spec import (
     BREAKDOWN_META,
     GB10_GRACE_CORES,
     GB10_NUM_SMS,
@@ -22,10 +22,10 @@ from modeltape.profile.hw_spec import (
     GB10_UNIFIED_RAM_BYTES,
     SCHEMA_VERSION,
 )
-from modeltape.profile.kpis import build_op_profile_and_roofline, compute_step_kpis
-from modeltape.profile.memory_view import serialize_memory_plan
-from modeltape.profile.payload import assemble_profile_payload, save_profile_json
-from modeltape.profile.scopes import NodeScopeInfo, infer_node_scopes
+from modeltape.profile.analysis.kpis import build_op_profile_and_roofline, compute_step_kpis
+from modeltape.profile.export.memory_view import serialize_memory_plan
+from modeltape.profile.export.payload import assemble_profile_payload, save_profile_json
+from modeltape.profile.analysis.scopes import NodeScopeInfo, infer_node_scopes
 from modeltape.profile.session import ProfileSession, export_graph_profile
 from modeltape.profile.timer import _CudaEventTimer
 

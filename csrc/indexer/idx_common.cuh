@@ -6,12 +6,12 @@
 #include <cuda_fp16.h>
 #include <stdint.h>
 
-#include "common/ptx_barrier.cuh"
-#include "common/ptx_math.cuh"
-#include "common/ptx_mem.cuh"
-#include "common/ptx_mma.cuh"
-#include "common/ptx_prune.cuh"
-#include "common/ptx_quant.cuh"
+#include "common/ptx/ptx_barrier.cuh"
+#include "common/ptx/ptx_math.cuh"
+#include "common/ptx/ptx_mem.cuh"
+#include "common/ptx/ptx_mma.cuh"
+#include "common/ptx/ptx_prune.cuh"
+#include "common/ptx/ptx_quant.cuh"
 #include "common/reduce.cuh"
 
 static constexpr float IDX_LN2_F = LN2_F;

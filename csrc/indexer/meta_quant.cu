@@ -1,5 +1,5 @@
 // SM121A (Blackwell GB10) Tensor Core Sparse Attention Indexer.
-#include "idx_common.cuh"
+#include "indexer/idx_common.cuh"
 
 extern "C" __global__ void mt_cu_seqlens_to_doc_ids(
     const int32_t* __restrict__ cu_seqlens,  // [n_docs + 1]

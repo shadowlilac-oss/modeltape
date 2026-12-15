@@ -8,7 +8,7 @@ import {
   phaseBadgeHtml,
   precisionBadgeHtml,
   spillBadgeHtml,
-} from '../utils.js';
+} from '../format.js';
 
 export function renderGraphInspector(inspectorEl, sel, state, countOpsFn, onToggleScope) {
   if (!sel) {

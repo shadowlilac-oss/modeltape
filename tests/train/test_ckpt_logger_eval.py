@@ -28,6 +28,7 @@ from modeltape.train.logger import (
     masked_crc32c,
     read_tfevents_scalars,
 )
+from tests._dummy_models import DUMMY_DENSE_GQA
 
 _CKPT_TAPE_SRC = """
 model CkptTestModel<V=128, D=64, H=4, H_kv=2, Dh=16, F=128, T=32>:
@@ -364,11 +365,11 @@ def test_8_plumbing_overhead_benchmark() -> None:
     from modeltape.data import PackedDataLoader
     from modeltape.optim import QSOAP
     from modeltape.train.grad import TrainKernelRuntime, clip_grad_norm
-    from modeltape.train.grad_runtime import CLIP_MOD_KEY
+    from modeltape.train.grad.runtime import CLIP_MOD_KEY
     from modeltape.train.schedule import WSDSchedule
 
     T, V, D, H, H_kv, Dh, F_dim, L = 4096, 4096, 1024, 16, 4, 64, 2816, 8
-    model = Model(ROOT / "models" / "llama3_8b.tape", cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=42)
+    model = Model.from_source(DUMMY_DENSE_GQA, cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=42)
     opt = QSOAP(model.params(), lr=3e-4, wd=0.01, master_dtype="fp4", precond_freq=10)
 
     rng = np.random.default_rng(123)

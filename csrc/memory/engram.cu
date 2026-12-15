@@ -2,9 +2,9 @@
 // UBLKPF.L2 Hash/Staged Gather + Single-Read Reg-Cached 256-bit Gate Fwd/Bwd + REDG.E.ADD.F32x4 Scatter (0 spills).
 #include <cuda_bf16.h>
 #include <stdint.h>
-#include "common/ptx_math.cuh"
-#include "common/ptx_mem.cuh"
-#include "common/ptx_quant.cuh"
+#include "common/ptx/ptx_math.cuh"
+#include "common/ptx/ptx_mem.cuh"
+#include "common/ptx/ptx_quant.cuh"
 #include "common/reduce.cuh"
 
 __device__ __forceinline__ int engram_hash(int32_t tok_prev, int32_t tok_cur, int head, int n_slots) {

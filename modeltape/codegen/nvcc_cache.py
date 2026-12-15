@@ -201,10 +201,14 @@ def compile_csrc_file(
     expected_sass: tuple[str, ...] = (),
 ) -> CompiledCubin:
     """Compile a standalone csrc/<rel_path> .cu file through the 0-spill SM121A cache."""
-    full = csrc_root() / rel_path
+    root = csrc_root()
+    full = root / rel_path
     if not full.exists():
         raise FileNotFoundError(f"CUDA source not found: {full}")
     stem = rel_path.replace("/", "_").replace("\\", "_").removesuffix(".cu")
+    rel_parts = Path(rel_path).parts
+    sub_root = (root / rel_parts[0]) if len(rel_parts) > 1 else full.parent
+    inc_dirs = (full.parent,) if sub_root.resolve() == full.parent.resolve() else (sub_root, full.parent)
     return compile_cuda(
         full.read_text(encoding="utf-8"),
         stem,
@@ -212,7 +216,7 @@ def compile_csrc_file(
         strict_spills=strict_spills,
         verify_sass=verify_sass,
         expected_sass=expected_sass,
-        include_dirs=(full.parent,),
+        include_dirs=inc_dirs,
     )
 
 

@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from modeltape import DistConfig, Model, SafeTensors
+from tests._dummy_models import DUMMY_DENSE_GQA
 from modeltape.runtime.tensor import bf16_bytes_to_f32_numpy, f32_to_bf16_bytes
 from tests.weights.helpers import np, tiny_linear_model, write_st_dict
 
@@ -163,7 +164,7 @@ model TinyMoeEng<E=4, H_E=32, D=64, N_ENG=128, D_ENG=32, T=16>:
 
 def test_gpu_8_disk_cache_and_sharded_exporter_roundtrip() -> None:
     T, V, D, H, H_kv, Dh, F_dim, L = 32, 64, 64, 4, 2, 16, 128, 2
-    m_orig = Model(ROOT / "models" / "llama3_8b.tape", cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=88)
+    m_orig = Model.from_source(DUMMY_DENSE_GQA, cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=88)
     rng = np.random.default_rng(808)
     tokens = rng.integers(0, V, size=(T,), dtype=np.int32)
     targets = rng.integers(0, V, size=(T,), dtype=np.int32)
@@ -179,7 +180,7 @@ def test_gpu_8_disk_cache_and_sharded_exporter_roundtrip() -> None:
         assert (export_dir / "model.safetensors.index.json").is_file()
         assert len(we.written_files) >= 3
 
-        m_bf = Model(ROOT / "models" / "llama3_8b.tape", init=False, cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T)
+        m_bf = Model.from_source(DUMMY_DENSE_GQA, init=False, cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T)
         assert m_bf.executor is not None and m_bf.executor.param_allocated_bytes() == 0
         assert not m_bf.executor._graph_runner.is_captured
         try:
@@ -198,7 +199,7 @@ def test_gpu_8_disk_cache_and_sharded_exporter_roundtrip() -> None:
         assert m_bf.executor._graph_runner.is_captured
         m_bf.close()
 
-        m_c1 = Model(ROOT / "models" / "llama3_8b.tape", init=False, cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T)
+        m_c1 = Model.from_source(DUMMY_DENSE_GQA, init=False, cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T)
         with SafeTensors(export_dir) as hf1:
             with m_c1.weight_loader(hf1, default_dtype="fp4", quant="mse", cache=cache_dir) as wl1:
                 assert not wl1.cached
@@ -215,7 +216,7 @@ def test_gpu_8_disk_cache_and_sharded_exporter_roundtrip() -> None:
             assert "layers.0.w_q.__qdata" in cst and "layers.0.w_q.__qscale" in cst and "layers.0.w_q.__tscale" in cst
             assert "layers.0.w_q" not in cst, "Cache must NOT store redundant BF16 shadow copy for fp4 params!"
 
-        m_c2 = Model(ROOT / "models" / "llama3_8b.tape", init=False, cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T)
+        m_c2 = Model.from_source(DUMMY_DENSE_GQA, init=False, cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T)
         with SafeTensors(export_dir) as hf2:
             with m_c2.weight_loader(hf2, default_dtype="fp4", quant="mse", cache=cache_dir) as wl2:
                 assert wl2.cached, "Expected cache HIT!"
@@ -239,7 +240,7 @@ def test_gpu_8_disk_cache_and_sharded_exporter_roundtrip() -> None:
         loss_c2 = m_c2.fwd_bwd(tokens=tokens, targets=targets, pos=pos).item()
         assert abs(loss_c1 - loss_c2) < 1e-6
 
-        m_c3 = Model(ROOT / "models" / "llama3_8b.tape", init=False, cudagraph=False, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T)
+        m_c3 = Model.from_source(DUMMY_DENSE_GQA, init=False, cudagraph=False, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T)
         with SafeTensors(export_dir) as hf3:
             with m_c3.weight_loader(hf3, default_dtype="fp4", quant="rtn", cache=cache_dir, strict=False, check_unused_hf=False) as wl3:
                 assert not wl3.cached, "Changing quant='rtn' MUST invalidate cache!"

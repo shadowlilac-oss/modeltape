@@ -4,8 +4,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <stdint.h>
-#include "common/ptx_mem.cuh"
-#include "common/ptx_quant.cuh"
+#include "common/ptx/ptx_mem.cuh"
+#include "common/ptx/ptx_quant.cuh"
 
 extern "C" __global__ void mt_wq_cast_f32_to_bf16(
     const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, int64_t N

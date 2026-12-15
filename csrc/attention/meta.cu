@@ -1,5 +1,5 @@
 // SM121A (Blackwell GB10) Tensor Core Flex-Attention.
-#include "attn_common.cuh"
+#include "attention/attn_common.cuh"
 
 extern "C" __global__ void mt_attn_doc_bounds_kernel(
     const int32_t* __restrict__ cu_seqlens,  // [n_docs + 1]

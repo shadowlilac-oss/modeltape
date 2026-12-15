@@ -30,6 +30,7 @@ from modeltape.profile import (  # noqa: E402
     create_standalone_server,
 )
 from modeltape.runtime.model import Model  # noqa: E402
+from tests._dummy_models import DUMMY_DENSE_GQA, DUMMY_HYBRID_GDN_MOE, DUMMY_LOOPED_SHARED  # noqa: E402
 
 
 class _FakeTBContext:
@@ -65,9 +66,9 @@ def _call_wsgi(app, path: str = "/", query: str = "") -> tuple[int, dict[str, st
 class TestProfilerAndUI(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.llama = Model(ROOT / "models/llama3_8b.tape", compile_only=True, L=4, T=1024, D=1024, H=8, H_kv=4, Dh=128, F=2816)
-        cls.ouro = Model(ROOT / "models/ouro_looped.tape", compile_only=True, P=1, C=2, K_CODA=1, R=3, T=1024, D=512, H=4, H_kv=2, Dh=128, F=1408)
-        cls.qwen = Model(ROOT / "models/qwen4.tape", compile_only=True, L=4, T=512, D=512, H=4, H_kv=2, H_v=4, Dh=128, E=8, K_top=2, H_e=256, N_ENG=1024, D_ENG=64)
+        cls.llama = Model.from_source(DUMMY_DENSE_GQA, compile_only=True, L=4, T=1024, D=1024, H=8, H_kv=4, Dh=128, F=2816)
+        cls.ouro = Model.from_source(DUMMY_LOOPED_SHARED, compile_only=True, P=1, C=2, K_CODA=1, R=3, T=1024, D=512, H=4, H_kv=2, Dh=128, F=1408)
+        cls.qwen = Model.from_source(DUMMY_HYBRID_GDN_MOE, compile_only=True, L=4, T=512, D=512, H=4, H_kv=2, H_v=4, Dh=128, E=8, K_top=2, H_e=256, N_ENG=1024, D_ENG=64)
 
     def test_zero_forbidden_framework_imports(self) -> None:
         """Verify ZERO import torch / tensorflow / jax anywhere in modeltape/profile/."""
@@ -170,8 +171,8 @@ class TestProfilerAndUI(unittest.TestCase):
 
             # Llama3 scopes: layers.0/attn and layers.0/ffn
             llama_scopes = {s["id"] for s in d_llama["graph"]["scopes"]}
-            self.assertIn("Llama3/layers.0/attn", llama_scopes)
-            self.assertIn("Llama3/layers.0/ffn", llama_scopes)
+            self.assertIn("DummyDenseGQA/layers.0/attn", llama_scopes)
+            self.assertIn("DummyDenseGQA/layers.0/ffn", llama_scopes)
 
             # OuroLooped: prelude, core (looped 3x), coda!
             ouro_scopes = {s["id"] for s in d_ouro["graph"]["scopes"]}
@@ -315,7 +316,7 @@ class TestProfilerAndUI(unittest.TestCase):
                     self.assertEqual(r.status, 200)
                     ov = json.loads(r.read().decode("utf-8"))
                     self.assertEqual(ov["selected_step"], 1)
-                    self.assertEqual(ov["model"]["name"], "OuroLooped")
+                    self.assertEqual(ov["model"]["name"], "DummyLoopedShared")
 
                 # Verify gzip compression works cleanly
                 req = urllib.request.Request(f"{base}/api/graph?run=llama3_exp", headers={"Accept-Encoding": "gzip"})
@@ -324,7 +325,7 @@ class TestProfilerAndUI(unittest.TestCase):
                     if r.headers.get("Content-Encoding") == "gzip":
                         raw = gzip.decompress(raw)
                     g = json.loads(raw.decode("utf-8"))
-                    self.assertEqual(g["model_name"], "Llama3")
+                    self.assertEqual(g["model_name"], "DummyDenseGQA")
 
                 # Verify path traversal returns 404
                 try:

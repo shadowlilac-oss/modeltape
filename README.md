@@ -6,8 +6,8 @@ A minimal, zero-PyTorch `.tape` model DSL, auto-fusing compiler, and SM121A (`NV
 from modeltape import Model
 from modeltape.optim import QSOAP
 
-model = Model("./models/qwen4.tape", T=32768)
-model.load("./checkpoints/qwen4")        # direct shard-aware safetensors
+model = Model("./my_model.tape", T=32768)
+model.load("./checkpoints/my_model")        # direct shard-aware safetensors
 opt = QSOAP(model.params(), lr=3e-4, master_dtype="fp4")
 
 loss = model.fwd_bwd(tokens, targets, pos, cu)   # CUDA-graphed

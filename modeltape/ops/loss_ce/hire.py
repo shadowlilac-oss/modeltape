@@ -12,8 +12,8 @@ from modeltape.ops.loss_ce.exact import launch_ce_gemm
 from modeltape.runtime.cuda_driver import c_f32, c_i32, c_ptr
 from modeltape.runtime.tensor import GpuTensor
 
-_HIRE_SCREEN_SRC = "elementwise/hire_screen.cu"
-_HIRE_STAGE2_SRC = "elementwise/hire_stage2.cu"
+_HIRE_SCREEN_SRC = "loss_ce/hire_screen.cu"
+_HIRE_STAGE2_SRC = "loss_ce/hire_stage2.cu"
 _SM121A_NUM_SMS = 48
 
 

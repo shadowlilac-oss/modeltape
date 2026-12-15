@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Sequence
 
-from modeltape.ir.fuse_elemwise import SubOp
+from modeltape.ir.passes.fuse_elemwise import SubOp
 from modeltape.ir.graph import Value
 from modeltape.ir.ops import OpKind
 

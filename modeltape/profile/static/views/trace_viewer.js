@@ -13,7 +13,7 @@ import {
   setupHiDpiCanvas,
   showTooltip,
   spillBadgeHtml,
-} from './utils.js';
+} from './format.js';
 
 const LANE_META = [
   { id: 'StreamId.COMPUTE', title: 'GPU · StreamId.COMPUTE', sub: 'Primary SM121A compute' },

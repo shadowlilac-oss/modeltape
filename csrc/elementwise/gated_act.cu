@@ -2,9 +2,9 @@
 // Zero duplicated PTX: reuses csrc/common/{ptx_mem,ptx_math,ptx_quant}.cuh. Strict 0-spill SM121A.
 #include <cuda_bf16.h>
 #include <stdint.h>
-#include "common/ptx_mem.cuh"
-#include "common/ptx_math.cuh"
-#include "common/ptx_quant.cuh"
+#include "common/ptx/ptx_mem.cuh"
+#include "common/ptx/ptx_math.cuh"
+#include "common/ptx/ptx_quant.cuh"
 
 #define MT_ACT_SWIGLU 0
 #define MT_ACT_GEGLU  1

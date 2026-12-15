@@ -19,7 +19,7 @@ from modeltape.codegen.elemwise.expr_ir import (
     unpack_pair_lines,
     vec_load_decl,
 )
-from modeltape.ir.fuse_elemwise import SubOp
+from modeltape.ir.passes.fuse_elemwise import SubOp
 from modeltape.ir.graph import Node
 
 

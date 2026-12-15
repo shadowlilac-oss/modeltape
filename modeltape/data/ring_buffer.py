@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from modeltape.data.pack_types import PackedBatch, PackerSnapshot
+from modeltape.data.packing.pack_types import PackedBatch, PackerSnapshot
 
 _CU_MEMHOSTALLOC_PORTABLE = 0x01
 _CU_MEMHOSTALLOC_DEVICEMAP = 0x02

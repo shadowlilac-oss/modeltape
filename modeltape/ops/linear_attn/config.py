@@ -18,17 +18,17 @@ IO_DG_BF16 = 1 << 2
 IO_DB_BF16 = 1 << 3
 
 # Split single-responsibility CUDA module paths under csrc/linear_attn/
-CU_CONV_FWD = "linear_attn/causal_conv1d_fwd.cu"
-CU_CONV_BWD = "linear_attn/causal_conv1d_bwd.cu"
-CU_RMSNORM = "linear_attn/rmsnorm_gated.cu"
-CU_WY_PREP = "linear_attn/wy_prep.cu"
-CU_FWD_SCAN = "linear_attn/fwd_scan.cu"
-CU_FWD_OUT = "linear_attn/fwd_output.cu"
-CU_BWD_PREP = "linear_attn/bwd_prep.cu"
-CU_BWD_SCAN = "linear_attn/bwd_scan.cu"
-CU_BWD_GRADS = "linear_attn/bwd_grads.cu"
-CU_BWD_GVA = "linear_attn/bwd_gva.cu"
-CU_SEG_SCAN = "linear_attn/seg_scan.cu"
+CU_CONV_FWD = "linear_attn/conv_norm/causal_conv1d_fwd.cu"
+CU_CONV_BWD = "linear_attn/conv_norm/causal_conv1d_bwd.cu"
+CU_RMSNORM = "linear_attn/conv_norm/rmsnorm_gated.cu"
+CU_WY_PREP = "linear_attn/fwd/wy_prep.cu"
+CU_FWD_SCAN = "linear_attn/fwd/fwd_scan.cu"
+CU_FWD_OUT = "linear_attn/fwd/fwd_output.cu"
+CU_BWD_PREP = "linear_attn/bwd/bwd_prep.cu"
+CU_BWD_SCAN = "linear_attn/bwd/bwd_scan.cu"
+CU_BWD_GRADS = "linear_attn/bwd/bwd_grads.cu"
+CU_BWD_GVA = "linear_attn/bwd/bwd_gva.cu"
+CU_SEG_SCAN = "linear_attn/fwd/seg_scan.cu"
 
 LA_MODES: dict[OpKind, tuple[str, int]] = {
     OpKind.GDN: ("gdn", 0),

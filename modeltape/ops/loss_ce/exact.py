@@ -9,8 +9,8 @@ from modeltape.ops._ctx import ExecContext, cdiv
 from modeltape.runtime.cuda_driver import c_f32, c_i32, c_ptr
 from modeltape.runtime.tensor import GpuTensor
 
-CE_GEMM_SRC = "elementwise/ce_gemm.cu"
-CE_EXACT_SRC = "elementwise/ce_exact.cu"
+CE_GEMM_SRC = "loss_ce/ce_gemm.cu"
+CE_EXACT_SRC = "loss_ce/ce_exact.cu"
 
 
 def auto_dense_chunks(T: int, V: int, D: int, attrs: dict) -> tuple[int, int]:

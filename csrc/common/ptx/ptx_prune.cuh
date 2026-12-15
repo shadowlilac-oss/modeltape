@@ -1,0 +1,144 @@
+#pragma once
+// Shared SM121A 4:8 NVFP4 & 2:4 MXFP8 structured-sparsity pruning and ordered metadata packers.
+
+#include <stdint.h>
+#include "common/ptx/ptx_quant.cuh"
+
+// ----------------------------------------------------------------------------
+// 4:8 Pair-Wise Structured Pruning (L2 Energy, Ordered Nibble in {0x4,0x8,0x9,0xC,0xD,0xE})
+// ----------------------------------------------------------------------------
+
+__device__ __forceinline__ uint32_t ptx_prune_48_pairs_l2(const float v[8], float out4[4]) {
+    float s0 = v[0] * v[0] + v[1] * v[1];
+    float s1 = v[2] * v[2] + v[3] * v[3];
+    float s2 = v[4] * v[4] + v[5] * v[5];
+    float s3 = v[6] * v[6] + v[7] * v[7];
+
+    int i0 = 0, i1 = 1;
+    float best0 = s0, best1 = s1;
+    if (s1 > s0) { i0 = 1; i1 = 0; best0 = s1; best1 = s0; }
+    if (s2 > best0)      { i1 = i0; best1 = best0; i0 = 2; best0 = s2; }
+    else if (s2 > best1) { i1 = 2;  best1 = s2; }
+    if (s3 > best0)      { i1 = i0; best1 = best0; i0 = 3; best0 = s3; }
+    else if (s3 > best1) { i1 = 3;  best1 = s3; }
+
+    int lo = (i0 < i1) ? i0 : i1;
+    int hi = (i0 < i1) ? i1 : i0;
+    out4[0] = (lo == 0) ? v[0] : ((lo == 1) ? v[2] : v[4]);
+    out4[1] = (lo == 0) ? v[1] : ((lo == 1) ? v[3] : v[5]);
+    out4[2] = (hi == 3) ? v[6] : ((hi == 2) ? v[4] : v[2]);
+    out4[3] = (hi == 3) ? v[7] : ((hi == 2) ? v[5] : v[3]);
+    return static_cast<uint32_t>(lo | (hi << 2));
+}
+
+__device__ __forceinline__ void ptx_prune_48_pairs_l2_scalars(
+    float v0, float v1, float v2, float v3, float v4, float v5, float v6, float v7,
+    float& k0, float& k1, float& k2, float& k3, uint32_t& nib
+) {
+    float v[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
+    float out4[4];
+    nib = ptx_prune_48_pairs_l2(v, out4);
+    k0 = out4[0]; k1 = out4[1]; k2 = out4[2]; k3 = out4[3];
+}
+
+// ----------------------------------------------------------------------------
+// Branchless Top-2-of-4-Pairs Logit Selector (Pre-EX2 Sparse Softmax) & Paired Gather
+// ----------------------------------------------------------------------------
+
+__device__ __forceinline__ void ptx_prune_48_pairs_max(
+    float s0, float s1, float s2, float s3, float s4, float s5, float s6, float s7,
+    float& oa, float& ob, float& oc, float& od, uint32_t& nib_out, float& gmax_out
+) {
+    float p0 = fmaxf(s0, s1);
+    float p1 = fmaxf(s2, s3);
+    float p2 = fmaxf(s4, s5);
+    float p3 = fmaxf(s6, s7);
+    gmax_out = fmaxf(fmaxf(p0, p1), fmaxf(p2, p3));
+    int t01 = (p0 >= p1) ? 1 : 0;
+    int t02 = (p0 >= p2) ? 1 : 0;
+    int t03 = (p0 >= p3) ? 1 : 0;
+    int t12 = (p1 >= p2) ? 1 : 0;
+    int t13 = (p1 >= p3) ? 1 : 0;
+    int t23 = (p2 >= p3) ? 1 : 0;
+    int r0 = t01 + t02 + t03;
+    int r1 = (1 - t01) + t12 + t13;
+    int r2 = (2 - t02 - t12) + t23;
+    int r3 = 3 - t03 - t13 - t23;
+    bool w0 = (r0 >= 2), w1 = (r1 >= 2), w2 = (r2 >= 2), w3 = (r3 >= 2);
+    int i0 = w0 ? 0 : (w1 ? 1 : 2);
+    oa = w0 ? s0 : (w1 ? s2 : s4);
+    ob = w0 ? s1 : (w1 ? s3 : s5);
+    int i1 = w3 ? 3 : (w2 ? 2 : 1);
+    oc = w3 ? s6 : (w2 ? s4 : s2);
+    od = w3 ? s7 : (w2 ? s5 : s3);
+    nib_out = static_cast<uint32_t>((i1 << 2) | i0);
+}
+
+__device__ __forceinline__ void ptx_gather_48_pairs_by_nib(
+    float a0, float b0, float a1, float b1, float a2, float b2, float a3, float b3,
+    uint32_t nib, float& o0, float& o1, float& o2, float& o3
+) {
+    uint32_t i0 = nib & 3u;
+    uint32_t i1 = (nib >> 2) & 3u;
+    o0 = (i0 == 0u) ? a0 : ((i0 == 1u) ? a1 : a2);
+    o1 = (i0 == 0u) ? b0 : ((i0 == 1u) ? b1 : b2);
+    o2 = (i1 == 3u) ? a3 : ((i1 == 2u) ? a2 : a1);
+    o3 = (i1 == 3u) ? b3 : ((i1 == 2u) ? b2 : b1);
+}
+
+// ----------------------------------------------------------------------------
+// 2:4 Element-Wise Structured Pruning (MXFP8) & Ordered Metadata Packers
+// ----------------------------------------------------------------------------
+
+__device__ __forceinline__ uint32_t ptx_prune_24_elems_abs(const float v[4], float out2[2]) {
+    float s0 = fabsf(v[0]), s1 = fabsf(v[1]), s2 = fabsf(v[2]), s3 = fabsf(v[3]);
+    int i0 = 0, i1 = 1;
+    float best0 = s0, best1 = s1;
+    if (s1 > s0) { i0 = 1; i1 = 0; best0 = s1; best1 = s0; }
+    if (s2 > best0)      { i1 = i0; best1 = best0; i0 = 2; best0 = s2; }
+    else if (s2 > best1) { i1 = 2;  best1 = s2; }
+    if (s3 > best0)      { i1 = i0; best1 = best0; i0 = 3; best0 = s3; }
+    else if (s3 > best1) { i1 = 3;  best1 = s3; }
+
+    int lo = (i0 < i1) ? i0 : i1;
+    int hi = (i0 < i1) ? i1 : i0;
+    out2[0] = (lo == 0) ? v[0] : ((lo == 1) ? v[1] : v[2]);
+    out2[1] = (hi == 3) ? v[3] : ((hi == 2) ? v[2] : v[1]);
+    return static_cast<uint32_t>(lo | (hi << 2));
+}
+
+__device__ __forceinline__ uint16_t ptx_pack_meta_nib4(
+    uint32_t n0, uint32_t n1, uint32_t n2, uint32_t n3
+) {
+    return static_cast<uint16_t>(
+        (n0 & 0xfu) | ((n1 & 0xfu) << 4) | ((n2 & 0xfu) << 8) | ((n3 & 0xfu) << 12)
+    );
+}
+
+__device__ __forceinline__ uint32_t ptx_pack_meta_nib8(
+    uint32_t n0, uint32_t n1, uint32_t n2, uint32_t n3,
+    uint32_t n4, uint32_t n5, uint32_t n6, uint32_t n7
+) {
+    return (n0 & 0xfu) | ((n1 & 0xfu) << 4) | ((n2 & 0xfu) << 8) | ((n3 & 0xfu) << 12)
+         | ((n4 & 0xfu) << 16) | ((n5 & 0xfu) << 20) | ((n6 & 0xfu) << 24) | ((n7 & 0xfu) << 28);
+}
+
+// ----------------------------------------------------------------------------
+// Block-32 4:8-Sparse NVFP4 Quantizer (32 FP32 -> 16 E2M1 + UE4M3 + 16-bit Meta)
+// ----------------------------------------------------------------------------
+
+template <bool USE_SR>
+__device__ __forceinline__ void ptx_quant_32_e2m1_sparse48(
+    const float f[32], float inv_outer, uint32_t sr_seed, uint32_t k0, uint32_t k1,
+    uint32_t& p0, uint32_t& p1, uint8_t& sf_out, uint16_t& e16_out
+) {
+    float kept[16];
+    uint32_t e16 = 0u;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        uint32_t nib = ptx_prune_48_pairs_l2(&f[g * 8], &kept[g * 4]);
+        e16 |= (nib << (g * 4));
+    }
+    e16_out = static_cast<uint16_t>(e16);
+    ptx_quant_16_e2m1_dense<USE_SR>(kept, inv_outer, sr_seed, k0, k1, p0, p1, sf_out);
+}

@@ -1,6 +1,6 @@
 /* ModelTape XProf SPA Controller — Navigation, API Data Fetching, Theme & TensorBoard Iframe Sync */
 
-import { escHtml, fmtNum, hideTooltip, spillBadgeHtml } from './views/utils.js';
+import { escHtml, fmtNum, hideTooltip, spillBadgeHtml } from './views/format.js';
 import { renderOverview } from './views/overview.js';
 import { renderOpProfile } from './views/op_profile.js';
 import { renderRoofline } from './views/roofline.js';

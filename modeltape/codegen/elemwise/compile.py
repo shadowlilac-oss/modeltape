@@ -6,7 +6,7 @@ import hashlib
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
-from modeltape.ir.fuse_elemwise import SubOp
+from modeltape.ir.passes.fuse_elemwise import SubOp
 from modeltape.ir.graph import Value
 
 
@@ -20,9 +20,9 @@ class GeneratedElemwiseKernel:
 COMMON_EW_HELPERS = r"""#include <cuda_bf16.h>
 #include <stdint.h>
 #include <math.h>
-#include "common/ptx_mem.cuh"
-#include "common/ptx_math.cuh"
-#include "common/ptx_quant.cuh"
+#include "common/ptx/ptx_mem.cuh"
+#include "common/ptx/ptx_math.cuh"
+#include "common/ptx/ptx_quant.cuh"
 #include "common/reduce.cuh"
 
 __device__ __forceinline__ u32x8 ew_load_bf16_16_pk(const __nv_bfloat16* ptr) {

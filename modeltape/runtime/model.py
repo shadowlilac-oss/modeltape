@@ -10,12 +10,12 @@ from modeltape.codegen.mem_plan import MemoryPlan, plan_memory
 from modeltape.dist.spec import DistConfig
 from modeltape.dsl.parser import parse_tape
 from modeltape.ir.autodiff import build_backward
-from modeltape.ir.distribute import apply_distributed_pass
-from modeltape.ir.fuse_elemwise import fuse_elementwise_chains
-from modeltape.ir.fuse_macro import fuse_macro_patterns
+from modeltape.ir.passes.distribute import apply_distributed_pass
+from modeltape.ir.passes.fuse_elemwise import fuse_elementwise_chains
+from modeltape.ir.passes.fuse_macro import fuse_macro_patterns
 from modeltape.ir.graph import IRGraph
 from modeltape.ir.lower import lower_program
-from modeltape.ir.shape_infer import infer_shapes
+from modeltape.ir.passes.shape_infer import infer_shapes
 from modeltape.runtime.safetensors_io import SafeTensors, load_safetensors, save_safetensors
 from modeltape.runtime.tensor import GpuTensor
 
@@ -24,7 +24,7 @@ class Model:
     """Compiles a .tape file into a flat SM121A SSA graph, static GPU arena, and CUDA-graphed runtime.
 
     Usage:
-        model = Model("./models/llama3_8b.tape", T=4096)
+        model = Model("./my_model.tape", T=4096)
         opt = QSOAP(model.params(), lr=3e-4, master_dtype="fp4")
         loss = model.fwd_bwd(tokens=toks, targets=tgts, pos=pos)
         opt.step()

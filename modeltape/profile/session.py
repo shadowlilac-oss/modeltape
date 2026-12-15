@@ -11,15 +11,15 @@ from typing import Any, Iterator
 
 from modeltape.ir.graph import Node
 from modeltape.ir.ops import OpKind
-from modeltape.profile.cost_model import (
+from modeltape.profile.analysis.cost_model import (
     _infer_seq_len,
     analyze_graph_costs,
     infer_active_precision,
 )
-from modeltape.profile.hw_spec import GB10_GRACE_CORES
-from modeltape.profile.kpis import compute_step_kpis
-from modeltape.profile.payload import assemble_profile_payload, save_profile_json
-from modeltape.profile.scopes import infer_node_scopes
+from modeltape.profile.analysis.hw_spec import GB10_GRACE_CORES
+from modeltape.profile.analysis.kpis import compute_step_kpis
+from modeltape.profile.export.payload import assemble_profile_payload, save_profile_json
+from modeltape.profile.analysis.scopes import infer_node_scopes
 from modeltape.profile.timer import _CudaEventTimer
 
 

@@ -14,6 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from modeltape.data import PackedDataLoader, PreTokenizedBinDataset
+from tests._dummy_models import DUMMY_DENSE_GQA
 from tests.data._helpers import (
     _has_cuda,
     _has_pkg,
@@ -181,8 +182,8 @@ def _check_sm121_llama_and_attn_isolation(
     from modeltape.runtime.tensor import GpuTensor
 
     D, H, H_kv, Dh, F_dim, L = 64, 4, 2, 16, 128, 2
-    m_llama = Model(
-        ROOT / "models" / "llama3_8b.tape",
+    m_llama = Model.from_source(
+        DUMMY_DENSE_GQA,
         cudagraph=True, L=L, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, MAX_DOCS=0, seed=7,
     )
     losses = []

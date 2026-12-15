@@ -6,8 +6,8 @@
 #include <cuda_bf16.h>
 #include <math.h>
 #include <stdint.h>
-#include "common/ptx_mem.cuh"
-#include "common/ptx_quant.cuh"
+#include "common/ptx/ptx_mem.cuh"
+#include "common/ptx/ptx_quant.cuh"
 #include "common/reduce.cuh"
 
 #define MT_DTYPE_BF16 0
