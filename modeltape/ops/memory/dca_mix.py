@@ -16,7 +16,9 @@ from modeltape.runtime.cuda_driver import c_i32, c_i64, c_ptr
 from modeltape.runtime.tensor import GpuTensor
 
 DCA_MIX_CU = "memory/dca_mix.cu"
-_DCA_PER_CH_CTAS = 48
+_DCA_FWD_CTAS = 192
+_DCA_PER_CH_CTAS = 96
+_DCA_SMEM_DB_LIMIT = 48 * 1024
 
 
 def _dca_meta(node: Node, n_fwd_ins: int) -> tuple[int, list[int], int, bool]:
@@ -106,10 +108,11 @@ def prepare_dca_mix(ctx: ExecContext, node: Node) -> None:
     ctx.alloc_scratch(node.id, "dh_ptrs", (K * 8,), "u8")
     ctx.alloc_scratch(node.id, "dw_f32", (M * D,), "f32")
     ctx.alloc_scratch(node.id, "db_f32", (M * K * D,) if b_per_ch else (M * K,), "f32")
-    smem_fast = (M * D * 4) if b_per_ch else (M * (D + K) * 4)
+    use_smem_db = b_per_ch and (M * (D + K * D) * 4 <= _DCA_SMEM_DB_LIMIT)
+    smem_fast = (M * (D + K * D) * 4) if use_smem_db else ((M * D * 4) if b_per_ch else (M * (D + K) * 4))
     use_fast = (M in (1, 3)) and (D % 16 == 0) and (D <= 4096) and (smem_fast <= 65536)
     if use_fast:
-        if b_per_ch:
+        if b_per_ch and not use_smem_db:
             _ensure_shared_db_part(ctx, min(T, _DCA_PER_CH_CTAS) * M * K * D)
         ctx.get_csrc_fn(DCA_MIX_CU, "mt_dca_mix_bwd_m1" if M == 1 else "mt_dca_mix_bwd_m3")
     else:
@@ -135,7 +138,7 @@ def launch_dca_mix(
         if M in (1, 3) and (D % 16 == 0) and D <= 4096:
             fn = ctx.get_csrc_fn(DCA_MIX_CU, "mt_dca_mix_fwd_m1" if M == 1 else "mt_dca_mix_fwd_m3")
             drv.launch(
-                fn, (T, 1, 1), (256, 1, 1),
+                fn, (min(T, _DCA_FWD_CTAS), 1, 1), (256, 1, 1),
                 [
                     c_ptr(h_ptrs.ptr), c_ptr(w_ptrs.ptr), c_ptr(b_ptrs.ptr), c_ptr(y_ptrs.ptr),
                     c_ptr(z_ptr), c_i32(T), c_i32(K), c_i32(D), c_i32(1 if b_per_ch else 0),
@@ -187,12 +190,13 @@ def launch_dca_mix(
     z_t = ctx.aux.get((fwd_out_id, "dca_z"))
     assert z_t is not None, f"Missing saved dca_z aux buffer for BWD_DCA_MIX node {node.id}"
 
-    smem_fast = (M * D * 4) if b_per_ch else (M * (D + K) * 4)
+    use_smem_db = b_per_ch and (M * (D + K * D) * 4 <= _DCA_SMEM_DB_LIMIT)
+    smem_fast = (M * (D + K * D) * 4) if use_smem_db else ((M * D * 4) if b_per_ch else (M * (D + K) * 4))
     use_fast = (M in (1, 3)) and (D % 16 == 0) and (D <= 4096) and (smem_fast <= 65536)
     if use_fast:
         fn = ctx.get_csrc_fn(DCA_MIX_CU, "mt_dca_mix_bwd_m1" if M == 1 else "mt_dca_mix_bwd_m3")
-        ctas = min(T, _DCA_PER_CH_CTAS) if b_per_ch else min(T, 128)
-        db_part_ptr = ctx.scratch[(-1, "dca_db_part")].ptr if (b_per_ch and need_db) else 0
+        ctas = min(T, _DCA_PER_CH_CTAS) if (b_per_ch and not use_smem_db) else min(T, 128)
+        db_part_ptr = ctx.scratch[(-1, "dca_db_part")].ptr if (b_per_ch and need_db and not use_smem_db) else 0
         drv.launch(
             fn, (ctas, 1, 1), (256, 1, 1),
             [
