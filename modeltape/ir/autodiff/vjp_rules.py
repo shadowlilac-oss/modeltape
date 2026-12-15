@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from modeltape.ir.graph import Node, Value
+from modeltape.ir.graph import Node, Value, numel
 from modeltape.ir.ops import ELEMWISE_POINTWISE_OPS, OpKind
 
 _COLLECTIVE_DUALS: dict[OpKind, OpKind] = {
@@ -275,13 +275,28 @@ def vjp_macro_op(
     else:
         dys = tuple(req_g(k) for k in range(len(nd.outputs)))
 
-    bwd_inputs = dys + ins + outs
+    ckpt_dt = str(nd.attrs.get("ckpt_dtype", "bf16") or "bf16").lower()
+    use_compact_ckpt = (
+        nd.op in (OpKind.FUSED_GATED_ACT, OpKind.PAIR_GLU)
+        and ckpt_dt in ("mxfp6", "mxfp8")
+        and len(ins) >= 2
+        and (numel(ins[0].shape) % 16 == 0)
+    )
+    if use_compact_ckpt:
+        bwd_inputs = dys
+        ckpt_attrs = {"n_fwd_ins": 0, "ckpt_fwd_out_id": outs[0].id}
+    elif nd.op in (OpKind.GEMM, OpKind.EMBED):
+        bwd_inputs = dys + ins
+        ckpt_attrs = {"n_fwd_ins": len(ins)}
+    else:
+        bwd_inputs = dys + ins + outs
+        ckpt_attrs = {"n_fwd_ins": len(ins)}
     out_specs = [(f"d_{ins[k].name}", ins[k].shape, ins[k].dtype) for k in diff_indices]
     bwd = ctx.graph.emit(
         bwd_op,
         bwd_inputs,
         out_specs,
-        attrs={**nd.attrs, "diff_indices": diff_indices, "n_out_grads": len(dys), "n_fwd_ins": len(ins)},
+        attrs={**nd.attrs, "diff_indices": diff_indices, "n_out_grads": len(dys), **ckpt_attrs},
         stream=nd.stream,
         stage=nd.stage,
         is_backward=True,

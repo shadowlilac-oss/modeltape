@@ -227,13 +227,12 @@ def launch_pair_glu_bwd(
     ctx: ExecContext, node: Node, ins: list[GpuTensor], outs: list[GpuTensor], stream: ctypes.c_void_p
 ) -> None:
     dys, fwd_ins, _, grad_map, fwd_out_ids = extract_bwd_parts(node, ins, outs)
-    g, u = fwd_ins[0], fwd_ins[1]
     dg, du = grad_map[0], grad_map[1]
-    n = g.numel
+    n = dys[0].numel
     n_blk = n // 16
     act_id = _GLU_ACT_MAP.get(str(node.attrs.get("act", "swiglu")).lower(), 0)
     ckpt_dt = str(node.attrs.get("ckpt_dtype", "bf16")).lower()
-    fid = fwd_out_ids[0] if fwd_out_ids else -1
+    fid = int(node.attrs.get("ckpt_fwd_out_id", fwd_out_ids[0] if fwd_out_ids else -1))
 
     mask_t = ctx.aux.get((fid, "pair_mask")) if fid >= 0 else None
     cg_d = ctx.aux.get((fid, "ckpt_g_data")) if (fid >= 0 and ckpt_dt in ("mxfp6", "mxfp8")) else None
@@ -242,6 +241,7 @@ def launch_pair_glu_bwd(
         u_d, u_s = ctx.aux.get((fid, "ckpt_u_data")), ctx.aux.get((fid, "ckpt_u_sf"))
         ckpt_id = QFMT_MAP[ckpt_dt]
     else:
+        g, u = fwd_ins[0], fwd_ins[1]
         g_d, g_s, u_d, u_s, ckpt_id = g, None, u, None, 0
 
     fn = ctx.get_csrc_fn(_GATED_QUANT_SRC, "mt_pair_glu_bwd")
