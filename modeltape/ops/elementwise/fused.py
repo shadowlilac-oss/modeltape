@@ -22,6 +22,10 @@ _GA_FWD_Q_FN = {
     3: "mt_gated_act_fwd_q_mxfp8_sp",
     4: "mt_gated_act_fwd_q_nvfp4_adap",
 }
+_GA_FWD_DUAL_FN = {
+    0: "mt_gated_act_fwd_dual_q_nvfp4_d",
+    2: "mt_gated_act_fwd_dual_q_mxfp8_d",
+}
 _GA_BWD_DUAL_FN = {
     (1, 3): "mt_gated_act_bwd_dual_nvfp4sp_mxfp8sp",
     (0, 0): "mt_gated_act_bwd_dual_nvfp4d_nvfp4d",
@@ -36,7 +40,24 @@ def prepare_fused_gated_gemm_quant(ctx: ExecContext, node: Node) -> None:
     from modeltape.ops.gemm.quant import _get_workspace, alloc_dual_dy_buffers
 
     st = ctx.streams.get(node.stream)
-    if node.op == OpKind.FUSED_GATED_ACT and "_fused_fwd_gemm_q" in node.attrs:
+    if node.op == OpKind.FUSED_GATED_ACT and "_fused_fwd_dual_gemm_q" in node.attrs:
+        slot_id, mode, tm, M, K = node.attrs["_fused_fwd_dual_gemm_q"]
+        out_id = node.outputs[0].id
+        pfx = f"qcf{slot_id}_"
+        is_fp8 = (mode == 2)
+        tk = 64 if is_fp8 else 128
+        mp_f, kp_f = cdiv(M, tm) * tm, cdiv(K, tk) * tk
+        _get_workspace(ctx, st, f"{pfx}aq", mp_f * (kp_f if is_fp8 else kp_f // 2))
+        _get_workspace(ctx, st, f"{pfx}sfa", (mp_f // tm) * (kp_f // tk) * tm * (4 if is_fp8 else 8))
+        kp_b, mp_b = cdiv(K, 128) * 128, cdiv(M, tk) * tk
+        ctx.alloc_aux(out_id, "dwx_q", (kp_b * (mp_b if is_fp8 else mp_b // 2),), "u8")
+        ctx.alloc_aux(out_id, "dwx_sf", ((kp_b // 128) * (mp_b // tk) * 128 * (4 if is_fp8 else 8),), "u8")
+        if not is_fp8:
+            _get_workspace(ctx, st, f"{pfx}sa", 16)
+            ctx.alloc_aux(out_id, "dwx_sp", (4,), "f32")
+            ctx.get_csrc_fn(_GATED_GEMM_Q_SRC, "mt_fast_amax_gated_fwd")
+        ctx.get_csrc_fn(_GATED_GEMM_Q_SRC, _GA_FWD_DUAL_FN[mode])
+    elif node.op == OpKind.FUSED_GATED_ACT and "_fused_fwd_gemm_q" in node.attrs:
         slot_id, mode, tm, _, M, K, _ = node.attrs["_fused_fwd_gemm_q"]
         pfx = f"qcf{slot_id}_"
         is_adap = (mode == 4)
@@ -189,6 +210,48 @@ def launch_gated_act_fwd(
         return
 
     act_type = _GLU_ACT_MAP.get(act_str, 0)
+    fgd = node.attrs.get("_fused_fwd_dual_gemm_q")
+    if fgd is not None:
+        from modeltape.ops.gemm.quant import _get_workspace
+
+        slot_id, mode, tm, M, K = fgd
+        pfx = f"qcf{slot_id}_"
+        is_fp8 = (mode == 2)
+        tk = 64 if is_fp8 else 128
+        mp_f, kp_f = cdiv(M, tm) * tm, cdiv(K, tk) * tk
+        kp_b, mp_b = cdiv(K, 128) * 128, cdiv(M, tk) * tk
+        aq_ptr = _get_workspace(ctx, stream, f"{pfx}aq", mp_f * (kp_f if is_fp8 else kp_f // 2)).ptr
+        sfa_ptr = _get_workspace(ctx, stream, f"{pfx}sfa", (mp_f // tm) * (kp_f // tk) * tm * (4 if is_fp8 else 8)).ptr
+        bq_ptr = ctx.get_aux(out_id, "dwx_q").ptr
+        sfb_ptr = ctx.get_aux(out_id, "dwx_sf").ptr
+        sp_ptr = 0
+        if not is_fp8:
+            sa_ptr = _get_workspace(ctx, stream, f"{pfx}sa", 16).ptr
+            sp_aux = ctx.get_aux(out_id, "dwx_sp").ptr
+            fn_am = ctx.get_csrc_fn(_GATED_GEMM_Q_SRC, "mt_fast_amax_gated_fwd")
+            ctx.drv.launch(
+                fn_am, (1, 1, 1), (256, 1, 1),
+                [c_ptr(g.ptr), c_ptr(u.ptr), c_ptr(sp_aux), c_i64(n), c_i32(act_type)],
+                stream,
+            )
+            ctx.drv.memcpy_d2d_async(sa_ptr, sp_aux, 16, stream)
+            sp_ptr = sp_aux
+        gx = cdiv(max(kp_f, kp_b), 128)
+        gy = cdiv(max(mp_f, mp_b), 128)
+        fn_fd = ctx.get_csrc_fn(_GATED_GEMM_Q_SRC, _GA_FWD_DUAL_FN[mode])
+        ctx.drv.launch(
+            fn_fd, (gx, gy, 1), (256, 1, 1),
+            [
+                c_ptr(g.ptr), c_ptr(u.ptr),
+                c_ptr(aq_ptr), c_ptr(sfa_ptr), c_ptr(sp_ptr),
+                c_ptr(bq_ptr), c_ptr(sfb_ptr),
+                c_i32(M), c_i32(K), c_i32(mp_f), c_i32(kp_f), c_i32(tm),
+                c_i32(kp_b), c_i32(mp_b), c_i32(act_type),
+            ],
+            stream,
+        )
+        return
+
     fgq = node.attrs.get("_fused_fwd_gemm_q")
     if fgq is not None:
         from modeltape.ops.gemm.quant import _get_workspace

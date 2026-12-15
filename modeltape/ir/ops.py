@@ -9,6 +9,7 @@ class OpKind(Enum):
     # --- Macro SM121A Forward Ops ---
     EMBED = auto()
     GEMM = auto()
+    GEMM_HORIZ = auto()
     ATTN = auto()
     SPARSE_INDEX = auto()
     SPARSE_INDEX_KL = auto()

@@ -286,12 +286,24 @@ def vjp_macro_op(
     if use_compact_ckpt:
         bwd_inputs = dys
         ckpt_attrs = {"n_fwd_ins": 0, "ckpt_fwd_out_id": outs[0].id}
-    elif nd.op in (OpKind.GEMM, OpKind.EMBED):
+    elif nd.op in (OpKind.GEMM, OpKind.EMBED, OpKind.FUSED_GATED_ACT):
         bwd_inputs = dys + ins
         ckpt_attrs = {"n_fwd_ins": len(ins)}
+    elif nd.op == OpKind.RMSNORM:
+        bwd_inputs = dys + ins
+        ckpt_attrs = {"n_fwd_ins": len(ins), "rmsnorm_fwd_out_id": outs[0].id}
+    elif nd.op == OpKind.RES_RMSNORM:
+        bwd_inputs = dys + ins + (outs[1],)
+        ckpt_attrs = {"n_fwd_ins": len(ins), "rmsnorm_fwd_out_id": outs[0].id}
     elif nd.op == OpKind.DCA_MIX:
         bwd_inputs = dys + ins
         ckpt_attrs = {"n_fwd_ins": len(ins), "dca_fwd_out_id": outs[0].id}
+    elif nd.op == OpKind.ROPE:
+        bwd_inputs = dys + (ins[-1],)
+        ckpt_attrs = {"n_fwd_ins": 1}
+    elif nd.op == OpKind.QK_NORM_ROPE:
+        bwd_inputs = dys + ins
+        ckpt_attrs = {"n_fwd_ins": len(ins), "qk_fwd_out_ids": [o.id for o in outs]}
     else:
         bwd_inputs = dys + ins + outs
         ckpt_attrs = {"n_fwd_ins": len(ins)}

@@ -104,6 +104,7 @@ def _resolve_or_init_master(
             ],
             stream,
         )
+        p.mark_dirty()
     return mode, q_data, q_scale, tensor_scale, inv_tensor_scale, False
 
 
@@ -461,6 +462,12 @@ class QAdafactor(Optimizer):
                         self.stream,
                     )
 
+        from modeltape.ops.gemm.weight_cache import refresh_param_weight_caches
+
+        refresh_param_weight_caches(
+            [p for p in self.params if p.grad is not None],
+            self.drv, self.stream, strict_spills=self._strict_spills, mark_dirty=True,
+        )
         if sync:
             self.drv.stream_sync(self.stream)
 

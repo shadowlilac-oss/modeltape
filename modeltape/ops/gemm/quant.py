@@ -291,6 +291,7 @@ def quantize_online_operands(
     b_ws_prefix: str = "",
     skip_a: bool = False,
     skip_b: bool = False,
+    b_override: tuple[int, int, int] | None = None,
 ) -> tuple[int, int, int, int, int, int, int, int, int, int]:
     """Allocate grow-once workspaces and quantize BF16 (A, B) into NVFP4/MXFP8 operands."""
     is_sparse = mode in (1, 3)
@@ -309,29 +310,34 @@ def quantize_online_operands(
     sf_row_b = 4 if is_mxfp8 else 8
 
     a_q_ws = _get_workspace(ctx, stream, f"{a_ws_prefix}aq", M_pad * k_phys_a)
-    b_q_ws = _get_workspace(ctx, stream, f"{b_ws_prefix}bq", N_pad * k_phys_b)
     sfa_ws = _get_workspace(ctx, stream, f"{a_ws_prefix}sfa", num_mt * num_kt * tm * sf_row_b)
-    sfb_ws = _get_workspace(ctx, stream, f"{b_ws_prefix}sfb", num_nt * num_kt * 128 * sf_row_b)
+    if b_override is not None:
+        b_q_ptr, sfb_ptr, sB_ov = b_override
+        skip_b = True
+    else:
+        b_q_ptr = _get_workspace(ctx, stream, f"{b_ws_prefix}bq", N_pad * k_phys_b).ptr
+        sfb_ptr = _get_workspace(ctx, stream, f"{b_ws_prefix}sfb", num_nt * num_kt * 128 * sf_row_b).ptr
+        sB_ov = 0
     e_ws = _get_workspace(ctx, stream, f"{a_ws_prefix}e", max(64, num_mt * num_kt * tm * 16)) if is_sparse else None
     e_ptr = e_ws.ptr if e_ws is not None else 0
 
     if not is_mxfp8:
         sA_in = _get_workspace(ctx, stream, f"{a_ws_prefix}sa", 16).ptr if a_ws_prefix else 0
-        sB_in = _get_workspace(ctx, stream, f"{b_ws_prefix}sb", 16).ptr if b_ws_prefix else 0
+        sB_in = sB_ov if b_override is not None else (_get_workspace(ctx, stream, f"{b_ws_prefix}sb", 16).ptr if b_ws_prefix else 0)
         sA_pair_ptr, sB_pair_ptr = _quantize_nvfp4_operands(
-            ctx, is_sparse, a_ptr, b_ptr, a_q_ws.ptr, b_q_ws.ptr, sfa_ws.ptr, sfb_ws.ptr, e_ptr,
+            ctx, is_sparse, a_ptr, b_ptr, a_q_ws.ptr, b_q_ptr, sfa_ws.ptr, sfb_ptr, e_ptr,
             M, N, K, M_pad, N_pad, K_pad, tm, op_mode, use_sr_a, sr_seed, stream,
             sA_pair_ptr=sA_in, sB_pair_ptr=sB_in, skip_a=skip_a, skip_b=skip_b,
         )
     else:
         sA_pair_ptr, sB_pair_ptr = 0, 0
         _quantize_mxfp8_operands(
-            ctx, is_sparse, a_ptr, b_ptr, a_q_ws.ptr, b_q_ws.ptr, sfa_ws.ptr, sfb_ws.ptr, e_ptr,
+            ctx, is_sparse, a_ptr, b_ptr, a_q_ws.ptr, b_q_ptr, sfa_ws.ptr, sfb_ptr, e_ptr,
             M, N, K, M_pad, N_pad, K_pad, tm, op_mode, use_sr_a, sr_seed, stream,
             skip_a=skip_a, skip_b=skip_b,
         )
 
-    return a_q_ws.ptr, b_q_ws.ptr, sfa_ws.ptr, sfb_ws.ptr, e_ptr, sA_pair_ptr, sB_pair_ptr, M_pad, N_pad, K_pad
+    return a_q_ws.ptr, b_q_ptr, sfa_ws.ptr, sfb_ptr, e_ptr, sA_pair_ptr, sB_pair_ptr, M_pad, N_pad, K_pad
 
 
 _DUAL_DY_FN_MAP: dict[tuple[int, int], str] = {

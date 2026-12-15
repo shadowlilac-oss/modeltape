@@ -50,12 +50,15 @@ class MemoryPlan:
 def plan_memory(graph: IRGraph) -> MemoryPlan:
     """Compute exact static offsets inside one contiguous GPU arena for all intermediate buffers."""
     n_nodes = len(graph.nodes)
-    # 1. Track zero-copy VIEW aliasing back to root Value
+    # 1. Track zero-copy VIEW aliasing & compiler-verified in-place accumulator aliasing back to root Value
     alias_root: dict[int, int] = {}
     for nd in graph.nodes:
         if nd.op in VIEW_OPS and nd.inputs and nd.outputs:
             src_id = nd.inputs[0].id
             alias_root[nd.outputs[0].id] = alias_root.get(src_id, src_id)
+        for out_idx, in_idx in nd.attrs.get("_inplace_aliases", ()):
+            src_id = nd.inputs[in_idx].id
+            alias_root[nd.outputs[out_idx].id] = alias_root.get(src_id, src_id)
 
     def root_of(vid: int) -> int:
         return alias_root.get(vid, vid)
@@ -75,13 +78,23 @@ def plan_memory(graph: IRGraph) -> MemoryPlan:
         root_of(g.id) for g in graph.param_grads.values()
     } | {root_of(g.id) for g in graph.input_grads.values()}
 
+    dead_output_ids: set[int] = set()
+    for nd in graph.nodes:
+        for oi in nd.attrs.get("_dead_outputs", ()):
+            if 0 <= int(oi) < len(nd.outputs):
+                dead_output_ids.add(nd.outputs[int(oi)].id)
+
     for step, nd in enumerate(graph.nodes):
         for iv in nd.inputs:
+            if iv.id in dead_output_ids:
+                continue
             r = root_of(iv.id)
             if r not in persistent_ids:
                 death[r] = max(death.get(r, step), step)
         for ov in nd.outputs:
             vals_by_id[ov.id] = ov
+            if ov.id in dead_output_ids:
+                continue
             if ov.id in alias_root:
                 r = root_of(ov.id)
                 if r not in persistent_ids:

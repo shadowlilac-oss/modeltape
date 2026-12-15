@@ -6,12 +6,13 @@ import ctypes
 
 from modeltape.ir.graph import Node, numel
 from modeltape.ir.ops import OpKind
-from modeltape.ops._ctx import ExecContext, extract_bwd_parts
+from modeltape.ops._ctx import ExecContext, cdiv, extract_bwd_parts
 from modeltape.runtime.cuda_driver import c_f32, c_i32, c_i64, c_ptr
 from modeltape.runtime.tensor import GpuTensor
 
 SM121A_NUM_SMS = 48
 _RMSNORM_SRC = "elementwise/rmsnorm.cu"
+_RMSNORM_GEMM_Q_SRC = "elementwise/rmsnorm_gemm_quant.cu"
 
 
 def _rmsnorm_tpb(D: int) -> int:
@@ -22,6 +23,62 @@ def _rmsnorm_tpb(D: int) -> int:
     return 256
 
 
+def _launch_norm_gemm_q(
+    ctx: ExecContext,
+    node: Node,
+    a: GpuTensor,
+    b: GpuTensor | None,
+    w: GpuTensor,
+    normed_out: GpuTensor,
+    sum_out: GpuTensor | None,
+    ir_t: GpuTensor | None,
+    eps: float,
+    w_off: float,
+    stream: ctypes.c_void_p,
+) -> None:
+    from modeltape.ops.gemm.quant import _get_workspace
+
+    slot_id, mode, tm, M, K, need_bf16 = node.attrs["_fused_norm_gemm_q"]
+    pfx = f"qcf{slot_id}_"
+    is_fp8 = (mode == 2)
+    tk = 64 if is_fp8 else 128
+    mp, kp = cdiv(M, tm) * tm, cdiv(K, tk) * tk
+    kpa = kp if is_fp8 else (kp // 2)
+    aq_ptr = _get_workspace(ctx, stream, f"{pfx}aq", mp * kpa).ptr
+    sfa_ptr = _get_workspace(ctx, stream, f"{pfx}sfa", (mp // tm) * (kp // tk) * tm * (4 if is_fp8 else 8)).ptr
+    sa_ptr = _get_workspace(ctx, stream, f"{pfx}sa", 16).ptr if not is_fp8 else 0
+    if sa_ptr:
+        fn_am = ctx.get_csrc_fn(_RMSNORM_GEMM_Q_SRC, "mt_fast_amax_rmsnorm_fwd")
+        ctx.drv.launch(
+            fn_am, (1, 1, 1), (256, 1, 1),
+            [
+                c_ptr(a.ptr), c_ptr(b.ptr if b is not None else 0), c_ptr(w.ptr),
+                c_ptr(sa_ptr), c_i64(M), c_i32(K), c_f32(eps), c_f32(w_off),
+            ],
+            stream,
+        )
+    has_res = b is not None
+    fn_name = (
+        ("mt_res_rmsnorm_fwd_q_mxfp8_d" if is_fp8 else "mt_res_rmsnorm_fwd_q_nvfp4_d")
+        if has_res
+        else ("mt_rmsnorm_fwd_q_mxfp8_d" if is_fp8 else "mt_rmsnorm_fwd_q_nvfp4_d")
+    )
+    fn = ctx.get_csrc_fn(_RMSNORM_GEMM_Q_SRC, fn_name)
+    ctx.drv.launch(
+        fn, (mp, 1, 1), (256, 1, 1),
+        [
+            c_ptr(a.ptr), c_ptr(b.ptr if b is not None else 0), c_ptr(w.ptr),
+            c_ptr(normed_out.ptr if need_bf16 else 0),
+            c_ptr(sum_out.ptr if sum_out is not None else 0),
+            c_ptr(ir_t.ptr if ir_t is not None else 0),
+            c_ptr(aq_ptr), c_ptr(sfa_ptr), c_ptr(sa_ptr),
+            c_i32(M), c_i32(K), c_i32(mp), c_i32(kp), c_i32(tm),
+            c_f32(eps), c_f32(w_off),
+        ],
+        stream,
+    )
+
+
 def prepare_norms(ctx: ExecContext, node: Node) -> None:
     op = node.op
     if op in (OpKind.RMSNORM, OpKind.RES_RMSNORM):
@@ -29,6 +86,27 @@ def prepare_norms(ctx: ExecContext, node: Node) -> None:
         D = node.inputs[0].shape[-1]
         out_id = node.outputs[0].id
         ctx.alloc_aux(out_id, "inv_rms", (rows,), "f32")
+        if "_fused_norm_gemm_q" in node.attrs:
+            from modeltape.ops.gemm.quant import _get_workspace
+
+            slot_id, mode, tm, M, K, _ = node.attrs["_fused_norm_gemm_q"]
+            st = ctx.streams.get(node.stream)
+            pfx = f"qcf{slot_id}_"
+            is_fp8 = (mode == 2)
+            tk = 64 if is_fp8 else 128
+            mp, kp = cdiv(M, tm) * tm, cdiv(K, tk) * tk
+            _get_workspace(ctx, st, f"{pfx}aq", mp * (kp if is_fp8 else kp // 2))
+            _get_workspace(ctx, st, f"{pfx}sfa", (mp // tm) * (kp // tk) * tm * (4 if is_fp8 else 8))
+            if not is_fp8:
+                _get_workspace(ctx, st, f"{pfx}sa", 16)
+                ctx.get_csrc_fn(_RMSNORM_GEMM_Q_SRC, "mt_fast_amax_rmsnorm_fwd")
+            has_res = (op == OpKind.RES_RMSNORM)
+            fn_name = (
+                ("mt_res_rmsnorm_fwd_q_mxfp8_d" if is_fp8 else "mt_res_rmsnorm_fwd_q_nvfp4_d")
+                if has_res
+                else ("mt_rmsnorm_fwd_q_mxfp8_d" if is_fp8 else "mt_rmsnorm_fwd_q_nvfp4_d")
+            )
+            ctx.get_csrc_fn(_RMSNORM_GEMM_Q_SRC, fn_name)
         out_q = str(node.attrs.get("out_quant", "bf16") or "bf16").lower()
         if out_q in ("nvfp4", "mxfp8", "mxfp6", "mxfp4") and (D % 16 == 0):
             from modeltape.ops.elementwise.quant_fused import blk16_data_bytes
@@ -53,6 +131,9 @@ def launch_rmsnorm_fwd(
     w_off = float(node.attrs.get("w_offset", 0.0))
     out_id = node.outputs[0].id
     ir_t = ctx.aux.get((out_id, "inv_rms"))
+    if "_fused_norm_gemm_q" in node.attrs:
+        _launch_norm_gemm_q(ctx, node, x, None, w, y, None, ir_t, eps, w_off, stream)
+        return
     out_q = str(node.attrs.get("out_quant", "bf16") or "bf16").lower()
     if out_q in ("nvfp4", "mxfp8", "mxfp6", "mxfp4") and (D % 16 == 0) and (out_id, "q_data") in ctx.aux:
         from modeltape.ops.elementwise.quant_fused import launch_dequant_blk16_to_bf16, launch_res_rmsnorm_quant_fwd
@@ -84,7 +165,8 @@ def launch_rmsnorm_bwd(
     D = x.shape[-1]
     eps = float(node.attrs.get("eps", 1e-6))
     w_off = float(node.attrs.get("w_offset", 0.0))
-    ir_t = ctx.aux.get((fwd_out_ids[0], "inv_rms")) if fwd_out_ids else None
+    fid = node.attrs.get("rmsnorm_fwd_out_id", fwd_out_ids[0] if fwd_out_ids else -1)
+    ir_t = ctx.aux.get((int(fid), "inv_rms")) if int(fid) >= 0 else None
     ir_ptr = ir_t.ptr if ir_t is not None else 0
     tpb = _rmsnorm_tpb(D)
     use_smem = 1 if (D * 4 <= 81920 and (D % 4 == 0)) else 0
@@ -117,6 +199,9 @@ def launch_res_rmsnorm_fwd(
     w_off = float(node.attrs.get("w_offset", 0.0))
     out_id = node.outputs[0].id
     ir_t = ctx.aux.get((out_id, "inv_rms"))
+    if "_fused_norm_gemm_q" in node.attrs:
+        _launch_norm_gemm_q(ctx, node, a, b, w, normed_out, sum_out, ir_t, eps, w_off, stream)
+        return
     out_q = str(node.attrs.get("out_quant", "bf16") or "bf16").lower()
     if out_q in ("nvfp4", "mxfp8", "mxfp6", "mxfp4") and (D % 16 == 0) and (out_id, "q_data") in ctx.aux:
         from modeltape.ops.elementwise.quant_fused import launch_dequant_blk16_to_bf16, launch_res_rmsnorm_quant_fwd
@@ -146,7 +231,7 @@ def launch_res_rmsnorm_bwd(
     dys, fwd_ins, fwd_outs, grad_map, fwd_out_ids = extract_bwd_parts(node, ins, outs)
     d_norm, d_sum = dys[0], dys[1]
     w = fwd_ins[2]
-    sum_in = fwd_outs[1]
+    sum_in = fwd_outs[0] if len(fwd_outs) == 1 else fwd_outs[1]
     da, db, dw = grad_map[0], grad_map[1], grad_map[2]
     dw_f32 = ctx.get_scratch(node.id, "dw_f32")
     drv.memset_async(dw_f32.ptr, 0, dw_f32.nbytes, stream)
@@ -154,7 +239,8 @@ def launch_res_rmsnorm_bwd(
     D = sum_in.shape[-1]
     eps = float(node.attrs.get("eps", 1e-6))
     w_off = float(node.attrs.get("w_offset", 0.0))
-    ir_t = ctx.aux.get((fwd_out_ids[0], "inv_rms")) if fwd_out_ids else None
+    fid = node.attrs.get("rmsnorm_fwd_out_id", fwd_out_ids[0] if fwd_out_ids else -1)
+    ir_t = ctx.aux.get((int(fid), "inv_rms")) if int(fid) >= 0 else None
     ir_ptr = ir_t.ptr if ir_t is not None else 0
     tpb = _rmsnorm_tpb(D)
     use_smem = 1 if (D * 4 <= 81920 and (D % 4 == 0)) else 0
