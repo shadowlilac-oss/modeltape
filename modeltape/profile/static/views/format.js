@@ -1,4 +1,4 @@
-/* Shared formatters, badges, theme colors, and floating tooltip helpers. */
+/* Shared formatters, flat text tags, theme colors, and floating tooltip helpers. */
 
 export function escHtml(str) {
   return String(str ?? '')
@@ -50,6 +50,10 @@ export function precLabel(p) {
   const map = {
     nvfp4: 'NVFP4',
     nvfp4_sparse: 'NVFP4-SP',
+    nvfp4_adaptive: 'NVFP4-AD',
+    nvfp4_adaptive_mixed: 'NVFP4-MX',
+    nvfp4_mixed: 'NVFP4-MX',
+    nvfp4_pair_glu: 'NVFP4-PG',
     mxfp8: 'MXFP8',
     mxfp8_sparse: 'MXFP8-SP',
     bf16: 'BF16',
@@ -61,27 +65,23 @@ export function precLabel(p) {
 }
 
 export function precisionBadgeHtml(p) {
-  const key = String(p || 'bf16').toLowerCase();
-  return `<span class="badge badge-${escHtml(key)}">${escHtml(precLabel(key))}</span>`;
+  return `<span class="tag-plain">${escHtml(precLabel(p))}</span>`;
 }
 
 export function spillBadgeHtml(spills) {
   const s = Number(spills || 0);
-  if (s === 0) {
-    return `<span class="badge badge-spill-ok" title="SM121A 0-spill gate passed">0B spill</span>`;
-  }
-  return `<span class="badge badge-spill-err" title="Register spill detected!">${s}B SPILL</span>`;
+  if (s === 0) return `<span class="tag-muted">0 B</span>`;
+  return `<span class="tag-err">${s} B</span>`;
 }
 
 export function boundBadgeHtml(b) {
-  const k = String(b || 'Memory').toLowerCase();
-  return `<span class="badge badge-${escHtml(k)}">${escHtml(b || 'Memory')}</span>`;
+  return `<span class="tag-muted">${escHtml(b || 'Memory')}</span>`;
 }
 
 export function phaseBadgeHtml(phase) {
   const p = String(phase || 'fwd').toLowerCase();
-  const lbl = p === 'recompute' ? '@RECOMP' : p.toUpperCase();
-  return `<span class="badge badge-${escHtml(p)}">${escHtml(lbl)}</span>`;
+  if (p === 'recompute') return `<span class="tag-warn">@rc</span>`;
+  return `<span class="tag-muted">${escHtml(p)}</span>`;
 }
 
 export const CATEGORY_COLORS = {
@@ -135,9 +135,9 @@ export function showTooltip(x, y, html) {
   if (!el) return;
   el.innerHTML = html;
   el.hidden = false;
-  const pad = 14;
-  const w = el.offsetWidth || 240;
-  const h = el.offsetHeight || 100;
+  const pad = 12;
+  const w = el.offsetWidth || 220;
+  const h = el.offsetHeight || 90;
   let left = x + pad;
   let top = y + pad;
   if (left + w > window.innerWidth - 10) left = Math.max(8, x - w - pad);

@@ -1,4 +1,4 @@
-/* Tab 6: Classic TensorBoard Model Graph Explorer — Interactive Pan/Zoom Hierarchical Collapsible DAG */
+/* Model Graph: pan/zoom hierarchical collapsible DAG */
 
 import { escHtml, getThemeColors, hideTooltip, showTooltip } from './format.js';
 import { renderLegendHtml } from './graph/styles.js';
@@ -71,32 +71,30 @@ export function renderGraphViewer(container, data) {
 
   container.classList.add('full-bleed');
   container.innerHTML = `
-    <div class="page-header" style="margin-bottom:10px">
+    <div class="view-bar" style="margin-bottom:8px">
       <div>
-        <h1 class="page-title">Model Graph Explorer — ${escHtml(data.model_name || 'IRGraph')}</h1>
-        <p class="page-subtitle">
-          Interactive collapsible .tape block DAG &middot; click any block header or <strong>[+]</strong> to expand inner SSA ops &middot; scroll to zoom, drag to pan
-        </p>
+        <span class="view-title">Model Graph</span>
+        <span class="view-meta mono">${escHtml(data.model_name || 'IRGraph')}</span>
       </div>
       <div class="toolbar-group">
-        <div class="pill-group" id="gv-dir-pills">
-          <button class="pill-btn ${initBwd ? '' : 'active'}" data-bwd="0">Forward Only</button>
-          <button class="pill-btn ${initBwd ? 'active' : ''}" data-bwd="1">Fwd + Bwd</button>
+        <div class="seg-group" id="gv-dir-pills">
+          <button class="seg-btn ${initBwd ? '' : 'active'}" data-bwd="0">Fwd</button>
+          <button class="seg-btn ${initBwd ? 'active' : ''}" data-bwd="1">Fwd + Bwd</button>
         </div>
-        <label class="select-field" style="height:30px;padding:2px 8px">
-          <span class="select-label">Color</span>
+        <label class="select-inline">
+          <span>Color</span>
           <select id="gv-color-by">
             <option value="structure" ${initColor === 'structure' ? 'selected' : ''}>Structure</option>
-            <option value="heat" ${initColor === 'heat' ? 'selected' : ''}>Kernel Time Heat</option>
+            <option value="heat" ${initColor === 'heat' ? 'selected' : ''}>Time</option>
             <option value="precision" ${initColor === 'precision' ? 'selected' : ''}>Precision</option>
             <option value="stream" ${initColor === 'stream' ? 'selected' : ''}>Stream</option>
           </select>
         </label>
-        <input type="search" id="gv-search" class="search-input" placeholder="Search block or op…">
+        <input type="search" id="gv-search" class="search-input" placeholder="Find block / op">
         <button class="btn" id="gv-expand-1">Expand Layer</button>
         <button class="btn" id="gv-expand-all">Expand All</button>
-        <button class="btn" id="gv-collapse-all">Collapse All</button>
-        <button class="btn" id="gv-fit">Fit View</button>
+        <button class="btn" id="gv-collapse-all">Collapse</button>
+        <button class="btn" id="gv-fit">Fit</button>
       </div>
     </div>
 
@@ -106,7 +104,7 @@ export function renderGraphViewer(container, data) {
         <div class="graph-legend-bar" id="gv-legend"></div>
         <div class="graph-minimap" id="gv-minimap"></div>
       </div>
-      <aside class="card graph-inspector" id="gv-inspector"></aside>
+      <aside class="panel graph-inspector" id="gv-inspector"></aside>
     </div>`;
 
   const stage = container.querySelector('#gv-stage');
@@ -205,8 +203,7 @@ export function renderGraphViewer(container, data) {
           e.clientX,
           e.clientY,
           `<div class="tt-title">${escHtml(box.label)}</div>
-           <div class="tt-row"><span class="tt-k">Details</span><span class="tt-v">${escHtml(box.sub || '')}</span></div>
-           ${box.type === 'scope_collapsed' ? `<div class="tt-row"><span class="tt-k">Action</span><span class="tt-v">Click to expand inner ops</span></div>` : ''}`
+           <div class="tt-row"><span class="tt-k">Info</span><span class="tt-v">${escHtml(box.sub || '')}</span></div>`
         );
       });
       el.addEventListener('mouseleave', hideTooltip);
@@ -247,9 +244,9 @@ export function renderGraphViewer(container, data) {
   });
   window.addEventListener('mouseup', () => { state.dragging = false; });
 
-  container.querySelectorAll('#gv-dir-pills .pill-btn').forEach((btn) => {
+  container.querySelectorAll('#gv-dir-pills .seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      container.querySelectorAll('#gv-dir-pills .pill-btn').forEach((b) => b.classList.remove('active'));
+      container.querySelectorAll('#gv-dir-pills .seg-btn').forEach((b) => b.classList.remove('active'));
       btn.classList.add('active');
       state.includeBwd = btn.dataset.bwd === '1';
       renderGraph(true);

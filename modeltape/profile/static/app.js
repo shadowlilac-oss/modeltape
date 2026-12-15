@@ -1,6 +1,6 @@
-/* ModelTape XProf SPA Controller — Navigation, API Data Fetching, Theme & TensorBoard Iframe Sync */
+/* ModelTape Profiler SPA Controller: Run/Step/Tool navigation & TensorBoard reload hook */
 
-import { escHtml, fmtNum, hideTooltip, spillBadgeHtml } from './views/format.js';
+import { escHtml, hideTooltip } from './views/format.js';
 import { renderOverview } from './views/overview.js';
 import { renderOpProfile } from './views/op_profile.js';
 import { renderRoofline } from './views/roofline.js';
@@ -24,21 +24,17 @@ const state = {
   runId: '',
   step: 'all',
   tool: 'overview',
-  lastOverview: null,
   lastPayload: null,
   sidebarCollapsed: false,
 };
 
 const elRun = document.getElementById('select-run');
 const elStep = document.getElementById('select-step');
-const elTool = document.getElementById('select-tool');
-const elMode = document.getElementById('badge-mode');
+const elMeta = document.getElementById('sidebar-meta');
 const elMain = document.getElementById('main-view');
 const elSidebar = document.getElementById('sidebar');
-const elSideSummary = document.getElementById('sidebar-summary');
 const elThemeBtn = document.getElementById('btn-theme');
 const elThemeIcon = document.getElementById('theme-icon');
-const elThemeLabel = document.getElementById('theme-label');
 
 function parseUrlParams() {
   const sp = new URLSearchParams(window.location.search);
@@ -56,14 +52,13 @@ function parseUrlParams() {
 
 function updateThemeButton() {
   const dark = document.documentElement.getAttribute('data-theme') === 'dark';
-  elThemeLabel.textContent = dark ? 'Light' : 'Dark';
+  elThemeBtn.title = dark ? 'Switch to light theme' : 'Switch to dark theme';
   elThemeIcon.innerHTML = dark
-    ? `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>`
-    : `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+    ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>`
+    : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
 }
 
 function syncNavUI() {
-  elTool.value = state.tool;
   document.querySelectorAll('.nav-item[data-tool]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.tool === state.tool);
   });
@@ -71,7 +66,7 @@ function syncNavUI() {
 
 function populateStepSelector(runMeta) {
   const steps = runMeta?.steps || [];
-  let html = `<option value="all">Average (${steps.length} step${steps.length === 1 ? '' : 's'})</option>`;
+  let html = `<option value="all">Avg (${steps.length} step${steps.length === 1 ? '' : 's'})</option>`;
   steps.forEach((s) => {
     html += `<option value="${s}">Step ${s}</option>`;
   });
@@ -82,32 +77,22 @@ function populateStepSelector(runMeta) {
   elStep.value = state.step;
 }
 
-function updateSidebarSummary(runMeta) {
+function updateSidebarMeta(runMeta) {
+  if (!elMeta) return;
   if (!runMeta) {
-    elSideSummary.innerHTML = '';
+    elMeta.textContent = '';
     return;
   }
   const modeLabel =
-    runMeta.mode === 'live_cuevent' ? 'Live cuEvent'
-    : runMeta.mode === 'recorded' ? 'Recorded'
-    : 'Static Est.';
-  elMode.textContent = modeLabel;
-  elMode.classList.toggle('live', runMeta.mode === 'live_cuevent');
-
-  elSideSummary.innerHTML = `
-    <div class="sum-title">${escHtml(runMeta.model_name)}</div>
-    <div class="sum-row"><span>MFU</span><strong class="mono">${Number(runMeta.mfu_pct || 0).toFixed(1)}%</strong></div>
-    <div class="sum-row"><span>Goodput</span><strong class="mono">${Number(runMeta.goodput_pct || 0).toFixed(1)}%</strong></div>
-    <div class="sum-row"><span>Steps</span><strong class="mono">${runMeta.num_steps || 1}</strong></div>
-    <div class="sum-row"><span>Gate</span><span>${spillBadgeHtml(runMeta.max_spill_bytes || 0)}</span></div>
-  `;
+    runMeta.mode === 'live_cuevent' ? 'cuEvent'
+    : runMeta.mode === 'recorded' ? 'recorded'
+    : 'static';
+  elMeta.textContent = `${runMeta.model_name || ''} · ${modeLabel}`;
 }
 
 async function fetchJson(url) {
   const resp = await fetch(url, { cache: 'no-store' });
-  if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status} loading ${url}`);
-  }
+  if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${url}`);
   return resp.json();
 }
 
@@ -121,18 +106,15 @@ async function loadRuns() {
   }
 
   if (!state.runs.length) {
-    elRun.innerHTML = `<option value="">No runs found</option>`;
-    elStep.innerHTML = `<option value="all">—</option>`;
-    elMain.innerHTML = `
-      <div class="empty-state">
-        <h3>No ModelTape profile runs found in logdir</h3>
-        <p>Run <code class="mono">with model.profile("./runs/exp1") as prof:</code> or <code class="mono">model.export_graph_profile("./runs/exp1")</code>.</p>
-      </div>`;
+    elRun.innerHTML = `<option value="">No runs</option>`;
+    elStep.innerHTML = `<option value="all">-</option>`;
+    elMeta.textContent = '';
+    elMain.innerHTML = `<div class="empty-state"><h3>No profile runs in logdir</h3></div>`;
     return false;
   }
 
   elRun.innerHTML = state.runs
-    .map((r) => `<option value="${escHtml(r.id)}">${escHtml(r.run_name)} (${escHtml(r.model_name)})</option>`)
+    .map((r) => `<option value="${escHtml(r.id)}">${escHtml(r.run_name)}</option>`)
     .join('');
 
   if (!state.runId || !state.runs.some((r) => r.id === state.runId)) {
@@ -141,7 +123,7 @@ async function loadRuns() {
   elRun.value = state.runId;
   const activeMeta = state.runs.find((r) => r.id === state.runId);
   populateStepSelector(activeMeta);
-  updateSidebarSummary(activeMeta);
+  updateSidebarMeta(activeMeta);
   return true;
 }
 
@@ -200,11 +182,10 @@ async function loadCurrentView() {
   }
 }
 
-// Wire controls
 document.getElementById('btn-toggle-sidebar').addEventListener('click', () => {
   state.sidebarCollapsed = !state.sidebarCollapsed;
   elSidebar.classList.toggle('collapsed', state.sidebarCollapsed);
-  setTimeout(renderActivePayload, 160);
+  setTimeout(renderActivePayload, 140);
 });
 
 elRun.addEventListener('change', () => {
@@ -212,18 +193,12 @@ elRun.addEventListener('change', () => {
   state.step = 'all';
   const meta = state.runs.find((r) => r.id === state.runId);
   populateStepSelector(meta);
-  updateSidebarSummary(meta);
+  updateSidebarMeta(meta);
   loadCurrentView();
 });
 
 elStep.addEventListener('change', () => {
   state.step = elStep.value;
-  loadCurrentView();
-});
-
-elTool.addEventListener('change', () => {
-  state.tool = elTool.value;
-  syncNavUI();
   loadCurrentView();
 });
 
@@ -255,12 +230,10 @@ window.addEventListener('resize', () => {
   window.__mtResizeTimer = setTimeout(renderActivePayload, 120);
 });
 
-// TensorBoard iframe reload hook (exact openxla/xprof convention)
 document.addEventListener('tensorboard-reload', async () => {
   if (await loadRuns()) await loadCurrentView();
 });
 
-// Boot
 parseUrlParams();
 updateThemeButton();
 syncNavUI();

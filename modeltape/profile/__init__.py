@@ -1,4 +1,4 @@
-"""ModelTape XProf — Zero-Overhead GB10 SM121A Profiler, TensorBoard Plugin & Classic Model Graph Explorer."""
+"""ModelTape XProf: Zero-Overhead GB10 SM121A Profiler, TensorBoard Plugin & Model Graph Explorer."""
 
 from __future__ import annotations
 
