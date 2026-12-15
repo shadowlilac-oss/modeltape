@@ -39,8 +39,11 @@ from modeltape.train.schedule import (
     WSDSchedule,
     schedule_from_state_dict,
 )
+from modeltape.train.trainer import Trainer
 
 __all__ = [
+    # trainer
+    "Trainer",
     # grad
     "GradAccumulator",
     "GradStepReport",

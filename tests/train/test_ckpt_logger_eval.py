@@ -424,14 +424,15 @@ def test_8_plumbing_overhead_benchmark() -> None:
     full_rounds: list[float] = []
     with tempfile.TemporaryDirectory(prefix="mt_bench_tb_") as td:
         with ScalarLogger(td, flush_every=100) as logger:
-            for rnd in range(2):
+            def _run_bare() -> float:
                 t0 = time.perf_counter()
                 for _ in range(10):
                     model.fwd_bwd(tokens=first_b.tokens, targets=first_b.targets, pos=first_b.pos)
                     opt.step()
                 opt.drv.ctx_sync()
-                bare_rounds.append((time.perf_counter() - t0) * 1000.0 / 10)
+                return (time.perf_counter() - t0) * 1000.0 / 10
 
+            def _run_full(base_step: int) -> float:
                 t0 = time.perf_counter()
                 for s in range(10):
                     b = next(it)
@@ -441,9 +442,15 @@ def test_8_plumbing_overhead_benchmark() -> None:
                     gnorm = clip_grad_norm(model.params(), max_norm=5.0)
                     if math.isfinite(gnorm):
                         opt.step()
-                    logger.log({"train/loss": loss_val, "train/lr": lr, "train/grad_norm": gnorm}, step=rnd * 10 + s)
+                    logger.log({"train/loss": loss_val, "train/lr": lr, "train/grad_norm": gnorm}, step=base_step + s)
                 opt.drv.ctx_sync()
-                full_rounds.append((time.perf_counter() - t0) * 1000.0 / 10)
+                return (time.perf_counter() - t0) * 1000.0 / 10
+
+            # Symmetric ABBA ordering cancels GB10 thermal boost drift cleanly
+            bare_rounds.append(_run_bare())
+            full_rounds.append(_run_full(0))
+            full_rounds.append(_run_full(10))
+            bare_rounds.append(_run_bare())
 
     bare_ms = sum(bare_rounds) / len(bare_rounds)
     full_ms = sum(full_rounds) / len(full_rounds)

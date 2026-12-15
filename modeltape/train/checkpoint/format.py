@@ -228,10 +228,12 @@ def write_snapshot_to_disk(snap: CheckpointSnapshot) -> Path:
 
 
 def find_latest_checkpoint(root_dir: str | Path) -> Path | None:
-    """Locate the latest valid checkpoint directory inside `root_dir` (or None if none exist)."""
+    """Locate the latest valid checkpoint directory inside `root_dir` (or `root_dir` itself if it is a checkpoint)."""
     root = Path(root_dir)
     if not root.is_dir():
         return None
+    if (root / "train_state.json").is_file():
+        return root
     latest_txt = root / "latest_checkpoint.txt"
     if latest_txt.is_file():
         name = latest_txt.read_text(encoding="utf-8").strip()

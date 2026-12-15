@@ -202,6 +202,7 @@ class GradStepReport:
     stepped: bool
     clipped: bool
     skipped_steps: int
+    lr: float | None = None
 
 
 class NonFiniteGradGuard:
@@ -236,9 +237,10 @@ class NonFiniteGradGuard:
         *,
         param_groups: Sequence[Any] | None = None,
         base_lr: float | None = None,
+        scheduler: Any = None,
         sync: bool = True,
     ) -> GradStepReport:
-        """Clip grads + verify finiteness on GPU; step optimizer ONLY if all grads are finite."""
+        """Clip grads + verify finiteness on GPU; step optimizer & optional scheduler ONLY if finite."""
         norm = clip_grad_norm(
             params,
             max_norm=self.max_norm,
@@ -246,6 +248,13 @@ class NonFiniteGradGuard:
             strict_spills=self.strict_spills,
         )
         self.last_norm = norm
+
+        if base_lr is not None:
+            eff_lr: float | None = float(base_lr)
+        elif scheduler is not None:
+            eff_lr = float(scheduler())
+        else:
+            eff_lr = float(optimizer.lr) if hasattr(optimizer, "lr") else None
 
         if not math.isfinite(norm):
             self.skipped_steps += 1
@@ -258,21 +267,26 @@ class NonFiniteGradGuard:
                 stepped=False,
                 clipped=False,
                 skipped_steps=self.skipped_steps,
+                lr=eff_lr,
             )
 
         self.consecutive_skips = 0
         self.total_steps += 1
+        step_lr = eff_lr if (base_lr is not None or scheduler is not None) else None
         if param_groups is not None:
             from modeltape.train.param_groups import apply_param_groups_step
 
-            apply_param_groups_step(optimizer, param_groups, base_lr=base_lr, sync=sync)
+            apply_param_groups_step(optimizer, param_groups, base_lr=step_lr, sync=sync)
         else:
-            if base_lr is not None:
-                optimizer.lr = float(base_lr)
+            if step_lr is not None:
+                optimizer.lr = step_lr
             try:
                 optimizer.step(sync=sync)
             except TypeError:
                 optimizer.step()
+
+        if scheduler is not None:
+            scheduler.step(param_groups=param_groups)
 
         clipped = (self.max_norm is not None) and (norm > self.max_norm)
         return GradStepReport(
@@ -281,6 +295,7 @@ class NonFiniteGradGuard:
             stepped=True,
             clipped=clipped,
             skipped_steps=self.skipped_steps,
+            lr=eff_lr,
         )
 
     def state_dict(self) -> dict[str, Any]:

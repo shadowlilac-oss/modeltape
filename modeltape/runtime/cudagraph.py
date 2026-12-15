@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import gc
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -39,25 +40,33 @@ class CudaGraphRunner:
             fn()
         self.drv.stream_sync(self.stream)
 
-        # 2. Capture each GPU segment cleanly
-        for kind, fn in segments_plan:
-            if kind == "host_io":
-                self.segments.append(GraphSegment(kind="host_io", fn=fn))
-                continue
-            self.drv.begin_capture(self.stream)
-            try:
-                fn()
-            except Exception:
+        # 2. Drain any dead GPU objects before capture and pause GC during capture so
+        #    `__del__` destructors (`cuMemFree`/`cuStreamSync`) cannot invalidate capture!
+        gc.collect()
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            for kind, fn in segments_plan:
+                if kind == "host_io":
+                    self.segments.append(GraphSegment(kind="host_io", fn=fn))
+                    continue
+                self.drv.begin_capture(self.stream)
                 try:
-                    g = self.drv.end_capture(self.stream)
-                    self.drv.destroy_graph(g)
+                    fn()
                 except Exception:
-                    pass
-                raise
-            graph = self.drv.end_capture(self.stream)
-            gexec = self.drv.instantiate_graph(graph)
-            self.drv.destroy_graph(graph)
-            self.segments.append(GraphSegment(kind="graph", graph_exec=gexec))
+                    try:
+                        g = self.drv.end_capture(self.stream)
+                        self.drv.destroy_graph(g)
+                    except Exception:
+                        pass
+                    raise
+                graph = self.drv.end_capture(self.stream)
+                gexec = self.drv.instantiate_graph(graph)
+                self.drv.destroy_graph(graph)
+                self.segments.append(GraphSegment(kind="graph", graph_exec=gexec))
+        finally:
+            if gc_was_enabled:
+                gc.enable()
         self._captured = True
 
     def replay(self) -> None:

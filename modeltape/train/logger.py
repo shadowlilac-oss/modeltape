@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 import os
 import socket
 import struct
@@ -317,21 +318,35 @@ class ScalarLogger:
         metrics: Mapping[str, float | int],
         step: int,
         *,
+        stage: str | None = None,
+        skip_non_finite: bool = True,
         wall_time: float | None = None,
     ) -> None:
-        """Log a dictionary of Python scalar metrics at `step` (< 50 us/step, zero GPU syncs)."""
+        """Log Python scalar metrics at `step` (< 50 us/step, zero GPU syncs); optional `stage` groups tags under `{stage}/*`."""
         if self._closed or not metrics:
             return
         wt = time.time() if wall_time is None else float(wall_time)
         s = int(step)
+        prefix = f"{stage.strip().rstrip('/')}/" if (stage and str(stage).strip()) else ""
 
         tb_items: list[tuple[str, float]] = []
         json_obj: dict[str, Any] = {"step": s, "wall_time": wt}
         for k, v in metrics.items():
-            fv = float(v)
-            tb_items.append((k, fv))
-            if k not in ("step", "wall_time"):
-                json_obj[k] = fv
+            if isinstance(v, bool):
+                fv = 1.0 if v else 0.0
+            elif isinstance(v, (int, float)):
+                fv = float(v)
+            else:
+                continue
+            if skip_non_finite and not math.isfinite(fv):
+                continue
+            tag = k if (not prefix or k.startswith(prefix)) else f"{prefix}{k}"
+            tb_items.append((tag, fv))
+            if tag not in ("step", "wall_time"):
+                json_obj[tag] = fv
+
+        if not tb_items:
+            return
 
         if self._tb_file is not None:
             self._tb_file.write(_wrap_tfrecord(_encode_scalar_event(wt, s, tb_items)))
@@ -350,9 +365,10 @@ class ScalarLogger:
         value: float | int,
         step: int,
         *,
+        stage: str | None = None,
         wall_time: float | None = None,
     ) -> None:
-        self.log({tag: value}, step, wall_time=wall_time)
+        self.log({tag: value}, step, stage=stage, wall_time=wall_time)
 
     def flush(self) -> None:
         if self._closed:
