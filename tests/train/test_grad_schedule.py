@@ -356,4 +356,36 @@ def test_4_param_groups_and_freezing() -> None:
     opt_b.close()
     m_a.close()
     m_b.close()
+
+    # Verify QSOAP fused_batch=True vs fused_batch=False parity under split decay/no_decay groups (including QR refresh).
+    m_c = Model.from_source(DUMMY_DENSE_GQA, cudagraph=True, L=2, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=66)
+    m_d = Model.from_source(DUMMY_DENSE_GQA, cudagraph=True, L=2, V=V, D=D, H=H, H_kv=H_kv, Dh=Dh, F=F_dim, T=T, seed=66)
+    opt_c = QSOAP(
+        m_c.params(), lr=1e-3, wd=0.05, precond_freq=5, master_dtype="bf16",
+        stochastic_rounding=False, cautious=False, fused_batch=True, seed=4242,
+    )
+    opt_d = QSOAP(
+        m_d.params(), lr=1e-3, wd=0.05, precond_freq=5, master_dtype="bf16",
+        stochastic_rounding=False, cautious=False, fused_batch=False, seed=4242,
+    )
+    groups_c = build_param_groups(m_c, lr=1e-3, wd=0.05, no_decay_1d=True, no_decay_embed=True)
+    groups_d = build_param_groups(m_d, lr=1e-3, wd=0.05, no_decay_1d=True, no_decay_embed=True)
+    assert len(groups_c) >= 2
+    for _ in range(6):
+        lc = m_c.fwd_bwd(**batch).item()
+        ld = m_d.fwd_bwd(**batch).item()
+        assert abs(lc - ld) < 1e-3, f"QSOAP fused vs unfused param_groups loss diff: {lc} vs {ld}"
+        apply_param_groups_step(opt_c, groups_c)
+        apply_param_groups_step(opt_d, groups_d)
+    for k in m_c.param_dict():
+        wc = m_c.param_dict()[k].to_numpy().astype(np.float32).ravel()
+        wd = m_d.param_dict()[k].to_numpy().astype(np.float32).ravel()
+        cos = float(np.dot(wc, wd) / (np.linalg.norm(wc) * np.linalg.norm(wd) + 1e-12))
+        assert cos > 0.999, f"QSOAP fused vs unfused param_groups mismatch on {k}: cos={cos:.6f}"
+        nrm_ratio = float(np.linalg.norm(wc) / (np.linalg.norm(wd) + 1e-12))
+        assert 0.98 < nrm_ratio < 1.02, f"QSOAP fused vs unfused norm drift on {k}: ratio={nrm_ratio:.4f}"
+    opt_c.close()
+    opt_d.close()
+    m_c.close()
+    m_d.close()
     print("[PASS] Gate 4: build_param_groups + apply_param_groups_step (no-decay 1D/embed, custom LR, bit-exact freeze) PASS!")
