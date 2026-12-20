@@ -1,6 +1,6 @@
 #pragma once
-// Shared SM121A pure-C++ weight-quantization composition helpers.
-// All PTX primitives come strictly from csrc/common/{ptx_math,ptx_mem,ptx_quant,reduce}.cuh.
+ // Shared SM121A pure-C++ weight-quantization composition helpers.
+ // All PTX primitives come strictly from csrc/common/{ptx_math,ptx_mem,ptx_quant,reduce}.cuh.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -123,14 +123,22 @@ __device__ __forceinline__ void wq_store_e2m1_bf16_shadow(
     if (base + 16 <= N) {
         u32x8 out;
         float f0, f1;
-        ptx_dequant_e2m1x2((uint8_t)(pk >> 0),  sc, f0, f1); out.x0 = f32x2_to_bf16x2(f0, f1);
-        ptx_dequant_e2m1x2((uint8_t)(pk >> 8),  sc, f0, f1); out.x1 = f32x2_to_bf16x2(f0, f1);
-        ptx_dequant_e2m1x2((uint8_t)(pk >> 16), sc, f0, f1); out.x2 = f32x2_to_bf16x2(f0, f1);
-        ptx_dequant_e2m1x2((uint8_t)(pk >> 24), sc, f0, f1); out.x3 = f32x2_to_bf16x2(f0, f1);
-        ptx_dequant_e2m1x2((uint8_t)(pk >> 32), sc, f0, f1); out.x4 = f32x2_to_bf16x2(f0, f1);
-        ptx_dequant_e2m1x2((uint8_t)(pk >> 40), sc, f0, f1); out.x5 = f32x2_to_bf16x2(f0, f1);
-        ptx_dequant_e2m1x2((uint8_t)(pk >> 48), sc, f0, f1); out.x6 = f32x2_to_bf16x2(f0, f1);
-        ptx_dequant_e2m1x2((uint8_t)(pk >> 56), sc, f0, f1); out.x7 = f32x2_to_bf16x2(f0, f1);
+        ptx_dequant_e2m1x2((uint8_t)(pk >> 0),  sc, f0, f1);
+        out.x0 = f32x2_to_bf16x2(f0, f1);
+        ptx_dequant_e2m1x2((uint8_t)(pk >> 8),  sc, f0, f1);
+        out.x1 = f32x2_to_bf16x2(f0, f1);
+        ptx_dequant_e2m1x2((uint8_t)(pk >> 16), sc, f0, f1);
+        out.x2 = f32x2_to_bf16x2(f0, f1);
+        ptx_dequant_e2m1x2((uint8_t)(pk >> 24), sc, f0, f1);
+        out.x3 = f32x2_to_bf16x2(f0, f1);
+        ptx_dequant_e2m1x2((uint8_t)(pk >> 32), sc, f0, f1);
+        out.x4 = f32x2_to_bf16x2(f0, f1);
+        ptx_dequant_e2m1x2((uint8_t)(pk >> 40), sc, f0, f1);
+        out.x5 = f32x2_to_bf16x2(f0, f1);
+        ptx_dequant_e2m1x2((uint8_t)(pk >> 48), sc, f0, f1);
+        out.x6 = f32x2_to_bf16x2(f0, f1);
+        ptx_dequant_e2m1x2((uint8_t)(pk >> 56), sc, f0, f1);
+        out.x7 = f32x2_to_bf16x2(f0, f1);
         st_global_256_safe(dst + base, out);
     } else {
         int64_t rem = N - base;

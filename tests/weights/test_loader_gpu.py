@@ -17,7 +17,7 @@ from modeltape import Model, SafeTensors
 from tests._dummy_models import DUMMY_DENSE_GQA
 from modeltape.runtime.tensor import bf16_bytes_to_f32_numpy, f32_to_bf16_bytes
 from modeltape.weights.quant.kernels import WEIGHT_KERNEL_MODULES
-from tests.weights.helpers import (
+from tests.weights.fixtures import (
     cosine_sim,
     decode_e2m1_packed,
     decode_ue8m0,

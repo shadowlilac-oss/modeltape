@@ -78,26 +78,27 @@ def _quant_matrix_row(
         sc_ptr = 0
         if not unit_outer:
             sc_ws = _get_workspace(ctx, stream, f"{tag_prefix}_sc", 16)
-            fn_amax = ctx.get_csrc_fn("gemm/amax.cu", "mt_fast_amax_bf16")
+            fn_amax = ctx.get_csrc_fn("gemm/quant/amax.cu", "mt_fast_amax_bf16")
             drv.launch(fn_amax, (1, 1, 1), (256, 1, 1), [c_ptr(src_ptr), c_ptr(sc_ws.ptr), c_i64(R * K)], stream)
             sc_ptr = sc_ws.ptr
-        fn_q = ctx.get_csrc_fn("gemm/quant_nvfp4.cu", "mt_quant_nvfp4_row_d16")
+        fn_q = ctx.get_csrc_fn("gemm/quant/quant_nvfp4.cu", "mt_quant_nvfp4_row_d16")
         drv.launch(
             fn_q, (cdiv(R_pad * (K_pad // 16), 256), 1, 1), (256, 1, 1),
             [
                 c_ptr(src_ptr), c_ptr(q_ws.ptr), c_ptr(sf_ws.ptr), c_ptr(sc_ptr),
                 c_i32(R), c_i32(K), c_i32(R_pad), c_i32(K_pad), c_i32(tm), c_i32(0), c_i32(0),
+                c_ptr(0), c_ptr(0),
             ],
             stream,
         )
         return q_ws.ptr, sf_ws.ptr, sc_ptr, R_pad, K_pad
 
-    fn_q = ctx.get_csrc_fn("gemm/quant_mxfp8.cu", "mt_quant_mxfp8_row_d32")
+    fn_q = ctx.get_csrc_fn("gemm/quant/quant_mxfp8.cu", "mt_quant_mxfp8_row_d32")
     drv.launch(
         fn_q, (cdiv(R_pad * (K_pad // 16), 256), 1, 1), (256, 1, 1),
         [
             c_ptr(src_ptr), c_ptr(q_ws.ptr), c_ptr(sf_ws.ptr),
-            c_i32(R), c_i32(K), c_i32(R_pad), c_i32(K_pad), c_i32(tm), c_i32(0), c_i32(0),
+            c_i32(R), c_i32(K), c_i32(R_pad), c_i32(K_pad), c_i32(tm), c_i32(0), c_i32(0), c_ptr(0),
         ],
         stream,
     )
@@ -132,26 +133,26 @@ def _quant_matrix_col(
         sc_ptr = 0
         if not unit_outer:
             sc_ws = _get_workspace(ctx, stream, f"{tag_prefix}_sc", 16)
-            fn_amax = ctx.get_csrc_fn("gemm/amax.cu", "mt_fast_amax_bf16")
+            fn_amax = ctx.get_csrc_fn("gemm/quant/amax.cu", "mt_fast_amax_bf16")
             drv.launch(fn_amax, (1, 1, 1), (256, 1, 1), [c_ptr(src_ptr), c_ptr(sc_ws.ptr), c_i64(R * C)], stream)
             sc_ptr = sc_ws.ptr
-        fn_q = ctx.get_csrc_fn("gemm/quant_nvfp4.cu", "mt_quant_nvfp4_col_d16")
+        fn_q = ctx.get_csrc_fn("gemm/quant/quant_nvfp4.cu", "mt_quant_nvfp4_col_d16")
         drv.launch(
             fn_q, (C_pad // 128, R_pad // 128, 1), (256, 1, 1),
             [
                 c_ptr(src_ptr), c_ptr(q_ws.ptr), c_ptr(sf_ws.ptr), c_ptr(sc_ptr),
-                c_i32(R), c_i32(C), c_i32(R_pad), c_i32(C_pad), c_i32(tm), c_i32(0), c_i32(0),
+                c_i32(R), c_i32(C), c_i32(R_pad), c_i32(C_pad), c_i32(tm), c_i32(0), c_i32(0), c_ptr(0),
             ],
             stream,
         )
         return q_ws.ptr, sf_ws.ptr, sc_ptr, C_pad, R_pad
 
-    fn_q = ctx.get_csrc_fn("gemm/quant_mxfp8.cu", "mt_quant_mxfp8_col_d32")
+    fn_q = ctx.get_csrc_fn("gemm/quant/quant_mxfp8.cu", "mt_quant_mxfp8_col_d32")
     drv.launch(
         fn_q, (C_pad // 128, R_pad // 64, 1), (256, 1, 1),
         [
             c_ptr(src_ptr), c_ptr(q_ws.ptr), c_ptr(sf_ws.ptr),
-            c_i32(R), c_i32(C), c_i32(R_pad), c_i32(C_pad), c_i32(tm), c_i32(0), c_i32(0),
+            c_i32(R), c_i32(C), c_i32(R_pad), c_i32(C_pad), c_i32(tm), c_i32(0), c_i32(0), c_ptr(0),
         ],
         stream,
     )

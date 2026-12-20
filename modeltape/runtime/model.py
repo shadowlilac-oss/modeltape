@@ -13,9 +13,12 @@ from modeltape.ir.autodiff import build_backward
 from modeltape.ir.passes.distribute import apply_distributed_pass
 from modeltape.ir.passes.fuse_bwd_accum import fuse_bwd_gemm_accum
 from modeltape.ir.passes.fuse_elemwise import fuse_elementwise_chains
+from modeltape.ir.passes.fuse_gemm_epilogue import fuse_gemm_epilogue
 from modeltape.ir.passes.fuse_horiz_gemm import fuse_horiz_gemms
 from modeltape.ir.passes.fuse_macro import fuse_macro_patterns
+from modeltape.ir.passes.l2_token_chunk import plan_l2_token_chunking
 from modeltape.ir.passes.quant_share import plan_quant_sharing
+from modeltape.ir.fusion_report import FusionReport, analyze_fusion
 from modeltape.ir.graph import IRGraph
 from modeltape.ir.lower import lower_program
 from modeltape.ir.passes.shape_infer import infer_shapes
@@ -42,6 +45,7 @@ class Model:
         cudagraph: bool = True,
         enable_autodiff: bool = True,
         enable_fusion: bool = True,
+        strict_fusion: bool = False,
         strict_spills: bool = True,
         verify_sass: bool = False,
         compile_only: bool = False,
@@ -59,6 +63,7 @@ class Model:
             cudagraph=cudagraph,
             enable_autodiff=enable_autodiff,
             enable_fusion=enable_fusion,
+            strict_fusion=strict_fusion,
             strict_spills=strict_spills,
             verify_sass=verify_sass,
             compile_only=compile_only,
@@ -78,6 +83,7 @@ class Model:
         cudagraph: bool = True,
         enable_autodiff: bool = True,
         enable_fusion: bool = True,
+        strict_fusion: bool = False,
         strict_spills: bool = True,
         verify_sass: bool = False,
         compile_only: bool = False,
@@ -94,6 +100,7 @@ class Model:
             cudagraph=cudagraph,
             enable_autodiff=enable_autodiff,
             enable_fusion=enable_fusion,
+            strict_fusion=strict_fusion,
             strict_spills=strict_spills,
             verify_sass=verify_sass,
             compile_only=compile_only,
@@ -113,6 +120,7 @@ class Model:
         cudagraph: bool,
         enable_autodiff: bool,
         enable_fusion: bool,
+        strict_fusion: bool,
         strict_spills: bool,
         verify_sass: bool,
         compile_only: bool,
@@ -134,9 +142,16 @@ class Model:
             fuse_bwd_gemm_accum(graph)
             fuse_horiz_gemms(graph)
             plan_quant_sharing(graph)
+            fuse_gemm_epilogue(graph)
+            plan_l2_token_chunking(graph)
         apply_distributed_pass(graph, self.dist)
 
         self.graph = graph
+        self._fusion_report: FusionReport | None = None
+        if strict_fusion and enable_fusion:
+            rep = self.fusion_report()
+            if rep.error_cliffs:
+                raise RuntimeError(f"strict_fusion detected {len(rep.error_cliffs)} error cliff(s):\n{rep.summary()}")
         self.mem_plan: MemoryPlan = plan_memory(graph)
         self.frontend_compile_ms = (time.perf_counter() - t0) * 1000.0
         self.executor = None
@@ -155,6 +170,12 @@ class Model:
                 init=init,
                 enable_weight_cache=enable_fusion,
             )
+
+    def fusion_report(self) -> FusionReport:
+        """Return compiler fusion, precision, L2-residency, and cliff diagnostics for this model."""
+        if self._fusion_report is None:
+            self._fusion_report = analyze_fusion(self.graph)
+        return self._fusion_report
 
     def forward(self, **inputs: Any) -> GpuTensor | tuple[GpuTensor, ...]:
         if self.executor is None:
@@ -290,8 +311,9 @@ class Model:
         run_name: str | None = None,
         active_precision: str | None = None,
         auto_save: bool = True,
+        enable_cupti: bool = True,
     ) -> Any:
-        """Open a zero-overhead SM121A hardware cuEvent profiler & XProf TensorBoard exporter."""
+        """Open a zero-overhead SM121A hardware cuEvent + CUPTI PM profiler & XProf TensorBoard exporter."""
         from modeltape.profile.collector import ProfileSession
 
         return ProfileSession(
@@ -303,6 +325,7 @@ class Model:
             run_name=run_name,
             active_precision=active_precision,
             auto_save=auto_save,
+            enable_cupti=enable_cupti,
         )
 
     def export_graph_profile(

@@ -1,21 +1,26 @@
-// SM121A (Blackwell GB10) 128x128 Symmetric Upper-Triangle Batched Gram EMA for Q-SOAP.
-//   - 2x fewer G reads than 64x64 tiles (128x128 output tile per CTA).
-//   - Single-load diagonal path (tr == tc, 66.7% of CTAs at B=256) halves cp.async loads & SMEM writes.
-//   - Coalesced 128-bit lower-triangle mirror via dead HMMA SMEM for off-diagonal tiles.
-// Reuses csrc/common/hmma_gemm.cuh. 100% exact math, strict 0B register spills.
+ // SM121A (Blackwell GB10) 128x128 Symmetric Upper-Triangle Batched Gram EMA for Q-SOAP.
+ //   - 2x fewer G reads than 64x64 tiles (128x128 output tile per CTA).
+ //   - Single-load diagonal path (tr == tc, 66.7% of CTAs at B=256) halves cp.async loads & SMEM writes.
+ //   - Coalesced 128-bit lower-triangle mirror via dead HMMA SMEM for off-diagonal tiles.
+ // Reuses csrc/common/hmma_gemm.cuh. 100% exact math, strict 0B register spills.
 #include "common/hmma_gemm.cuh"
 
 __device__ __forceinline__ void soap_gram128_tri_tile(int tri_idx, int nt, int& tr, int& tc) {
-    tr = 0; tc = 0;
+    tr = 0;
+    tc = 0;
     int rem = tri_idx;
     for (int r = 0; r < nt; ++r) {
         int span = nt - r;
-        if (rem < span) { tr = r; tc = r + rem; return; }
+        if (rem < span) {
+            tr = r;
+            tc = r + rem;
+            return;
+        }
         rem -= span;
     }
 }
 
-// Single-load symmetric diagonal K-loop (tr == tc): loads A tile ONCE into sA[2] and feeds both A and B fragments.
+ // Single-load symmetric diagonal K-loop (tr == tc): loads A tile ONCE into sA[2] and feeds both A and B fragments.
 template <int MODE>
 __device__ __forceinline__ void soap_gram_diag_128_k_loop(
     float acc[2][8][4],
@@ -115,7 +120,7 @@ __device__ __forceinline__ void soap_gram_sym_128_epilogue(
         return;
     }
 
-    // Off-diagonal 128x128: stage in two 64x128 halves inside dead 32 KB HMMA SMEM (64*130*2 = 16,640 B).
+     // Off-diagonal 128x128: stage in two 64x128 halves inside dead 32 KB HMMA SMEM (64*130*2 = 16,640 B).
     uint16_t* sT = reinterpret_cast<uint16_t*>(smem_dead);
     for (int r_half = 0; r_half < 2; ++r_half) {
         if ((wr >> 1) == r_half) {

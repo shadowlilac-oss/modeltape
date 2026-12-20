@@ -11,8 +11,10 @@ from modeltape.runtime.cuda_driver import c_f32, c_i32, c_i64, c_ptr, c_u32
 from modeltape.runtime.tensor import GpuTensor
 
 _BASIC_SRC = "core/basic_ops.cu"
+_BINARY_SRC = "core/elem_binary.cu"
 _UNARY_SRC = "core/elem_unary.cu"
-_EXTRA_SRC = "core/elem_extra.cu"
+_CMP_WHERE_SRC = "core/cmp_where.cu"
+_DROPOUT_SRC = "core/dropout.cu"
 
 ACT_MODES = {
     OpKind.SILU: 0,
@@ -111,7 +113,7 @@ def launch_view_const_cast_accum(
         if a.dtype != out.dtype or b.dtype != out.dtype:
             raise TypeError(f"GRAD_ACCUM dtype mismatch: a={a.dtype}, b={b.dtype}, out={out.dtype}")
         n = out.numel
-        fn = ctx.get_csrc_fn(_BASIC_SRC, "mt_grad_accum_f32" if out.dtype == "f32" else "mt_grad_accum_bf16")
+        fn = ctx.get_csrc_fn(_BINARY_SRC, "mt_grad_accum_f32" if out.dtype == "f32" else "mt_grad_accum_bf16")
         drv.launch(
             fn, (_vec_blocks(n, out.dtype), 1, 1), (256, 1, 1),
             [c_ptr(a.ptr), c_ptr(b.ptr), c_ptr(out.ptr), c_i64(n)],
@@ -132,7 +134,7 @@ def launch_binop(
     n = out.numel
     suffix = "f32" if out.dtype == "f32" else "bf16"
     if a.numel == n and b.numel == n:
-        fn = ctx.get_csrc_fn(_BASIC_SRC, f"mt_{op.name.lower()}_{suffix}")
+        fn = ctx.get_csrc_fn(_BINARY_SRC, f"mt_{op.name.lower()}_{suffix}")
         ctx.drv.launch(
             fn, (_vec_blocks(n, out.dtype), 1, 1), (256, 1, 1),
             [c_ptr(a.ptr), c_ptr(b.ptr), c_ptr(out.ptr), c_i64(n)],
@@ -141,7 +143,7 @@ def launch_binop(
     else:
         a_div, a_mod = _bcast_div_mod(a.shape, out.shape)
         b_div, b_mod = _bcast_div_mod(b.shape, out.shape)
-        fn = ctx.get_csrc_fn(_BASIC_SRC, f"mt_binop_bcast_{suffix}")
+        fn = ctx.get_csrc_fn(_BINARY_SRC, f"mt_binop_bcast_{suffix}")
         ctx.drv.launch(
             fn, (cdiv(n, 256), 1, 1), (256, 1, 1),
             [
@@ -194,7 +196,7 @@ def launch_extra_elem(
         a, b = ins[0], ins[1]
         a_div, a_mod = _bcast_div_mod(a.shape, out.shape)
         b_div, b_mod = _bcast_div_mod(b.shape, out.shape)
-        fn = ctx.get_csrc_fn(_EXTRA_SRC, f"mt_cmp_minmax_fwd_{suffix}")
+        fn = ctx.get_csrc_fn(_CMP_WHERE_SRC, f"mt_cmp_minmax_fwd_{suffix}")
         ctx.drv.launch(
             fn, (_vec_blocks(n, out.dtype), 1, 1), (256, 1, 1),
             [
@@ -209,7 +211,7 @@ def launch_extra_elem(
         c_div, c_mod = _bcast_div_mod(cond.shape, out.shape)
         a_div, a_mod = _bcast_div_mod(a.shape, out.shape)
         b_div, b_mod = _bcast_div_mod(b.shape, out.shape)
-        fn = ctx.get_csrc_fn(_EXTRA_SRC, f"mt_where_fwd_{suffix}")
+        fn = ctx.get_csrc_fn(_CMP_WHERE_SRC, f"mt_where_fwd_{suffix}")
         ctx.drv.launch(
             fn, (_vec_blocks(n, out.dtype), 1, 1), (256, 1, 1),
             [
@@ -225,7 +227,7 @@ def launch_extra_elem(
         inv_keep = 1.0 / (1.0 - p)
         salt = int(node.attrs.get("dropout_salt", 1))
         rng = ctx.get_rng_state()
-        fn = ctx.get_csrc_fn(_EXTRA_SRC, f"mt_dropout_fwd_{suffix}")
+        fn = ctx.get_csrc_fn(_DROPOUT_SRC, f"mt_dropout_fwd_{suffix}")
         ctx.drv.launch(
             fn, (_vec_blocks(n, out.dtype), 1, 1), (256, 1, 1),
             [c_ptr(ins[0].ptr), c_ptr(out.ptr), c_ptr(rng.ptr), c_u32(salt), c_f32(p), c_f32(inv_keep), c_i64(n)],
@@ -298,7 +300,7 @@ def launch_bwd_elementwise(
         suffix = "f32" if dy.dtype == "f32" else "bf16"
         a_div, a_mod = _bcast_div_mod(a.shape, dy.shape)
         b_div, b_mod = _bcast_div_mod(b.shape, dy.shape)
-        fn = ctx.get_csrc_fn(_EXTRA_SRC, f"mt_minmax_bwd_{suffix}")
+        fn = ctx.get_csrc_fn(_CMP_WHERE_SRC, f"mt_minmax_bwd_{suffix}")
         drv.launch(
             fn, (_vec_blocks(n, dy.dtype), 1, 1), (256, 1, 1),
             [
@@ -317,7 +319,7 @@ def launch_bwd_elementwise(
         da, db = grad_map.get(1), grad_map.get(2)
         suffix = "f32" if dy.dtype == "f32" else "bf16"
         c_div, c_mod = _bcast_div_mod(cond.shape, dy.shape)
-        fn = ctx.get_csrc_fn(_EXTRA_SRC, f"mt_where_bwd_{suffix}")
+        fn = ctx.get_csrc_fn(_CMP_WHERE_SRC, f"mt_where_bwd_{suffix}")
         drv.launch(
             fn, (_vec_blocks(n, dy.dtype), 1, 1), (256, 1, 1),
             [
@@ -336,7 +338,7 @@ def launch_bwd_elementwise(
         salt = int(node.attrs.get("dropout_salt", 1))
         rng = ctx.get_rng_state()
         suffix = "f32" if dy.dtype == "f32" else "bf16"
-        fn = ctx.get_csrc_fn(_EXTRA_SRC, f"mt_dropout_bwd_{suffix}")
+        fn = ctx.get_csrc_fn(_DROPOUT_SRC, f"mt_dropout_bwd_{suffix}")
         drv.launch(
             fn, (_vec_blocks(n, dy.dtype), 1, 1), (256, 1, 1),
             [c_ptr(dy.ptr), c_ptr(outs[0].ptr), c_ptr(rng.ptr), c_u32(salt), c_f32(p), c_f32(inv_keep), c_i64(n)],

@@ -345,7 +345,7 @@ class QAdafactor(Optimizer):
             if g is None:
                 continue
             st = self._state[id(p)]
-            rng_seed = (self.base_seed ^ (t * 0x9E3779B1) ^ (st.idx * 0x85EBCA6B)) & 0xFFFFFFFF
+            coord_seed = (self.base_seed ^ (st.idx * 0x85EBCA6B)) & 0xFFFFFFFF
 
             if not st.is_2d:
                 assert st.v_full is not None
@@ -360,7 +360,7 @@ class QAdafactor(Optimizer):
                         c_ptr(st.v_full.ptr),
                         c_i64(p.numel), c_f32(self.lr), c_f32(self.beta1), c_f32(self.beta2),
                         c_f32(self.eps), c_f32(self.wd), c_f32(bc1), c_f32(bc2),
-                        c_f32(self.eco_alpha), c_i32(m_mode_1d), _c_u32(rng_seed),
+                        c_f32(self.eco_alpha), c_i32(m_mode_1d), _c_u32(coord_seed), _c_u32(t),
                     ],
                     self.stream,
                 )
@@ -420,7 +420,7 @@ class QAdafactor(Optimizer):
                             c_i32(M), c_i32(N), c_i32(G), c_i32(rb), c_i32(cb),
                             c_f32(self.beta1), c_f32(self.eps), c_f32(bc1), c_f32(bc2),
                             c_i32(self.mom_mode), c_i32(1 if self.use_nesterov else 0),
-                            c_i32(1 if self.use_cautious else 0), _c_u32(rng_seed),
+                            c_i32(1 if self.use_cautious else 0), _c_u32(coord_seed), _c_u32(t),
                         ],
                         self.stream,
                     )
@@ -437,7 +437,7 @@ class QAdafactor(Optimizer):
                             c_f32(st.tensor_scale), c_f32(st.inv_tensor_scale),
                             c_i32(self.mom_mode), c_i32(1 if self.use_sr else 0),
                             c_i32(1 if self.use_hyst else 0),
-                            _c_u32(rng_seed), _c_u32(rng_seed ^ 0x55AA55AA),
+                            _c_u32(coord_seed), _c_u32(coord_seed ^ 0x55AA55AA), _c_u32(t),
                         ],
                         self.stream,
                     )
@@ -457,7 +457,7 @@ class QAdafactor(Optimizer):
                             c_f32(st.tensor_scale), c_f32(st.inv_tensor_scale),
                             c_i32(self.mom_mode), c_i32(1 if self.use_sr else 0),
                             c_i32(1 if self.use_hyst else 0), c_i32(1 if self.use_nesterov else 0),
-                            c_i32(1 if self.use_cautious else 0), _c_u32(rng_seed),
+                            c_i32(1 if self.use_cautious else 0), _c_u32(coord_seed), _c_u32(t),
                         ],
                         self.stream,
                     )

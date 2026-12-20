@@ -1,7 +1,7 @@
 #pragma once
-// Shared types, alignment-safe 256-bit scale helpers, and chunk-index binary search
-// for SM121A training plumbing kernels (`csrc/train/`).
-// All low-level PTX memory, quantization, and reduction primitives come from `csrc/common/*.cuh`.
+ // Shared types, alignment-safe 256-bit scale helpers, and chunk-index binary search
+ // for SM121A training plumbing kernels (`csrc/train/`).
+ // All low-level PTX memory, quantization, and reduction primitives come from `csrc/common/*.cuh`.
 
 #include <cuda_bf16.h>
 #include <math.h>
@@ -15,11 +15,11 @@
 #define MT_CHUNK_ITERS 8
 
 struct __align__(8) MtTrainTensorDesc {
-    uint64_t ptr_a;    // p.grad pointer
-    uint64_t ptr_b;    // accumulator buffer pointer (unused for norm/clip)
-    int64_t  numel;    // element count N
-    int32_t  dtype_a;  // 0 = bf16, 1 = f32
-    int32_t  dtype_b;  // 0 = bf16, 1 = f32
+    uint64_t ptr_a; // p.grad pointer
+    uint64_t ptr_b; // accumulator buffer pointer (unused for norm/clip)
+    int64_t  numel; // element count N
+    int32_t  dtype_a; // 0 = bf16, 1 = f32
+    int32_t  dtype_b; // 0 = bf16, 1 = f32
 };
 
 __device__ __forceinline__ int tu_find_tensor_idx(
@@ -46,10 +46,14 @@ __device__ __forceinline__ uint32_t tu_scale_bf16x2(uint32_t pk, float sc) {
 __device__ __forceinline__ void tu_scale_bf16_vec16_aligned(__nv_bfloat16* __restrict__ p, float sc) {
     u32x8 v = ld_global_256_ef(p);
     u32x8 vo;
-    vo.x0 = tu_scale_bf16x2(v.x0, sc); vo.x1 = tu_scale_bf16x2(v.x1, sc);
-    vo.x2 = tu_scale_bf16x2(v.x2, sc); vo.x3 = tu_scale_bf16x2(v.x3, sc);
-    vo.x4 = tu_scale_bf16x2(v.x4, sc); vo.x5 = tu_scale_bf16x2(v.x5, sc);
-    vo.x6 = tu_scale_bf16x2(v.x6, sc); vo.x7 = tu_scale_bf16x2(v.x7, sc);
+    vo.x0 = tu_scale_bf16x2(v.x0, sc);
+    vo.x1 = tu_scale_bf16x2(v.x1, sc);
+    vo.x2 = tu_scale_bf16x2(v.x2, sc);
+    vo.x3 = tu_scale_bf16x2(v.x3, sc);
+    vo.x4 = tu_scale_bf16x2(v.x4, sc);
+    vo.x5 = tu_scale_bf16x2(v.x5, sc);
+    vo.x6 = tu_scale_bf16x2(v.x6, sc);
+    vo.x7 = tu_scale_bf16x2(v.x7, sc);
     st_global_256_ef(p, vo);
 }
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from modeltape.ir.graph import IRGraph, Node, Value
-from modeltape.ir.ops import OpKind
+from modeltape.ir.ops import ELEMWISE_FUSIBLE_OPS, ELEMWISE_POINTWISE_OPS, OpKind
 
 
 def _replace_value_uses(nodes: list[Node], old: Value, new: Value, skip_ids: set[int]) -> None:
@@ -159,6 +159,8 @@ def fuse_macro_patterns(graph: IRGraph, *, enable_hire_ce: bool = True) -> IRGra
                             continue
 
                     # 3. SILU(g) * u or GELU(g) * u -> FUSED_GATED_ACT(g, u)
+                    #    Skip when embedded inside a larger multi-branch elementwise/norm DAG so
+                    #    fuse_elemwise can collapse the entire DAG into 1 single-pass kernel!
                     act_pair = None
                     if pa.op in (OpKind.SILU, OpKind.GELU) and len(cons.get(a.id, [])) == 1:
                         act_pair = (pa, b)
@@ -166,7 +168,24 @@ def fuse_macro_patterns(graph: IRGraph, *, enable_hire_ce: bool = True) -> IRGra
                         act_pair = (pb, a)
                     if act_pair is not None:
                         act_nd, up_val = act_pair
-                        if act_nd.inputs[0].shape == up_val.shape and act_nd.recompute_group == nd.recompute_group:
+                        p_up = by_prod.get(up_val.id)
+                        up_is_single_ew = (
+                            p_up is not None
+                            and p_up.op in ELEMWISE_POINTWISE_OPS
+                            and len(cons.get(up_val.id, [])) == 1
+                        )
+                        mul_cons = cons.get(nd.outputs[0].id, [])
+                        feeds_ew_chain = (
+                            len(mul_cons) == 1
+                            and mul_cons[0].op in ELEMWISE_FUSIBLE_OPS
+                            and mul_cons[0].recompute_group == nd.recompute_group
+                        )
+                        if (
+                            not up_is_single_ew
+                            and not feeds_ew_chain
+                            and act_nd.inputs[0].shape == up_val.shape
+                            and act_nd.recompute_group == nd.recompute_group
+                        ):
                             act_name = "swiglu" if act_nd.op == OpKind.SILU else "geglu"
                             fused = Node(
                                 id=nd.id,
@@ -217,12 +236,17 @@ def fuse_macro_patterns(graph: IRGraph, *, enable_hire_ce: bool = True) -> IRGra
                     i += 1
                     continue
 
-            # 5. ADD(res, x) followed immediately by RMSNORM(sum, w) -> RES_RMSNORM(x, res, w) -> (normed, sum)
+            # 5. ADD(res, x) followed by RMSNORM(sum, w) -> RES_RMSNORM(x, res, w) -> (normed, sum)
+            #    Only emit dual-output RES_RMSNORM when `sum` is ACTUALLY live outside RMSNORM (e.g. residual stream);
+            #    when `sum` is single-use, keep ADD+RMSNORM for fuse_elemwise so `sum` is never materialized to DRAM!
             if nd.op == OpKind.RMSNORM and len(nd.inputs) >= 2:
                 src, w_rn = nd.inputs[0], nd.inputs[1]
                 p_add = by_prod.get(src.id)
+                out_ids_g = {v.id for v in graph.outputs}
+                sum_is_live = (len(cons.get(src.id, [])) > 1) or (src.id in out_ids_g)
                 if (
-                    p_add is not None
+                    sum_is_live
+                    and p_add is not None
                     and p_add.op == OpKind.ADD
                     and len(p_add.inputs) == 2
                     and p_add.inputs[0].shape == p_add.inputs[1].shape

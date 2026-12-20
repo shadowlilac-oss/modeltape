@@ -9,29 +9,54 @@ from modeltape.ops._ctx import cdiv
 # Modular SM121A CUDA compilation units (attention/)
 CU_ATTN_META = "attention/meta.cu"
 CU_ATTN_PACK_D128 = "attention/pack/pack_nvfp4_d128.cu"
-CU_ATTN_PACK_WIDE = "attention/pack/pack_nvfp4_wide.cu"
+CU_ATTN_PACK_MLA192 = "attention/pack/pack_nvfp4_mla192.cu"
+CU_ATTN_PACK_D256 = "attention/pack/pack_nvfp4_d256.cu"
+CU_ATTN_PACK_D512 = "attention/pack/pack_nvfp4_d512.cu"
 CU_ATTN_PACK_MXFP8 = "attention/pack/pack_mxfp8.cu"
-CU_ATTN_NVFP4_FWD_D128 = "attention/nvfp4/nvfp4_fwd_d128.cu"
+CU_ATTN_NVFP4_FWD_D128 = "attention/nvfp4/d128/fwd.cu"
+CU_ATTN_NVFP4_FWD_D128_OQUANT = "attention/nvfp4/d128/fwd_oquant.cu"
+CU_ATTN_NVFP4_FWD_D128_ASYM = "attention/nvfp4/d128/fwd_asym.cu"
+CU_ATTN_NVFP4_BWD_DQ_D128 = "attention/nvfp4/d128/bwd_dq.cu"
+CU_ATTN_NVFP4_BWD_DKV_D128 = "attention/nvfp4/d128/bwd_dkv.cu"
+CU_ATTN_NVFP4_FWD_MLA192 = "attention/nvfp4/mla192/fwd.cu"
+CU_ATTN_NVFP4_BWD_DQ_MLA192 = "attention/nvfp4/mla192/bwd_dq.cu"
+CU_ATTN_NVFP4_BWD_DKV_MLA192 = "attention/nvfp4/mla192/bwd_dkv.cu"
+CU_ATTN_NVFP4_FWD_D256 = "attention/nvfp4/d256/fwd.cu"
+CU_ATTN_NVFP4_BWD_DQ_D256 = "attention/nvfp4/d256/bwd_dq.cu"
+CU_ATTN_NVFP4_BWD_DKV_D256 = "attention/nvfp4/d256/bwd_dkv.cu"
+CU_ATTN_NVFP4_FWD_D512 = "attention/nvfp4/d512/fwd.cu"
+CU_ATTN_NVFP4_FWD_D512_QAT = "attention/nvfp4/d512/fwd_qat.cu"
+CU_ATTN_NVFP4_FWD_D512_OQUANT = "attention/nvfp4/d512/fwd_oquant.cu"
+CU_ATTN_NVFP4_BWD_DQ_D512 = "attention/nvfp4/d512/bwd_dq.cu"
+CU_ATTN_NVFP4_BWD_DK_D512 = "attention/nvfp4/d512/bwd_dk.cu"
+CU_ATTN_NVFP4_BWD_DV_D512 = "attention/nvfp4/d512/bwd_dv.cu"
 CU_ATTN_NVFP4_SP_FWD_D128 = "attention/nvfp4_sp/nvfp4_sp_fwd_d128.cu"
-CU_ATTN_NVFP4_FWD_WIDE = "attention/nvfp4/nvfp4_fwd_wide.cu"
-CU_ATTN_NVFP4_BWD_DQ_D128 = "attention/nvfp4/nvfp4_bwd_dq_d128.cu"
 CU_ATTN_NVFP4_SP_BWD_DQ_D128 = "attention/nvfp4_sp/nvfp4_sp_bwd_dq_d128.cu"
-CU_ATTN_NVFP4_BWD_DKV_D128 = "attention/nvfp4/nvfp4_bwd_dkv_d128.cu"
 CU_ATTN_NVFP4_SP_BWD_DKV_D128 = "attention/nvfp4_sp/nvfp4_sp_bwd_dkv_d128.cu"
-CU_ATTN_NVFP4_BWD_DQ_WIDE = "attention/nvfp4/nvfp4_bwd_dq_wide.cu"
-CU_ATTN_NVFP4_BWD_MLA_DK = "attention/nvfp4/nvfp4_bwd_mla_dk.cu"
-CU_ATTN_NVFP4_BWD_MLA_DV = "attention/nvfp4/nvfp4_bwd_mla_dv.cu"
-CU_ATTN_NVFP4_BWD_D256_DKV = "attention/nvfp4/nvfp4_bwd_d256_dkv.cu"
 CU_ATTN_MXFP8_FWD = "attention/mxfp8/mxfp8_fwd.cu"
 CU_ATTN_MXFP8_BWD_DQ = "attention/mxfp8/mxfp8_bwd_dq.cu"
 CU_ATTN_MXFP8_BWD_DKV = "attention/mxfp8/mxfp8_bwd_dkv.cu"
 CU_ATTN_BF16_FWD = "attention/bf16/bf16_fwd.cu"
 CU_ATTN_BF16_BWD_DQ = "attention/bf16/bf16_bwd_dq.cu"
 CU_ATTN_BF16_BWD_DKV = "attention/bf16/bf16_bwd_dkv.cu"
-CU_ATTN_GATHER_NVFP4_FWD = "attention/gather/gather_nvfp4_fwd.cu"
-CU_ATTN_GATHER_NVFP4_BWD = "attention/gather/gather_nvfp4_bwd.cu"
-CU_ATTN_GATHER_BF16_FWD = "attention/gather/gather_bf16_fwd.cu"
-CU_ATTN_GATHER_BF16_BWD = "attention/gather/gather_bf16_bwd.cu"
+CU_ATTN_BF16_UNALIGNED = "attention/bf16/bf16_unaligned.cu"
+CU_ATTN_GATHER_BF16_WARP = "attention/gather/bf16/warp_low_gqa.cu"
+CU_ATTN_GATHER_BF16_FWD = "attention/gather/bf16/fwd.cu"
+CU_ATTN_GATHER_BF16_FWD_WIDE = "attention/gather/bf16/fwd_wide.cu"
+CU_ATTN_GATHER_BF16_BWD = "attention/gather/bf16/bwd.cu"
+CU_ATTN_GATHER_BF16_BWD_WIDE = "attention/gather/bf16/bwd_wide.cu"
+CU_ATTN_GATHER_MXFP8_QUANT = "attention/gather/mxfp8/quant.cu"
+CU_ATTN_GATHER_MXFP8_FWD = "attention/gather/mxfp8/fwd.cu"
+CU_ATTN_GATHER_MXFP8_FWD_WIDE = "attention/gather/mxfp8/fwd_wide.cu"
+CU_ATTN_GATHER_MXFP8_BWD_V2 = "attention/gather/mxfp8/bwd_v2.cu"
+CU_ATTN_GATHER_MXFP8_BWD_WIDE = "attention/gather/mxfp8/bwd_wide.cu"
+CU_ATTN_GATHER_NVFP4_QUANT = "attention/gather/nvfp4/quant.cu"
+CU_ATTN_GATHER_NVFP4_FWD_NARROW = "attention/gather/nvfp4/fwd_narrow.cu"
+CU_ATTN_GATHER_NVFP4_FWD_D256 = "attention/gather/nvfp4/fwd_d256.cu"
+CU_ATTN_GATHER_NVFP4_FWD_WIDE = "attention/gather/nvfp4/fwd_wide.cu"
+CU_ATTN_GATHER_NVFP4_BWD_NARROW = "attention/gather/nvfp4/bwd_narrow.cu"
+CU_ATTN_GATHER_NVFP4_BWD_D256 = "attention/gather/nvfp4/bwd_d256.cu"
+CU_ATTN_GATHER_NVFP4_BWD_WIDE = "attention/gather/nvfp4/bwd_wide.cu"
 
 # Modular SM121A CUDA compilation units (indexer/)
 CU_IDX_META_QUANT = "indexer/meta_quant.cu"
@@ -61,18 +86,74 @@ def resolve_attn_mode(node: Node, T: int, D_k: int, D_v: int, has_indices: bool)
     """Resolve Tensor Core attention engine mode (never falls back to scalar)."""
     raw = str(node.attrs.get("precision", "auto") or "auto").lower().strip()
     if raw in ("auto", ""):
-        return "nvfp4" if (D_k >= 64 and D_v >= 64 and T >= 128) else "bf16"
+        return "nvfp4" if (64 <= D_k <= 576 and 64 <= D_v <= 512 and T >= 128) else "bf16"
     if raw in ("bf16", "bfloat16", "fp16", "hmma"):
         return "bf16"
     if raw in ("mxfp8", "fp8", "qmma"):
-        return "mxfp8" if (not has_indices and D_k <= 128 and D_v <= 128) else "bf16"
+        return "mxfp8" if (D_k <= 576 and D_v <= 512) else "bf16"
     if raw in ("nvfp4_qat", "qat"):
         return "nvfp4_qat"
     if raw in ("nvfp4_sp", "sp4_nvfp4", "nvfp4_sparse", "sp4"):
         return "nvfp4_sp" if (not has_indices and D_k <= 128 and D_v <= 128) else "nvfp4"
     if raw in ("nvfp4", "nvfp4_fast", "nvfp4_dense", "fp4", "omma"):
         return "nvfp4"
-    return "nvfp4" if (D_k >= 64 and D_v >= 64 and T >= 128) else "bf16"
+    return "nvfp4" if (64 <= D_k <= 576 and 64 <= D_v <= 512 and T >= 128) else "bf16"
+
+
+def gather_mla_bucket(D_k: int, D_v: int) -> tuple[int, int]:
+    """Return decoupled (DK_PAD, DV_PAD) for Gather-Sparse BF16/MXFP8 (<= 576, 512)."""
+    if D_k <= 64 and D_v <= 64:
+        return (64, 64)
+    if D_k <= 128 and D_v <= 64:
+        return (128, 64)
+    if D_k <= 128 and D_v <= 128:
+        return (128, 128)
+    if D_k <= 192 and D_v <= 128:
+        return (192, 128)
+    if D_k <= 256 and D_v <= 128:
+        return (256, 128)
+    if D_k <= 256 and D_v <= 256:
+        return (256, 256)
+    if D_k <= 320 and D_v <= 256:
+        return (320, 256)
+    if D_k <= 512 and D_v <= 512:
+        return (512, 512)
+    if D_k <= 576 and D_v <= 512:
+        return (576, 512)
+    raise ValueError(f"Unsupported Gather-Sparse head dims ({D_k}, {D_v}); max supported is (576, 512)")
+
+
+def gather_nvfp4_bucket(D_k: int, D_v: int) -> tuple[int, int]:
+    """Return decoupled (DK_PAD, DV_PAD) for Gather-Sparse NVFP4 (10 buckets up to (576, 512))."""
+    if D_k <= 64 and D_v <= 64:
+        return (64, 64)
+    if D_k <= 128 and D_v <= 64:
+        return (128, 64)
+    if D_k <= 128 and D_v <= 128:
+        return (128, 128)
+    if D_k <= 192 and D_v <= 128:
+        return (192, 128)
+    if D_k <= 256 and D_v <= 128:
+        return (256, 128)
+    if D_k <= 256 and D_v <= 256:
+        return (256, 256)
+    if D_k <= 320 and D_v <= 256:
+        return (320, 256)
+    if D_k <= 512 and D_v <= 256:
+        return (512, 256)
+    if D_k <= 512 and D_v <= 512:
+        return (512, 512)
+    if D_k <= 576 and D_v <= 512:
+        return (576, 512)
+    raise ValueError(f"Unsupported Gather-Sparse NVFP4 head dims ({D_k}, {D_v}); max supported is (576, 512)")
+
+
+def gather_nvfp4_bwd_buckets(T: int, D_k: int, D_v: int, K_sp: int) -> int:
+    """Return L2-windowed token bucket count for Gather NVFP4 backward (GB10 24 MB L2)."""
+    dkv_hk_bytes = T * 2 * (D_k + D_v)
+    if dkv_hk_bytes <= 20 * 1024 * 1024 or K_sp < 256:
+        return 1
+    return min(16, max(2, cdiv(dkv_hk_bytes, 8 * 1024 * 1024)))
 
 
 def nvfp4_bucket(D_k: int, D_v: int) -> str:
@@ -82,26 +163,87 @@ def nvfp4_bucket(D_k: int, D_v: int) -> str:
         return "mla192"
     if D_k <= 256 and D_v <= 256:
         return "d256"
-    raise ValueError(f"Unsupported attention head dims ({D_k}, {D_v}); max supported is (256, 256)")
+    if D_k <= 576 and D_v <= 512:
+        return "d512"
+    raise ValueError(f"Unsupported attention head dims ({D_k}, {D_v}); max supported is (576, 512)")
 
 
 def nvfp4_dense_bucket(D_k: int, D_v: int, mode: str) -> str:
-    if mode != "nvfp4_sp" and D_k <= 64 and D_v <= 64:
+    if D_k <= 64 and D_v <= 64:
         return "d64"
+    if D_k <= 96 and D_v <= 96:
+        return "d96"
     return nvfp4_bucket(D_k, D_v)
 
 
-def bf16_bucket(D_k: int, D_v: int) -> tuple[int, int, int, int, int]:
-    """Return (DK_PAD, DV_PAD, BK_FWD, STG_DQ, BK_DKV_tag)."""
+def nvfp4_narrow_dims(D_k: int, D_v: int, mode: str) -> tuple[int, int, str]:
+    """Return decoupled (DK_PAD, DV_PAD, kernel_tag) for narrow NVFP4 dense/QAT (D_k, D_v <= 128)."""
+    if mode == "nvfp4_sp":
+        bkt = nvfp4_dense_bucket(D_k, D_v, mode)
+        d_pad = 64 if bkt == "d64" else (96 if bkt == "d96" else 128)
+        return (d_pad, d_pad, bkt)
+    dk_pad = 64 if D_k <= 64 else (96 if D_k <= 96 else 128)
+    dv_pad = 64 if D_v <= 64 else (96 if D_v <= 96 else 128)
+    if dv_pad > dk_pad:
+        dk_pad = dv_pad
+    tag = f"d{dk_pad}" if dk_pad == dv_pad else f"d{dk_pad}_v{dv_pad}"
+    return (dk_pad, dv_pad, tag)
+
+
+def nvfp4_d256_dv_pad(D_v: int) -> int:
+    """Return decoupled DV_PAD (128 or 256) for mid-wide NVFP4 D_k <= 256 attention."""
+    return 128 if D_v <= 128 else 256
+
+
+def nvfp4_wide_dims(D_k: int, D_v: int) -> tuple[int, int, str]:
+    """Return decoupled (DK_PAD, DV_PAD, kernel_tag) for wide/absorbed MLA NVFP4 (D_k <= 576, D_v <= 512)."""
+    dv_pad = 128 if D_v <= 128 else (256 if D_v <= 256 else 512)
+    if dv_pad == 512:
+        dk_pad = 512 if D_k <= 512 else 576
+    else:
+        dk_pad = min(576, max(320, cdiv(D_k, 64) * 64))
+    tag = "d512" if (dk_pad == 512 and dv_pad == 512) else f"d{dk_pad}_v{dv_pad}"
+    return (dk_pad, dv_pad, tag)
+
+
+def _decoupled_mla_bucket(D_k: int, D_v: int, label: str) -> tuple[int, int]:
     if D_k <= 64 and D_v <= 64:
-        return (64, 64, 64, 2, 0)
+        return (64, 64)
+    if D_k <= 96 and D_v <= 64:
+        return (96, 64)
+    if D_k <= 96 and D_v <= 96:
+        return (96, 96)
+    if D_k <= 128 and D_v <= 64:
+        return (128, 64)
     if D_k <= 128 and D_v <= 128:
-        return (128, 128, 64, 2, 1)
+        return (128, 128)
     if D_k <= 192 and D_v <= 128:
-        return (192, 128, 32, 2, 2)
+        return (192, 128)
+    if D_k <= 256 and D_v <= 128:
+        return (256, 128)
     if D_k <= 256 and D_v <= 256:
-        return (256, 256, 32, 1, 3)
-    raise ValueError(f"Unsupported BF16 attention head dims ({D_k}, {D_v}); max supported is (256, 256)")
+        return (256, 256)
+    if D_k <= 320 and D_v <= 256:
+        return (320, 256)
+    if D_k <= 512 and D_v <= 256:
+        return (512, 256)
+    if D_k <= 512 and D_v <= 512:
+        return (512, 512)
+    if D_k <= 576 and D_v <= 256:
+        return (576, 256)
+    if D_k <= 576 and D_v <= 512:
+        return (576, 512)
+    raise ValueError(f"Unsupported {label} attention head dims ({D_k}, {D_v}); max supported is (576, 512)")
+
+
+def bf16_bucket(D_k: int, D_v: int) -> tuple[int, int]:
+    """Return decoupled (DK_PAD, DV_PAD) for SM121A 3D-TMA BF16 attention (DK_PAD<=576, DV_PAD<=512)."""
+    return _decoupled_mla_bucket(D_k, D_v, "BF16")
+
+
+def mxfp8_bucket(D_k: int, D_v: int) -> tuple[int, int]:
+    """Return decoupled (DK_PAD, DV_PAD) for SM121A 3D-TMA MXFP8 attention (13 buckets, <=576/512)."""
+    return _decoupled_mla_bucket(D_k, D_v, "MXFP8")
 
 
 def resolve_idx_act(node: Node) -> int:

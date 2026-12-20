@@ -1,5 +1,5 @@
-// SM121A (Blackwell GB10) Exact AMAX & Hardware-Legal Discrete ScaleSweep Quantizers (0 spills).
-// Supports NVFP4 (E2M1+UE4M3), OCP MXFP4 (E2M1+UE8M0), FP6 (E2M3+UE4M3), and FP8/MXFP8 (E4M3+UE8M0).
+ // SM121A (Blackwell GB10) Exact AMAX & Hardware-Legal Discrete ScaleSweep Quantizers (0 spills).
+ // Supports NVFP4 (E2M1+UE4M3), OCP MXFP4 (E2M1+UE8M0), FP6 (E2M3+UE4M3), and FP8/MXFP8 (E4M3+UE8M0).
 
 #include "weights_common.cuh"
 
@@ -13,14 +13,22 @@ extern "C" __global__ void mt_wq_amax_bf16(
     for (int64_t blk = tid; blk < n_blks; blk += stride) {
         u32x8 v = ld_global_256_safe(src + blk * 16);
         float a, b;
-        bf16x2_to_f32x2(v.x0, a, b); local_max = fmaxf(local_max, fmaxf(fabsf(a), fabsf(b)));
-        bf16x2_to_f32x2(v.x1, a, b); local_max = fmaxf(local_max, fmaxf(fabsf(a), fabsf(b)));
-        bf16x2_to_f32x2(v.x2, a, b); local_max = fmaxf(local_max, fmaxf(fabsf(a), fabsf(b)));
-        bf16x2_to_f32x2(v.x3, a, b); local_max = fmaxf(local_max, fmaxf(fabsf(a), fabsf(b)));
-        bf16x2_to_f32x2(v.x4, a, b); local_max = fmaxf(local_max, fmaxf(fabsf(a), fabsf(b)));
-        bf16x2_to_f32x2(v.x5, a, b); local_max = fmaxf(local_max, fmaxf(fabsf(a), fabsf(b)));
-        bf16x2_to_f32x2(v.x6, a, b); local_max = fmaxf(local_max, fmaxf(fabsf(a), fabsf(b)));
-        bf16x2_to_f32x2(v.x7, a, b); local_max = fmaxf(local_max, fmaxf(fabsf(a), fabsf(b)));
+        bf16x2_to_f32x2(v.x0, a, b);
+        local_max = fmaxf(local_max, fmaxf(fabsf(a), fabsf(b)));
+        bf16x2_to_f32x2(v.x1, a, b);
+        local_max = fmaxf(local_max, fmaxf(fabsf(a), fabsf(b)));
+        bf16x2_to_f32x2(v.x2, a, b);
+        local_max = fmaxf(local_max, fmaxf(fabsf(a), fabsf(b)));
+        bf16x2_to_f32x2(v.x3, a, b);
+        local_max = fmaxf(local_max, fmaxf(fabsf(a), fabsf(b)));
+        bf16x2_to_f32x2(v.x4, a, b);
+        local_max = fmaxf(local_max, fmaxf(fabsf(a), fabsf(b)));
+        bf16x2_to_f32x2(v.x5, a, b);
+        local_max = fmaxf(local_max, fmaxf(fabsf(a), fabsf(b)));
+        bf16x2_to_f32x2(v.x6, a, b);
+        local_max = fmaxf(local_max, fmaxf(fabsf(a), fabsf(b)));
+        bf16x2_to_f32x2(v.x7, a, b);
+        local_max = fmaxf(local_max, fmaxf(fabsf(a), fabsf(b)));
     }
     if (tid == 0) {
         for (int64_t i = n_blks * 16; i < N; ++i) {
@@ -33,7 +41,7 @@ extern "C" __global__ void mt_wq_amax_bf16(
     }
 }
 
-// NVFP4 (E2M1 + UE4M3 + F32 tensor_scale, blk=16) Discrete ScaleSweep
+ // NVFP4 (E2M1 + UE4M3 + F32 tensor_scale, blk=16) Discrete ScaleSweep
 extern "C" __global__ void mt_wq_quant_nvfp4_scalesweep(
     const __nv_bfloat16* __restrict__ src,
     const float* __restrict__ col_w,
@@ -100,7 +108,7 @@ extern "C" __global__ void mt_wq_quant_nvfp4_scalesweep(
     }
 }
 
-// OCP MXFP4 (E2M1 + UE8M0, blk=32): 2 cooperating threads per 32-elem block via pair_reduce
+ // OCP MXFP4 (E2M1 + UE8M0, blk=32): 2 cooperating threads per 32-elem block via pair_reduce
 extern "C" __global__ void mt_wq_quant_mxfp4_scalesweep(
     const __nv_bfloat16* __restrict__ src,
     const float* __restrict__ col_w,
@@ -167,7 +175,7 @@ extern "C" __global__ void mt_wq_quant_mxfp4_scalesweep(
     }
 }
 
-// FP6 (E2M3 + UE4M3 + F32 tensor_scale, blk=16, 12B packed matching MT_MASTER_FP6)
+ // FP6 (E2M3 + UE4M3 + F32 tensor_scale, blk=16, 12B packed matching MT_MASTER_FP6)
 extern "C" __global__ void mt_wq_quant_fp6_e2m3_scalesweep(
     const __nv_bfloat16* __restrict__ src,
     const float* __restrict__ col_w,
@@ -235,12 +243,18 @@ extern "C" __global__ void mt_wq_quant_fp6_e2m3_scalesweep(
 
     q_scale[blk] = (uint8_t)best_c;
     uint8_t* pb = q_data + blk * 12;
-    pb[0]  = (uint8_t)(best_w0 >> 0);  pb[1]  = (uint8_t)(best_w0 >> 8);
-    pb[2]  = (uint8_t)(best_w0 >> 16); pb[3]  = (uint8_t)(best_w0 >> 24);
-    pb[4]  = (uint8_t)(best_w1 >> 0);  pb[5]  = (uint8_t)(best_w1 >> 8);
-    pb[6]  = (uint8_t)(best_w1 >> 16); pb[7]  = (uint8_t)(best_w1 >> 24);
-    pb[8]  = (uint8_t)(best_w2 >> 0);  pb[9]  = (uint8_t)(best_w2 >> 8);
-    pb[10] = (uint8_t)(best_w2 >> 16); pb[11] = (uint8_t)(best_w2 >> 24);
+    pb[0]  = (uint8_t)(best_w0 >> 0);
+    pb[1]  = (uint8_t)(best_w0 >> 8);
+    pb[2]  = (uint8_t)(best_w0 >> 16);
+    pb[3]  = (uint8_t)(best_w0 >> 24);
+    pb[4]  = (uint8_t)(best_w1 >> 0);
+    pb[5]  = (uint8_t)(best_w1 >> 8);
+    pb[6]  = (uint8_t)(best_w1 >> 16);
+    pb[7]  = (uint8_t)(best_w1 >> 24);
+    pb[8]  = (uint8_t)(best_w2 >> 0);
+    pb[9]  = (uint8_t)(best_w2 >> 8);
+    pb[10] = (uint8_t)(best_w2 >> 16);
+    pb[11] = (uint8_t)(best_w2 >> 24);
 
     if (dst_bf16_shadow != nullptr && base + 16 <= N) {
         float sc = ptx_decode_ue4m3((uint8_t)best_c) * tensor_scale;
@@ -254,19 +268,27 @@ extern "C" __global__ void mt_wq_quant_fp6_e2m3_scalesweep(
         };
         float a, b;
         u32x8 out;
-        dec2(p0, 0,  a, b); out.x0 = f32x2_to_bf16x2(a, b);
-        dec2(p0, 12, a, b); out.x1 = f32x2_to_bf16x2(a, b);
-        dec2(p1, 0,  a, b); out.x2 = f32x2_to_bf16x2(a, b);
-        dec2(p1, 12, a, b); out.x3 = f32x2_to_bf16x2(a, b);
-        dec2(p2, 0,  a, b); out.x4 = f32x2_to_bf16x2(a, b);
-        dec2(p2, 12, a, b); out.x5 = f32x2_to_bf16x2(a, b);
-        dec2(p3, 0,  a, b); out.x6 = f32x2_to_bf16x2(a, b);
-        dec2(p3, 12, a, b); out.x7 = f32x2_to_bf16x2(a, b);
+        dec2(p0, 0,  a, b);
+        out.x0 = f32x2_to_bf16x2(a, b);
+        dec2(p0, 12, a, b);
+        out.x1 = f32x2_to_bf16x2(a, b);
+        dec2(p1, 0,  a, b);
+        out.x2 = f32x2_to_bf16x2(a, b);
+        dec2(p1, 12, a, b);
+        out.x3 = f32x2_to_bf16x2(a, b);
+        dec2(p2, 0,  a, b);
+        out.x4 = f32x2_to_bf16x2(a, b);
+        dec2(p2, 12, a, b);
+        out.x5 = f32x2_to_bf16x2(a, b);
+        dec2(p3, 0,  a, b);
+        out.x6 = f32x2_to_bf16x2(a, b);
+        dec2(p3, 12, a, b);
+        out.x7 = f32x2_to_bf16x2(a, b);
         st_global_256_safe(dst_bf16_shadow + base, out);
     }
 }
 
-// FP8 / MXFP8 (E4M3 + UE8M0, block_size = 16 or 32) ScaleSweep (0 spills)
+ // FP8 / MXFP8 (E4M3 + UE8M0, block_size = 16 or 32) ScaleSweep (0 spills)
 extern "C" __global__ void mt_wq_quant_mxfp8_scalesweep(
     const __nv_bfloat16* __restrict__ src,
     const float* __restrict__ col_w,
@@ -335,14 +357,22 @@ extern "C" __global__ void mt_wq_quant_mxfp8_scalesweep(
         float sc = decode_ue8m0((uint8_t)best_e);
         u32x8 out;
         float f0, f1;
-        dequant_e4m3x2_to_f32x2((uint16_t)(best_pk.x0 & 0xffffu), sc, f0, f1); out.x0 = f32x2_to_bf16x2(f0, f1);
-        dequant_e4m3x2_to_f32x2((uint16_t)(best_pk.x0 >> 16),     sc, f0, f1); out.x1 = f32x2_to_bf16x2(f0, f1);
-        dequant_e4m3x2_to_f32x2((uint16_t)(best_pk.x1 & 0xffffu), sc, f0, f1); out.x2 = f32x2_to_bf16x2(f0, f1);
-        dequant_e4m3x2_to_f32x2((uint16_t)(best_pk.x1 >> 16),     sc, f0, f1); out.x3 = f32x2_to_bf16x2(f0, f1);
-        dequant_e4m3x2_to_f32x2((uint16_t)(best_pk.x2 & 0xffffu), sc, f0, f1); out.x4 = f32x2_to_bf16x2(f0, f1);
-        dequant_e4m3x2_to_f32x2((uint16_t)(best_pk.x2 >> 16),     sc, f0, f1); out.x5 = f32x2_to_bf16x2(f0, f1);
-        dequant_e4m3x2_to_f32x2((uint16_t)(best_pk.x3 & 0xffffu), sc, f0, f1); out.x6 = f32x2_to_bf16x2(f0, f1);
-        dequant_e4m3x2_to_f32x2((uint16_t)(best_pk.x3 >> 16),     sc, f0, f1); out.x7 = f32x2_to_bf16x2(f0, f1);
+        dequant_e4m3x2_to_f32x2((uint16_t)(best_pk.x0 & 0xffffu), sc, f0, f1);
+        out.x0 = f32x2_to_bf16x2(f0, f1);
+        dequant_e4m3x2_to_f32x2((uint16_t)(best_pk.x0 >> 16),     sc, f0, f1);
+        out.x1 = f32x2_to_bf16x2(f0, f1);
+        dequant_e4m3x2_to_f32x2((uint16_t)(best_pk.x1 & 0xffffu), sc, f0, f1);
+        out.x2 = f32x2_to_bf16x2(f0, f1);
+        dequant_e4m3x2_to_f32x2((uint16_t)(best_pk.x1 >> 16),     sc, f0, f1);
+        out.x3 = f32x2_to_bf16x2(f0, f1);
+        dequant_e4m3x2_to_f32x2((uint16_t)(best_pk.x2 & 0xffffu), sc, f0, f1);
+        out.x4 = f32x2_to_bf16x2(f0, f1);
+        dequant_e4m3x2_to_f32x2((uint16_t)(best_pk.x2 >> 16),     sc, f0, f1);
+        out.x5 = f32x2_to_bf16x2(f0, f1);
+        dequant_e4m3x2_to_f32x2((uint16_t)(best_pk.x3 & 0xffffu), sc, f0, f1);
+        out.x6 = f32x2_to_bf16x2(f0, f1);
+        dequant_e4m3x2_to_f32x2((uint16_t)(best_pk.x3 >> 16),     sc, f0, f1);
+        out.x7 = f32x2_to_bf16x2(f0, f1);
         st_global_256_safe(dst_bf16_shadow + base, out);
     }
 }

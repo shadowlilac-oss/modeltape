@@ -1,4 +1,4 @@
-// Core zero-PyTorch SM121A tensor primitives: fill, cast, grad_accum, and same-shape/broadcast binary ops.
+// Core zero-PyTorch SM121A tensor primitives: fill, normal init, and cast.
 // Strictly 0 register spills, 256-bit streaming LDG/STG, zero duplicated PTX (reuses csrc/common/).
 #include <cuda_bf16.h>
 #include <stdint.h>
@@ -31,6 +31,106 @@ extern "C" __global__ void mt_fill_bf16(__nv_bfloat16* __restrict__ out, float v
     } else {
         __nv_bfloat16 bv = __float2bfloat16(val);
         for (int k = 0; k < 16 && (i + k) < N; ++k) out[i + k] = bv;
+    }
+}
+
+// Counter-based Philox-4x32-7 + Box-Muller fast GPU parameter initializer (256-bit streaming STG, 0 spills)
+__device__ __forceinline__ void philox4x32_7(
+    uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3, uint32_t k0, uint32_t k1
+) {
+    #pragma unroll
+    for (int r = 0; r < 7; ++r) {
+        uint32_t hi0 = __umulhi(0xD2511F53u, c0);
+        uint32_t lo0 = 0xD2511F53u * c0;
+        uint32_t hi1 = __umulhi(0xCD9E8D57u, c2);
+        uint32_t lo1 = 0xCD9E8D57u * c2;
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+}
+
+__device__ __forceinline__ void box_muller_pair(
+    uint32_t u0, uint32_t u1, float std, float& z0, float& z1
+) {
+    float r = fmaxf(static_cast<float>(u0 >> 8) * (1.0f / 16777216.0f), 1.0f / 16777216.0f);
+    float theta = static_cast<float>(u1 >> 8) * (6.283185307179586f / 16777216.0f);
+    float rad = std * sqrtf(-2.0f * __logf(r));
+    float s, c;
+    __sincosf(theta, &s, &c);
+    z0 = rad * c;
+    z1 = rad * s;
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void mt_init_normal_bf16(
+    __nv_bfloat16* __restrict__ out, int64_t N, float std, uint32_t seed_lo, uint32_t seed_hi
+) {
+    int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    int64_t n16 = (N + 15) >> 4;
+    for (int64_t v = tid; v < n16; v += stride) {
+        int64_t i = v << 4;
+        uint32_t vlo = static_cast<uint32_t>(v);
+        uint32_t vhi = static_cast<uint32_t>(v >> 32);
+        uint32_t p[8];
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            uint32_t c0 = vlo, c1 = vhi, c2 = static_cast<uint32_t>(b), c3 = 0xA5A55A5Au;
+            philox4x32_7(c0, c1, c2, c3, seed_lo, seed_hi);
+            float z0, z1, z2, z3;
+            box_muller_pair(c0, c1, std, z0, z1);
+            box_muller_pair(c2, c3, std, z2, z3);
+            p[2 * b]     = f32x2_to_bf16x2(z0, z1);
+            p[2 * b + 1] = f32x2_to_bf16x2(z2, z3);
+        }
+        if (i + 16 <= N && ((((uintptr_t)(out + i)) & 31u) == 0u)) {
+            u32x8 pk = {p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]};
+            st_global_256_na_ef(out + i, pk);
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float f0, f1;
+                bf16x2_to_f32x2(p[k], f0, f1);
+                if (i + 2 * k < N)     out[i + 2 * k]     = __float2bfloat16(f0);
+                if (i + 2 * k + 1 < N) out[i + 2 * k + 1] = __float2bfloat16(f1);
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void mt_init_normal_f32(
+    float* __restrict__ out, int64_t N, float std, uint32_t seed_lo, uint32_t seed_hi
+) {
+    int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    int64_t n8 = (N + 7) >> 3;
+    for (int64_t v = tid; v < n8; v += stride) {
+        int64_t i = v << 3;
+        uint32_t vlo = static_cast<uint32_t>(v);
+        uint32_t vhi = static_cast<uint32_t>(v >> 32);
+        float z[8];
+        #pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            uint32_t c0 = vlo, c1 = vhi, c2 = static_cast<uint32_t>(b), c3 = 0x5A5AA5A5u;
+            philox4x32_7(c0, c1, c2, c3, seed_lo, seed_hi);
+            box_muller_pair(c0, c1, std, z[4 * b],     z[4 * b + 1]);
+            box_muller_pair(c2, c3, std, z[4 * b + 2], z[4 * b + 3]);
+        }
+        if (i + 8 <= N && ((((uintptr_t)(out + i)) & 31u) == 0u)) {
+            u32x8 pk = {
+                __float_as_uint(z[0]), __float_as_uint(z[1]), __float_as_uint(z[2]), __float_as_uint(z[3]),
+                __float_as_uint(z[4]), __float_as_uint(z[5]), __float_as_uint(z[6]), __float_as_uint(z[7])
+            };
+            st_global_256_na_ef(out + i, pk);
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (i + k < N) out[i + k] = z[k];
+            }
+        }
     }
 }
 
@@ -68,156 +168,4 @@ extern "C" __global__ void mt_cast_bf16_to_f32(const __nv_bfloat16* __restrict__
     } else {
         for (int k = 0; k < 8 && (i + k) < N; ++k) out[i + k] = __bfloat162float(in[i + k]);
     }
-}
-
-// ============================================================================
-// 256-bit Streaming Grad Accum & Same-Shape Binary Ops
-// ============================================================================
-
-template <int OP>
-__device__ __forceinline__ float apply_binop_f32(float a, float b) {
-    if constexpr (OP == 0) return a + b;
-    if constexpr (OP == 1) return a - b;
-    if constexpr (OP == 2) return a * b;
-    return a / b;
-}
-
-template <int OP>
-__device__ __forceinline__ uint32_t binop_bf16x2_pack(uint32_t pa, uint32_t pb) {
-    float a0, a1, b0, b1;
-    bf16x2_to_f32x2(pa, a0, a1);
-    bf16x2_to_f32x2(pb, b0, b1);
-    return f32x2_to_bf16x2(apply_binop_f32<OP>(a0, b0), apply_binop_f32<OP>(a1, b1));
-}
-
-template <int OP>
-__device__ __forceinline__ void binop_bf16_vec16(
-    const __nv_bfloat16* __restrict__ a,
-    const __nv_bfloat16* __restrict__ b,
-    __nv_bfloat16* __restrict__ o,
-    int64_t N
-) {
-    int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 16;
-    if (i >= N) return;
-    if (i + 16 <= N && ((((uintptr_t)(a + i)) & 31u) == 0u) && ((((uintptr_t)(b + i)) & 31u) == 0u) && ((((uintptr_t)(o + i)) & 31u) == 0u)) {
-        u32x8 va = ld_global_256_ef(a + i);
-        u32x8 vb = ld_global_256_ef(b + i);
-        u32x8 vo;
-        vo.x0 = binop_bf16x2_pack<OP>(va.x0, vb.x0); vo.x1 = binop_bf16x2_pack<OP>(va.x1, vb.x1);
-        vo.x2 = binop_bf16x2_pack<OP>(va.x2, vb.x2); vo.x3 = binop_bf16x2_pack<OP>(va.x3, vb.x3);
-        vo.x4 = binop_bf16x2_pack<OP>(va.x4, vb.x4); vo.x5 = binop_bf16x2_pack<OP>(va.x5, vb.x5);
-        vo.x6 = binop_bf16x2_pack<OP>(va.x6, vb.x6); vo.x7 = binop_bf16x2_pack<OP>(va.x7, vb.x7);
-        st_global_256_ef(o + i, vo);
-    } else {
-        for (int k = 0; k < 16 && (i + k) < N; ++k) {
-            o[i + k] = __float2bfloat16(apply_binop_f32<OP>(__bfloat162float(a[i + k]), __bfloat162float(b[i + k])));
-        }
-    }
-}
-
-template <int OP>
-__device__ __forceinline__ void binop_f32_vec8(
-    const float* __restrict__ a,
-    const float* __restrict__ b,
-    float* __restrict__ o,
-    int64_t N
-) {
-    int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
-    if (i >= N) return;
-    if (i + 8 <= N && ((((uintptr_t)(a + i)) & 31u) == 0u) && ((((uintptr_t)(b + i)) & 31u) == 0u) && ((((uintptr_t)(o + i)) & 31u) == 0u)) {
-        u32x8 va = ld_global_256_ef(a + i);
-        u32x8 vb = ld_global_256_ef(b + i);
-        u32x8 vo;
-        vo.x0 = __float_as_uint(apply_binop_f32<OP>(__uint_as_float(va.x0), __uint_as_float(vb.x0)));
-        vo.x1 = __float_as_uint(apply_binop_f32<OP>(__uint_as_float(va.x1), __uint_as_float(vb.x1)));
-        vo.x2 = __float_as_uint(apply_binop_f32<OP>(__uint_as_float(va.x2), __uint_as_float(vb.x2)));
-        vo.x3 = __float_as_uint(apply_binop_f32<OP>(__uint_as_float(va.x3), __uint_as_float(vb.x3)));
-        vo.x4 = __float_as_uint(apply_binop_f32<OP>(__uint_as_float(va.x4), __uint_as_float(vb.x4)));
-        vo.x5 = __float_as_uint(apply_binop_f32<OP>(__uint_as_float(va.x5), __uint_as_float(vb.x5)));
-        vo.x6 = __float_as_uint(apply_binop_f32<OP>(__uint_as_float(va.x6), __uint_as_float(vb.x6)));
-        vo.x7 = __float_as_uint(apply_binop_f32<OP>(__uint_as_float(va.x7), __uint_as_float(vb.x7)));
-        st_global_256_ef(o + i, vo);
-    } else {
-        for (int k = 0; k < 8 && (i + k) < N; ++k) o[i + k] = apply_binop_f32<OP>(a[i + k], b[i + k]);
-    }
-}
-
-extern "C" __global__ void mt_grad_accum_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out, int64_t N) {
-    binop_bf16_vec16<0>(a, b, out, N);
-}
-
-extern "C" __global__ void mt_grad_accum_f32(const float* a, const float* b, float* out, int64_t N) {
-    binop_f32_vec8<0>(a, b, out, N);
-}
-
-extern "C" __global__ void mt_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* o, int64_t N) {
-    binop_bf16_vec16<0>(a, b, o, N);
-}
-
-extern "C" __global__ void mt_sub_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* o, int64_t N) {
-    binop_bf16_vec16<1>(a, b, o, N);
-}
-
-extern "C" __global__ void mt_mul_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* o, int64_t N) {
-    binop_bf16_vec16<2>(a, b, o, N);
-}
-
-extern "C" __global__ void mt_div_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* o, int64_t N) {
-    binop_bf16_vec16<3>(a, b, o, N);
-}
-
-extern "C" __global__ void mt_add_f32(const float* a, const float* b, float* o, int64_t N) {
-    binop_f32_vec8<0>(a, b, o, N);
-}
-
-extern "C" __global__ void mt_sub_f32(const float* a, const float* b, float* o, int64_t N) {
-    binop_f32_vec8<1>(a, b, o, N);
-}
-
-extern "C" __global__ void mt_mul_f32(const float* a, const float* b, float* o, int64_t N) {
-    binop_f32_vec8<2>(a, b, o, N);
-}
-
-extern "C" __global__ void mt_div_f32(const float* a, const float* b, float* o, int64_t N) {
-    binop_f32_vec8<3>(a, b, o, N);
-}
-
-// ============================================================================
-// Broadcast-Aware Binary Ops Forward (mode: 0=add, 1=sub, 2=mul, 3=div)
-// ============================================================================
-
-__device__ __forceinline__ int64_t bcast_idx(int64_t i, int64_t div, int64_t mod, int64_t N) {
-    if (mod == 1) return 0;
-    if (div == 1) return (mod == N) ? i : (i % mod);
-    return (i / div) % mod;
-}
-
-extern "C" __global__ void mt_binop_bcast_f32(
-    const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ o,
-    int64_t N, int64_t a_div, int64_t a_mod, int64_t b_div, int64_t b_mod, int mode
-) {
-    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= N) return;
-    float av = a[bcast_idx(i, a_div, a_mod, N)];
-    float bv = b[bcast_idx(i, b_div, b_mod, N)];
-    float r = av + bv;
-    if (mode == 1) r = av - bv;
-    else if (mode == 2) r = av * bv;
-    else if (mode == 3) r = av / bv;
-    o[i] = r;
-}
-
-extern "C" __global__ void mt_binop_bcast_bf16(
-    const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ o,
-    int64_t N, int64_t a_div, int64_t a_mod, int64_t b_div, int64_t b_mod, int mode
-) {
-    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= N) return;
-    float av = __bfloat162float(a[bcast_idx(i, a_div, a_mod, N)]);
-    float bv = __bfloat162float(b[bcast_idx(i, b_div, b_mod, N)]);
-    float r = av + bv;
-    if (mode == 1) r = av - bv;
-    else if (mode == 2) r = av * bv;
-    else if (mode == 3) r = av / bv;
-    o[i] = __float2bfloat16(r);
 }

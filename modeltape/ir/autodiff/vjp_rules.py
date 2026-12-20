@@ -146,17 +146,43 @@ def vjp_fused_elemwise(
     req_g: Callable[[int], Value],
 ) -> None:
     """Emit backward node for a fused generated elementwise / row-reduce subgraph."""
+    from modeltape.codegen.elemwise.expr_ir import bwd_needed_fwd_info
+
     dy = req_g(0)
     st = nd.stage
     diff_indices = [k for k, v in enumerate(ins) if ctx.needs_grad(v) and v.shape not in ((), (1,))]
     if not diff_indices:
         return
+    sub_ops = nd.attrs["sub_ops"]
+    out_slot = int(nd.attrs["out_slot"])
+    kept_ext, needed_sub, out_recon = bwd_needed_fwd_info(sub_ops, out_slot, len(ins))
+
+    extra_attrs: dict[str, Any] = {}
+    if out_recon is not None and len(nd.outputs) == 1:
+        bwd_ins: tuple[Value, ...] = (dy, nd.outputs[0])
+        extra_attrs = {
+            "_bwd_fwd_in_slots": (),
+            "_bwd_out_recon": out_recon,
+            "_bwd_all_in_shapes": tuple(v.shape for v in ins),
+            "_bwd_all_in_dtypes": tuple(v.dtype for v in ins),
+        }
+    elif len(kept_ext) < len(ins):
+        bwd_ins = (dy,) + tuple(ins[i] for i in kept_ext)
+        extra_attrs = {
+            "_bwd_fwd_in_slots": kept_ext,
+            "_bwd_needed_sub_idx": needed_sub,
+            "_bwd_all_in_shapes": tuple(v.shape for v in ins),
+            "_bwd_all_in_dtypes": tuple(v.dtype for v in ins),
+        }
+    else:
+        bwd_ins = (dy,) + ins
+
     out_specs = [(f"d_{ins[k].name}", ins[k].shape, ins[k].dtype) for k in diff_indices]
     bwd = ctx.graph.emit(
         OpKind.FUSED_ELEMWISE_BWD,
-        (dy,) + ins,
+        bwd_ins,
         out_specs,
-        attrs={**nd.attrs, "diff_indices": diff_indices},
+        attrs={**nd.attrs, **extra_attrs, "diff_indices": diff_indices},
         stage=st,
         is_backward=True,
     )
@@ -303,8 +329,8 @@ def vjp_macro_op(
         bwd_inputs = dys + ins
         ckpt_attrs = {"n_fwd_ins": len(ins), "rmsnorm_fwd_out_id": outs[0].id}
     elif nd.op == OpKind.RES_RMSNORM:
-        bwd_inputs = dys + ins + (outs[1],)
-        ckpt_attrs = {"n_fwd_ins": len(ins), "rmsnorm_fwd_out_id": outs[0].id}
+        bwd_inputs = dys + (ins[2],) + (outs[1],)
+        ckpt_attrs = {"n_fwd_ins": 1, "rmsnorm_fwd_out_id": outs[0].id}
     elif nd.op == OpKind.DCA_MIX:
         bwd_inputs = dys + ins
         ckpt_attrs = {"n_fwd_ins": len(ins), "dca_fwd_out_id": outs[0].id}

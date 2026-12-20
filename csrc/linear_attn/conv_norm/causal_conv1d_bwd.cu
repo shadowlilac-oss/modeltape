@@ -1,5 +1,5 @@
-// SM121A (Blackwell GB10) Ragged CausalConv1d + SiLU Backward (K=4 sliding-ring & arbitrary K).
-// Uses 0-stack sliding-register-ring for K=4 and 128-bit REDG.E.ADD.F32x4 weight/bias grad reductions.
+ // SM121A (Blackwell GB10) Ragged CausalConv1d + SiLU Backward (K=4 sliding-ring & arbitrary K).
+ // Uses 0-stack sliding-register-ring for K=4 and 128-bit REDG.E.ADD.F32x4 weight/bias grad reductions.
 
 #include <cuda_bf16.h>
 #include <stdint.h>
@@ -8,19 +8,19 @@
 #include "common/ptx/ptx_quant.cuh"
 #include "linear_attn/conv_norm/conv_doc.cuh"
 
-// ============================================================================
-// 1C. ULTRA-FAST 0-STACK SLIDING-REGISTER-RING K=4 CONV1D + SILU BWD (REDG.F32x4)
-// ============================================================================
+ // ============================================================================
+ // 1C. ULTRA-FAST 0-STACK SLIDING-REGISTER-RING K=4 CONV1D + SILU BWD (REDG.F32x4)
+ // ============================================================================
 extern "C" __global__ void mt_causal_conv1d_bwd_k4(
-    const __nv_bfloat16* __restrict__ dy,       // [T, C]
-    const __nv_bfloat16* __restrict__ x,        // [T, C]
-    const __nv_bfloat16* __restrict__ w,        // [C, 4] (w_is_kc=0) or [4, C] (w_is_kc=1)
-    const __nv_bfloat16* __restrict__ b,        // optional [C]
-    const void* __restrict__ cu_seqlens,        // optional [n_docs + 1]
-    const int32_t* __restrict__ doc_ids,        // optional [T]
-    __nv_bfloat16* __restrict__ dx,             // [T, C]
-    float* __restrict__ dw,                     // [C, 4] or [4, C] (zeroed before launch)
-    float* __restrict__ db,                     // optional [C] (zeroed before launch)
+    const __nv_bfloat16* __restrict__ dy, // [T, C]
+    const __nv_bfloat16* __restrict__ x, // [T, C]
+    const __nv_bfloat16* __restrict__ w, // [C, 4] (w_is_kc=0) or [4, C] (w_is_kc=1)
+    const __nv_bfloat16* __restrict__ b, // optional [C]
+    const void* __restrict__ cu_seqlens, // optional [n_docs + 1]
+    const int32_t* __restrict__ doc_ids, // optional [T]
+    __nv_bfloat16* __restrict__ dx, // [T, C]
+    float* __restrict__ dw, // [C, 4] or [4, C] (zeroed before launch)
+    float* __restrict__ db, // optional [C] (zeroed before launch)
     int T, int C, int apply_silu, int n_docs, int cu_is_i64, int w_is_kc, int T_chunk
 ) {
     int c0 = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
@@ -69,16 +69,24 @@ extern "C" __global__ void mt_causal_conv1d_bwd_k4(
             uint2 p1 = *reinterpret_cast<const uint2*>(w + (int64_t)1 * C + c0);
             uint2 p2 = *reinterpret_cast<const uint2*>(w + (int64_t)2 * C + c0);
             uint2 p3 = *reinterpret_cast<const uint2*>(w + (int64_t)3 * C + c0);
-            bf16x2_to_f32x2(p0.x, w0[0], w0[1]); bf16x2_to_f32x2(p0.y, w0[2], w0[3]);
-            bf16x2_to_f32x2(p1.x, w1[0], w1[1]); bf16x2_to_f32x2(p1.y, w1[2], w1[3]);
-            bf16x2_to_f32x2(p2.x, w2[0], w2[1]); bf16x2_to_f32x2(p2.y, w2[2], w2[3]);
-            bf16x2_to_f32x2(p3.x, w3[0], w3[1]); bf16x2_to_f32x2(p3.y, w3[2], w3[3]);
+            bf16x2_to_f32x2(p0.x, w0[0], w0[1]);
+            bf16x2_to_f32x2(p0.y, w0[2], w0[3]);
+            bf16x2_to_f32x2(p1.x, w1[0], w1[1]);
+            bf16x2_to_f32x2(p1.y, w1[2], w1[3]);
+            bf16x2_to_f32x2(p2.x, w2[0], w2[1]);
+            bf16x2_to_f32x2(p2.y, w2[2], w2[3]);
+            bf16x2_to_f32x2(p3.x, w3[0], w3[1]);
+            bf16x2_to_f32x2(p3.y, w3[2], w3[3]);
         } else {
             u32x8 wp = ld_global_256_ef(w + (int64_t)c0 * 4);
-            bf16x2_to_f32x2(wp.x0, w3[0], w2[0]); bf16x2_to_f32x2(wp.x1, w1[0], w0[0]);
-            bf16x2_to_f32x2(wp.x2, w3[1], w2[1]); bf16x2_to_f32x2(wp.x3, w1[1], w0[1]);
-            bf16x2_to_f32x2(wp.x4, w3[2], w2[2]); bf16x2_to_f32x2(wp.x5, w1[2], w0[2]);
-            bf16x2_to_f32x2(wp.x6, w3[3], w2[3]); bf16x2_to_f32x2(wp.x7, w1[3], w0[3]);
+            bf16x2_to_f32x2(wp.x0, w3[0], w2[0]);
+            bf16x2_to_f32x2(wp.x1, w1[0], w0[0]);
+            bf16x2_to_f32x2(wp.x2, w3[1], w2[1]);
+            bf16x2_to_f32x2(wp.x3, w1[1], w0[1]);
+            bf16x2_to_f32x2(wp.x4, w3[2], w2[2]);
+            bf16x2_to_f32x2(wp.x5, w1[2], w0[2]);
+            bf16x2_to_f32x2(wp.x6, w3[3], w2[3]);
+            bf16x2_to_f32x2(wp.x7, w1[3], w0[3]);
         }
     } else {
         int n_ch = min(4, C - c0);
@@ -122,8 +130,14 @@ extern "C" __global__ void mt_causal_conv1d_bwd_k4(
 
     for (int p = t_start; p < t_end + 3; ++p) {
         #pragma unroll
-        for (int i = 0; i < 4; ++i) { x3[i] = x2[i]; x2[i] = x1[i]; x1[i] = x0[i]; }
-        id3 = id2; id2 = id1; id1 = id0;
+        for (int i = 0; i < 4; ++i) {
+            x3[i] = x2[i];
+            x2[i] = x1[i];
+            x1[i] = x0[i];
+        }
+        id3 = id2;
+        id2 = id1;
+        id1 = id0;
 
         float dc_cur[4] = {0, 0, 0, 0};
         if (p < T) {
@@ -168,8 +182,16 @@ extern "C" __global__ void mt_causal_conv1d_bwd_k4(
         }
 
         #pragma unroll
-        for (int i = 0; i < 4; ++i) { dc3[i] = dc2[i]; dc2[i] = dc1[i]; dc1[i] = dc0[i]; dc0[i] = dc_cur[i]; }
-        did3 = did2; did2 = did1; did1 = did0; did0 = id0;
+        for (int i = 0; i < 4; ++i) {
+            dc3[i] = dc2[i];
+            dc2[i] = dc1[i];
+            dc1[i] = dc0[i];
+            dc0[i] = dc_cur[i];
+        }
+        did3 = did2;
+        did2 = did1;
+        did1 = did0;
+        did0 = id0;
 
         int t_out = p - 3;
         if (t_out >= t_start) {
@@ -225,9 +247,9 @@ extern "C" __global__ void mt_causal_conv1d_bwd_k4(
     }
 }
 
-// ============================================================================
-// 1D. GENERAL CAUSAL CONV1D + SILU BWD (ARBITRARY K in 1..8, REDG.F32x4!)
-// ============================================================================
+ // ============================================================================
+ // 1D. GENERAL CAUSAL CONV1D + SILU BWD (ARBITRARY K in 1..8, REDG.F32x4!)
+ // ============================================================================
 extern "C" __global__ void mt_causal_conv1d_bwd(
     const __nv_bfloat16* __restrict__ dy,
     const __nv_bfloat16* __restrict__ x,

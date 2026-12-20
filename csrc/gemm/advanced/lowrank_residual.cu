@@ -1,16 +1,16 @@
-// SM121A (Blackwell GB10) Sparse 4:8 Base Weight + Compact Dense Rank-r Residual (`nvfp4_lowrank`):
-//   W = U V^T + W_4:8  (U: [N, r], V: [r, K], r <= 32, LoSparse alternating subspace order!)
-// 1. GPU randomized power-iteration extracts the top-r singular subspace U V^T directly from W
-//    (zero 4:8 masking distortion on low-rank weight components + zero intermediate R buffer!).
-// 2. Fused subtract-and-prune quantizes W_rem = W - U V^T into 4:8 sparse NVFP4 in registers.
-// 3. OMMA.SF.SP.168128 computes Y_T = W_4:8 @ X^T + fused 32x32 SMEM transpose-add XV @ U^T.
-// Zero spills, 100% CUDA-Graph safe, arbitrary (M, N, K, r <= 32).
+ // SM121A (Blackwell GB10) Sparse 4:8 Base Weight + Compact Dense Rank-r Residual (`nvfp4_lowrank`):
+ //   W = U V^T + W_4:8  (U: [N, r], V: [r, K], r <= 32, LoSparse alternating subspace order!)
+ // 1. GPU randomized power-iteration extracts the top-r singular subspace U V^T directly from W
+ //    (zero 4:8 masking distortion on low-rank weight components + zero intermediate R buffer!).
+ // 2. Fused subtract-and-prune quantizes W_rem = W - U V^T into 4:8 sparse NVFP4 in registers.
+ // 3. OMMA.SF.SP.168128 computes Y_T = W_4:8 @ X^T + fused 32x32 SMEM transpose-add XV @ U^T.
+ // Zero spills, 100% CUDA-Graph safe, arbitrary (M, N, K, r <= 32).
 #include "gemm/gemm_common.cuh"
 
-// Fused register-resident residual subtraction + 4:8 sparse NVFP4 quantization:
-//   W_rem = W - U @ V  (computed in registers, zero DRAM residual buffer!)
-//   out = quant_nvfp4_sp48(W_rem)
-// Grid: (cdiv(N_pad * (K_pad / 16), 256),), Block: (256,)
+ // Fused register-resident residual subtraction + 4:8 sparse NVFP4 quantization:
+ //   W_rem = W - U @ V  (computed in registers, zero DRAM residual buffer!)
+ //   out = quant_nvfp4_sp48(W_rem)
+ // Grid: (cdiv(N_pad * (K_pad / 16), 256),), Block: (256,)
 extern "C" __global__ void mt_lowrank_sub_uv_and_quant_w_sp48(
     const __nv_bfloat16* __restrict__ W,
     const float* __restrict__ U,
@@ -36,7 +36,7 @@ extern "C" __global__ void mt_lowrank_sub_uv_and_quant_w_sp48(
     int col0 = b16 * 16;
     gemm_load_16_bf16_pred(rptr, col0, K, row_val, f);
 
-    // Subtract low-rank component U[row, :] @ V[:, col0..col0+15] in registers (L2-resident U, V).
+     // Subtract low-rank component U[row, :] @ V[:, col0..col0+15] in registers (L2-resident U, V).
     if (row_val && col0 < K) {
         const float* u_row = U + static_cast<int64_t>(row) * r;
         if (col0 + 16 <= K && ((K & 3) == 0)) {
@@ -44,14 +44,22 @@ extern "C" __global__ void mt_lowrank_sub_uv_and_quant_w_sp48(
                 float u_val = -u_row[rk];
                 const float4* v4 = reinterpret_cast<const float4*>(V + static_cast<int64_t>(rk) * K + col0);
                 float4 a = v4[0], b = v4[1], c = v4[2], d = v4[3];
-                f[0]  = __fmaf_rn(u_val, a.x, f[0]);  f[1]  = __fmaf_rn(u_val, a.y, f[1]);
-                f[2]  = __fmaf_rn(u_val, a.z, f[2]);  f[3]  = __fmaf_rn(u_val, a.w, f[3]);
-                f[4]  = __fmaf_rn(u_val, b.x, f[4]);  f[5]  = __fmaf_rn(u_val, b.y, f[5]);
-                f[6]  = __fmaf_rn(u_val, b.z, f[6]);  f[7]  = __fmaf_rn(u_val, b.w, f[7]);
-                f[8]  = __fmaf_rn(u_val, c.x, f[8]);  f[9]  = __fmaf_rn(u_val, c.y, f[9]);
-                f[10] = __fmaf_rn(u_val, c.z, f[10]); f[11] = __fmaf_rn(u_val, c.w, f[11]);
-                f[12] = __fmaf_rn(u_val, d.x, f[12]); f[13] = __fmaf_rn(u_val, d.y, f[13]);
-                f[14] = __fmaf_rn(u_val, d.z, f[14]); f[15] = __fmaf_rn(u_val, d.w, f[15]);
+                f[0]  = __fmaf_rn(u_val, a.x, f[0]);
+                f[1]  = __fmaf_rn(u_val, a.y, f[1]);
+                f[2]  = __fmaf_rn(u_val, a.z, f[2]);
+                f[3]  = __fmaf_rn(u_val, a.w, f[3]);
+                f[4]  = __fmaf_rn(u_val, b.x, f[4]);
+                f[5]  = __fmaf_rn(u_val, b.y, f[5]);
+                f[6]  = __fmaf_rn(u_val, b.z, f[6]);
+                f[7]  = __fmaf_rn(u_val, b.w, f[7]);
+                f[8]  = __fmaf_rn(u_val, c.x, f[8]);
+                f[9]  = __fmaf_rn(u_val, c.y, f[9]);
+                f[10] = __fmaf_rn(u_val, c.z, f[10]);
+                f[11] = __fmaf_rn(u_val, c.w, f[11]);
+                f[12] = __fmaf_rn(u_val, d.x, f[12]);
+                f[13] = __fmaf_rn(u_val, d.y, f[13]);
+                f[14] = __fmaf_rn(u_val, d.z, f[14]);
+                f[15] = __fmaf_rn(u_val, d.w, f[15]);
             }
         } else {
             for (int rk = 0; rk < r; ++rk) {
@@ -109,8 +117,8 @@ extern "C" __global__ void mt_lowrank_sub_uv_and_quant_w_sp48(
     }
 }
 
-// Deterministic GPU Rademacher sketch init for V [r, K] (zero host RNG, CUDA-Graph safe).
-// Grid: (cdiv(r * K, 256),), Block: (256,)
+ // Deterministic GPU Rademacher sketch init for V [r, K] (zero host RNG, CUDA-Graph safe).
+ // Grid: (cdiv(r * K, 256),), Block: (256,)
 extern "C" __global__ void mt_lowrank_init_v(float* __restrict__ V, int r, int K, uint32_t seed) {
     int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
     int64_t total = static_cast<int64_t>(r) * K;
@@ -120,8 +128,8 @@ extern "C" __global__ void mt_lowrank_init_v(float* __restrict__ V, int r, int K
     V[idx] = s * rsqrtf(static_cast<float>(K));
 }
 
-// Fast register-tiled rank-r projection: Out [M, r] = A_bf16 [M, K] @ B_f32^T [r, K] (0 spills, reads A once for r<=8).
-// Grid: (M,), Block: (256,)
+ // Fast register-tiled rank-r projection: Out [M, r] = A_bf16 [M, K] @ B_f32^T [r, K] (0 spills, reads A once for r<=8).
+ // Grid: (M,), Block: (256,)
 extern "C" __global__ void mt_lowrank_a_bt_f32(
     const __nv_bfloat16* __restrict__ A,
     const float* __restrict__ B,
@@ -160,13 +168,23 @@ extern "C" __global__ void mt_lowrank_a_bt_f32(
             if (r_cnt > 6) a6 = __fmaf_rn(av, b6[k], a6);
             if (r_cnt > 7) a7 = __fmaf_rn(av, b7[k], a7);
         }
-        a0 = warp_reduce_sum(a0); a1 = warp_reduce_sum(a1);
-        a2 = warp_reduce_sum(a2); a3 = warp_reduce_sum(a3);
-        a4 = warp_reduce_sum(a4); a5 = warp_reduce_sum(a5);
-        a6 = warp_reduce_sum(a6); a7 = warp_reduce_sum(a7);
+        a0 = warp_reduce_sum(a0);
+        a1 = warp_reduce_sum(a1);
+        a2 = warp_reduce_sum(a2);
+        a3 = warp_reduce_sum(a3);
+        a4 = warp_reduce_sum(a4);
+        a5 = warp_reduce_sum(a5);
+        a6 = warp_reduce_sum(a6);
+        a7 = warp_reduce_sum(a7);
         if (lane == 0) {
-            s_w[wid][0] = a0; s_w[wid][1] = a1; s_w[wid][2] = a2; s_w[wid][3] = a3;
-            s_w[wid][4] = a4; s_w[wid][5] = a5; s_w[wid][6] = a6; s_w[wid][7] = a7;
+            s_w[wid][0] = a0;
+            s_w[wid][1] = a1;
+            s_w[wid][2] = a2;
+            s_w[wid][3] = a3;
+            s_w[wid][4] = a4;
+            s_w[wid][5] = a5;
+            s_w[wid][6] = a6;
+            s_w[wid][7] = a7;
         }
         __syncthreads();
         if (tid < r_cnt) {
@@ -178,8 +196,8 @@ extern "C" __global__ void mt_lowrank_a_bt_f32(
     }
 }
 
-// Split-N parallel rank-r transpose projection: V_out [r, K] += U_f32^T [N, r] @ R_bf16 [N, K].
-// Grid: (cdiv(K, 256), r, n_splits), Block: (256,)
+ // Split-N parallel rank-r transpose projection: V_out [r, K] += U_f32^T [N, r] @ R_bf16 [N, K].
+ // Grid: (cdiv(K, 256), r, n_splits), Block: (256,)
 extern "C" __global__ void mt_lowrank_ut_r_f32(
     const float* __restrict__ U,
     const __nv_bfloat16* __restrict__ R,
@@ -202,8 +220,8 @@ extern "C" __global__ void mt_lowrank_ut_r_f32(
     else         red_global_add_f32(V_out + static_cast<int64_t>(rk) * K + k, acc);
 }
 
-// Single-CTA Modified Gram-Schmidt orthonormalization of columns of U [N, r] (r <= 32).
-// Grid: (1,), Block: (256,)
+ // Single-CTA Modified Gram-Schmidt orthonormalization of columns of U [N, r] (r <= 32).
+ // Grid: (1,), Block: (256,)
 extern "C" __global__ void mt_lowrank_orthonormalize_u(float* __restrict__ U, int N, int r) {
     int tid = threadIdx.x;
     __shared__ float s_val;
@@ -238,9 +256,9 @@ extern "C" __global__ void mt_lowrank_orthonormalize_u(float* __restrict__ U, in
     }
 }
 
-// Fused 32x32 Bank-Conflict-Free SMEM Transpose + Rank-r Residual Add:
-//   Y [M, N] = Y_T^T [N, M] + XV [M, r] @ U^T [N, r]
-// Grid: (cdiv(N, 32), cdiv(M, 32)), Block: (32, 8)
+ // Fused 32x32 Bank-Conflict-Free SMEM Transpose + Rank-r Residual Add:
+ //   Y [M, N] = Y_T^T [N, M] + XV [M, r] @ U^T [N, r]
+ // Grid: (cdiv(N, 32), cdiv(M, 32)), Block: (32, 8)
 extern "C" __global__ void mt_lowrank_transpose_add_uv(
     const __nv_bfloat16* __restrict__ Y_T,
     const float* __restrict__ XV,
@@ -254,7 +272,7 @@ extern "C" __global__ void mt_lowrank_transpose_add_uv(
     int tx = threadIdx.x;
     int ty = threadIdx.y;
 
-    // Coalesced load of Y_T [n0..n0+31, m0..m0+31]
+     // Coalesced load of Y_T [n0..n0+31, m0..m0+31]
     #pragma unroll
     for (int j = 0; j < 32; j += 8) {
         int gn = n0 + ty + j;
@@ -265,7 +283,7 @@ extern "C" __global__ void mt_lowrank_transpose_add_uv(
     }
     __syncthreads();
 
-    // Coalesced write of transposed Y [m0..m0+31, n0..n0+31] + rank-r dot(XV[gm,:], U[gn,:])
+     // Coalesced write of transposed Y [m0..m0+31, n0..n0+31] + rank-r dot(XV[gm,:], U[gn,:])
     #pragma unroll
     for (int j = 0; j < 32; j += 8) {
         int gm = m0 + ty + j;

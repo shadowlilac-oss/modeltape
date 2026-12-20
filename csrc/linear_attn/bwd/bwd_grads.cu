@@ -1,5 +1,5 @@
-// SM121A (Blackwell GB10) Stage B3: 16K-CTA Parallel Backward (dq, dk, dv, dbeta, dg + fused L2Norm-Bwd).
-// Composes focused single-responsibility phase helpers across FP8 QMMA.SF and BF16 HMMA paths.
+ // SM121A (Blackwell GB10) Stage B3: 16K-CTA Parallel Backward (dq, dk, dv, dbeta, dg + fused L2Norm-Bwd).
+ // Composes focused single-responsibility phase helpers across FP8 QMMA.SF and BF16 HMMA paths.
 
 #include "linear_attn/common/la_types.cuh"
 #include "linear_attn/common/la_qk_gate_io.cuh"
@@ -72,28 +72,41 @@ __device__ __forceinline__ void chunk_bwd_dqkg_dv_impl(
     float*         s_G_last    = nullptr;
     uint8_t*       region_x    = nullptr;
     if constexpr (MODE == 2) {
-        s_A         = reinterpret_cast<float*>(smem_raw + off); off += 64 * 64 * 4;
+        s_A         = reinterpret_cast<float*>(smem_raw + off);
+        off += 64 * 64 * 4;
         if constexpr (DK_MAX > 128) {
-            s_Tbf   = reinterpret_cast<__nv_bfloat16*>(smem_raw + off); off += 64 * 64 * 2;
+            s_Tbf   = reinterpret_cast<__nv_bfloat16*>(smem_raw + off);
+            off += 64 * 64 * 2;
         } else {
             s_Tbf   = reinterpret_cast<__nv_bfloat16*>(s_A);
         }
-        s_dG_last   = reinterpret_cast<float*>(smem_raw + off); off += DK_MAX * 4;
-        s_G_last    = reinterpret_cast<float*>(smem_raw + off); off += 64 * 4;
-        s_beta      = reinterpret_cast<float*>(smem_raw + off); off += 64 * 4;
-        s_dbeta_ssd = reinterpret_cast<float*>(smem_raw + off); off += 64 * 4;
+        s_dG_last   = reinterpret_cast<float*>(smem_raw + off);
+        off += DK_MAX * 4;
+        s_G_last    = reinterpret_cast<float*>(smem_raw + off);
+        off += 64 * 4;
+        s_beta      = reinterpret_cast<float*>(smem_raw + off);
+        off += 64 * 4;
+        s_dbeta_ssd = reinterpret_cast<float*>(smem_raw + off);
+        off += 64 * 4;
         off = (off + 127) & ~size_t(127);
         region_x    = smem_raw + off;
         s_W         = reinterpret_cast<__nv_bfloat16*>(region_x);
         s_dbeta     = reinterpret_cast<float*>(s_A + 2048);
     } else {
-        s_W       = reinterpret_cast<__nv_bfloat16*>(smem_raw + off); off += 64 * DK_MAX * 2;
-        s_Tbf     = reinterpret_cast<__nv_bfloat16*>(smem_raw + off); off += 64 * 64 * 2;
-        s_A       = reinterpret_cast<float*>(smem_raw + off);         off += 64 * 64 * 4;
-        s_beta    = reinterpret_cast<float*>(smem_raw + off);         off += 64 * 4;
-        s_dbeta   = reinterpret_cast<float*>(smem_raw + off);         off += 64 * 4;
-        s_dG_last = reinterpret_cast<float*>(smem_raw + off);         off += DK_MAX * 4;
-        s_G_last  = reinterpret_cast<float*>(smem_raw + off);         off += ((MODE == 1) ? DK_MAX : 64) * 4;
+        s_W       = reinterpret_cast<__nv_bfloat16*>(smem_raw + off);
+        off += 64 * DK_MAX * 2;
+        s_Tbf     = reinterpret_cast<__nv_bfloat16*>(smem_raw + off);
+        off += 64 * 64 * 2;
+        s_A       = reinterpret_cast<float*>(smem_raw + off);
+        off += 64 * 64 * 4;
+        s_beta    = reinterpret_cast<float*>(smem_raw + off);
+        off += 64 * 4;
+        s_dbeta   = reinterpret_cast<float*>(smem_raw + off);
+        off += 64 * 4;
+        s_dG_last = reinterpret_cast<float*>(smem_raw + off);
+        off += DK_MAX * 4;
+        s_G_last  = reinterpret_cast<float*>(smem_raw + off);
+        off += ((MODE == 1) ? DK_MAX : 64) * 4;
         off = (off + 127) & ~size_t(127);
         region_x  = smem_raw + off;
     }
@@ -108,7 +121,7 @@ __device__ __forceinline__ void chunk_bwd_dqkg_dv_impl(
 
     int64_t g_ch_h = (int64_t)g_ch_idx * H_v + h_v;
 
-    // Phase A: Load G_last, beta, compact W & T_bf
+     // Phase A: Load G_last, beta, compact W & T_bf
     if constexpr (MODE != 1) {
         load_gate_beta_chunk<MODE, DK_MAX>(g_in, beta_in, A_log, dt_bias, s_G_last,
                                            (MODE == 2 && beta_in == nullptr) ? nullptr : s_beta,
@@ -136,7 +149,7 @@ __device__ __forceinline__ void chunk_bwd_dqkg_dv_impl(
     }
     __syncthreads();
 
-    // Phase B: V-tile loop (FP8 QMMA.SF or BF16 HMMA)
+     // Phase B: V-tile loop (FP8 QMMA.SF or BF16 HMMA)
     float frag_dQg[NK_W][4], frag_dW[NK_DW][4], frag_dKdec[NK_W][4];
     #pragma unroll
     for (int lk = 0; lk < NK_W; ++lk) {
@@ -165,12 +178,12 @@ __device__ __forceinline__ void chunk_bwd_dqkg_dv_impl(
             frag_dQg, frag_dW, frag_dKdec, t_start, c_len, last_r, h_v, H_v, D_k, D_v, ckpt_mxfp8, ckpt_off, sc_off);
     }
 
-    // Phase C1: dK_b = T^T @ (-frag_dW) in-place, dL -= StrictTril(dK_b @ W^T)
+     // Phase C1: dK_b = T^T @ (-frag_dW) in-place, dL -= StrictTril(dK_b @ W^T)
     if constexpr (MODE != 2) {
         bwd_dqkg_phase_c1<DK_MAX, NK_W, NK_DW>(s_W, s_Tbf, s_A, region_x, frag_dW, c_len);
     }
 
-    // Phase C2: Load Q, K, KDA s_G, scale fragments & intra-chunk backward
+     // Phase C2: Load Q, K, KDA s_G, scale fragments & intra-chunk backward
     __nv_bfloat16* s_K = reinterpret_cast<__nv_bfloat16*>(region_x + ((MODE == 2) ? (64 * DK_MAX * 2) : 0));
     float* s_G_c = (MODE == 1) ? reinterpret_cast<float*>(region_x + 64 * DK_MAX * 2) : s_G_last;
     load_qk_rstd_smem<DK_MAX, (MODE == 2 && FP8_TC == 1)>(q, s_W, q_rstd_in, t_start, c_len, h_k, H_k, D_k, 1.0f);
@@ -196,7 +209,7 @@ __device__ __forceinline__ void chunk_bwd_dqkg_dv_impl(
     }
     __syncthreads();
 
-    // Phase C3: Exact dG + fused L2Norm-Bwd + coalesced outputs
+     // Phase C3: Exact dG + fused L2Norm-Bwd + coalesced outputs
     bwd_dqkg_epilogue<MODE, DK_MAX, NK_W, NK_DW>(
         g_in, beta_in, A_log, dt_bias, q_rstd_in, k_rstd_in,
         dq_out_bf, dk_out_bf, dbeta_out, dg_out, dA_log_out, ddt_bias_out,
@@ -219,7 +232,9 @@ extern "C" __global__ __launch_bounds__(256, MIN_CTA) void NAME( \
     __nv_bfloat16* dq_bf, __nv_bfloat16* dk_bf, __nv_bfloat16* dv_bf, \
     void* db_out, void* dg_out, float* dA_out, float* ddt_out, \
     int H_k, int H_v, int D_k, int D_v, float sc, int l2n, int gk, int bsig, float bsc, int fp8, int iof \
-) { chunk_bwd_dqkg_dv_impl<MODE, DK, FP8TC>(q,k,v,dO,w_d,w_s,T_d,T_s,u_d,u_s,vn_d,vn_s,dvn_d,dvn_s,g_in,g_last_in,b_in,A_log,dt_bias,qr_in,kr_in,hc_d,hc_s,dhc_d,dhc_s,cs,cl,dq_bf,dk_bf,dv_bf,db_out,dg_out,dA_out,ddt_out,H_k,H_v,D_k,D_v,sc,l2n,gk,bsig,bsc,fp8,iof); }
+) { \
+    chunk_bwd_dqkg_dv_impl<MODE, DK, FP8TC>(q,k,v,dO,w_d,w_s,T_d,T_s,u_d,u_s,vn_d,vn_s,dvn_d,dvn_s,g_in,g_last_in,b_in,A_log,dt_bias,qr_in,kr_in,hc_d,hc_s,dhc_d,dhc_s,cs,cl,dq_bf,dk_bf,dv_bf,db_out,dg_out,dA_out,ddt_out,H_k,H_v,D_k,D_v,sc,l2n,gk,bsig,bsc,fp8,iof); \
+}
 
 #define DEF_BWD_DQKG(NAME, MODE, DK, FP8TC) \
 extern "C" __global__ void NAME( \
@@ -234,7 +249,9 @@ extern "C" __global__ void NAME( \
     __nv_bfloat16* dq_bf, __nv_bfloat16* dk_bf, __nv_bfloat16* dv_bf, \
     void* db_out, void* dg_out, float* dA_out, float* ddt_out, \
     int H_k, int H_v, int D_k, int D_v, float sc, int l2n, int gk, int bsig, float bsc, int fp8, int iof \
-) { chunk_bwd_dqkg_dv_impl<MODE, DK, FP8TC>(q,k,v,dO,w_d,w_s,T_d,T_s,u_d,u_s,vn_d,vn_s,dvn_d,dvn_s,g_in,g_last_in,b_in,A_log,dt_bias,qr_in,kr_in,hc_d,hc_s,dhc_d,dhc_s,cs,cl,dq_bf,dk_bf,dv_bf,db_out,dg_out,dA_out,ddt_out,H_k,H_v,D_k,D_v,sc,l2n,gk,bsig,bsc,fp8,iof); }
+) { \
+    chunk_bwd_dqkg_dv_impl<MODE, DK, FP8TC>(q,k,v,dO,w_d,w_s,T_d,T_s,u_d,u_s,vn_d,vn_s,dvn_d,dvn_s,g_in,g_last_in,b_in,A_log,dt_bias,qr_in,kr_in,hc_d,hc_s,dhc_d,dhc_s,cs,cl,dq_bf,dk_bf,dv_bf,db_out,dg_out,dA_out,ddt_out,H_k,H_v,D_k,D_v,sc,l2n,gk,bsig,bsc,fp8,iof); \
+}
 
 DEF_BWD_DQKG(gdn_bwd_dqkg_dk64,      0,  64, 0)
 DEF_BWD_DQKG(gdn_bwd_dqkg_dk64_fp8,  0,  64, 1)

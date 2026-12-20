@@ -1,8 +1,8 @@
-// SM121A (Blackwell GB10) On-GPU 8x8 Block-PCA Orthogonal Rotation (`nvfp4_pca`).
-// Computes per-8-channel covariance C_b = (1/M) X_b^T X_b, runs exact 12-sweep cyclic
-// symmetric Jacobi eigendecomposition to obtain orthogonal Q [K/8, 8, 8] sorted by descending
-// eigenvalue, and rotates X' = X Q, W' = W Q so (X Q)(W Q)^T == X W^T while concentrating
-// activation energy into the top-2 pairs (drastically reducing 4:8 sparse pruning error!).
+ // SM121A (Blackwell GB10) On-GPU 8x8 Block-PCA Orthogonal Rotation (`nvfp4_pca`).
+ // Computes per-8-channel covariance C_b = (1/M) X_b^T X_b, runs exact 12-sweep cyclic
+ // symmetric Jacobi eigendecomposition to obtain orthogonal Q [K/8, 8, 8] sorted by descending
+ // eigenvalue, and rotates X' = X Q, W' = W Q so (X Q)(W Q)^T == X W^T while concentrating
+ // activation energy into the top-2 pairs (drastically reducing 4:8 sparse pruning error!).
 #include <cuda_bf16.h>
 #include <math.h>
 #include <stdint.h>
@@ -10,8 +10,8 @@
 #include "common/ptx/ptx_quant.cuh"
 #include "common/reduce.cuh"
 
-// Compute 8x8 covariance + Jacobi eigendecomposition for every 8-channel block b in [0, K/8).
-// Grid: (K / 8,), Block: (256,)
+ // Compute 8x8 covariance + Jacobi eigendecomposition for every 8-channel block b in [0, K/8).
+ // Grid: (K / 8,), Block: (256,)
 extern "C" __global__ void mt_block_pca_fit_8x8(
     const __nv_bfloat16* __restrict__ X,
     float* __restrict__ Q_out,
@@ -22,7 +22,7 @@ extern "C" __global__ void mt_block_pca_fit_8x8(
     if (col0 + 8 > K) return;
     int tid = threadIdx.x;
 
-    // 36 unique upper-triangle entries of symmetric 8x8 covariance matrix
+     // 36 unique upper-triangle entries of symmetric 8x8 covariance matrix
     __shared__ float s_cov[8][8];
     __shared__ float s_q[8][8];
 
@@ -54,7 +54,7 @@ extern "C" __global__ void mt_block_pca_fit_8x8(
         }
     }
 
-    // Single-barrier 8-warp shared-memory reduction across all 36 unique upper-triangle entries!
+     // Single-barrier 8-warp shared-memory reduction across all 36 unique upper-triangle entries!
     __shared__ float s_w36[8][36];
     int wid = tid >> 5;
     int lane = tid & 31;
@@ -69,9 +69,12 @@ extern "C" __global__ void mt_block_pca_fit_8x8(
     if (tid < 36) {
         float tot = s_w36[0][tid] + s_w36[1][tid] + s_w36[2][tid] + s_w36[3][tid]
                   + s_w36[4][tid] + s_w36[5][tid] + s_w36[6][tid] + s_w36[7][tid];
-        // Map flat upper-triangle index tid -> (i, j)
+         // Map flat upper-triangle index tid -> (i, j)
         int ii = 0, rem = tid;
-        while (rem >= 8 - ii) { rem -= (8 - ii); ++ii; }
+        while (rem >= 8 - ii) {
+            rem -= (8 - ii);
+            ++ii;
+        }
         int jj = ii + rem;
         s_cov[ii][jj] = tot * inv_m;
         s_cov[jj][ii] = tot * inv_m;
@@ -83,7 +86,7 @@ extern "C" __global__ void mt_block_pca_fit_8x8(
             for (int j = 0; j < 8; ++j)
                 s_q[i][j] = (i == j) ? 1.0f : 0.0f;
 
-        // 12-sweep cyclic Jacobi eigendecomposition (converges to machine precision for 8x8)
+         // 12-sweep cyclic Jacobi eigendecomposition (converges to machine precision for 8x8)
         for (int sw = 0; sw < 12; ++sw) {
             for (int p = 0; p < 7; ++p) {
                 for (int q = p + 1; q < 8; ++q) {
@@ -118,7 +121,7 @@ extern "C" __global__ void mt_block_pca_fit_8x8(
             }
         }
 
-        // Sort columns of Q by descending eigenvalue so pair 0=(0,1) & pair 1=(2,3) hold max energy!
+         // Sort columns of Q by descending eigenvalue so pair 0=(0,1) & pair 1=(2,3) hold max energy!
         int order[8] = {0, 1, 2, 3, 4, 5, 6, 7};
         float evals[8];
         for (int i = 0; i < 8; ++i) evals[i] = s_cov[i][i];
@@ -127,7 +130,9 @@ extern "C" __global__ void mt_block_pca_fit_8x8(
             for (int j = i + 1; j < 8; ++j) {
                 if (evals[order[j]] > evals[order[best]]) best = j;
             }
-            int tmp = order[i]; order[i] = order[best]; order[best] = tmp;
+            int tmp = order[i];
+            order[i] = order[best];
+            order[best] = tmp;
         }
         float* qdst = Q_out + static_cast<int64_t>(blk) * 64;
         for (int r = 0; r < 8; ++r) {
@@ -138,9 +143,9 @@ extern "C" __global__ void mt_block_pca_fit_8x8(
     }
 }
 
-// Apply 8x8 block orthogonal rotation Y[row, 8*b : 8*b+8] = X[row, 8*b : 8*b+8] @ Q[b]
-// (exact identity copy for any trailing K % 8 columns; 1 thread per 8-elem block).
-// Grid: (cdiv(R * cdiv(K, 8), 256),), Block: (256,)
+ // Apply 8x8 block orthogonal rotation Y[row, 8*b : 8*b+8] = X[row, 8*b : 8*b+8] @ Q[b]
+ // (exact identity copy for any trailing K % 8 columns; 1 thread per 8-elem block).
+ // Grid: (cdiv(R * cdiv(K, 8), 256),), Block: (256,)
 extern "C" __global__ void mt_block_pca_rotate_bf16(
     const __nv_bfloat16* __restrict__ src,
     const float* __restrict__ Q,

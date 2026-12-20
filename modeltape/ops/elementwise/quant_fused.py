@@ -15,8 +15,8 @@ from modeltape.ops.elementwise.norms import _rmsnorm_tpb
 from modeltape.runtime.cuda_driver import c_f32, c_i32, c_i64, c_ptr
 from modeltape.runtime.tensor import GpuTensor
 
-_RMS_QUANT_SRC = "elementwise/rmsnorm_quant.cu"
-_GATED_QUANT_SRC = "elementwise/gated_act_quant.cu"
+_RMS_QUANT_SRC = "elementwise/norms/rmsnorm_quant.cu"
+_GATED_QUANT_SRC = "elementwise/gated_act/gated_act_quant.cu"
 
 QFMT_MAP: dict[str, int] = {
     "bf16": 0,

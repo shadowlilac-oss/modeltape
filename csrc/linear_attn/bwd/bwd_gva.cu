@@ -1,4 +1,4 @@
-// SM121A (Blackwell GB10) Stage B4: Vectorized GVA Head-Reduce + L2Norm-Bwd (launched only when H_v > H_k).
+ // SM121A (Blackwell GB10) Stage B4: Vectorized GVA Head-Reduce + L2Norm-Bwd (launched only when H_v > H_k).
 
 #include "linear_attn/common/la_quant_tiles.cuh"
 
@@ -37,18 +37,42 @@ extern "C" __global__ void linear_gva_l2norm_bwd_kernel(
                 u32x4 pq = load_bf16_vec8(dq_hv + ((int64_t)t * H_v + (hv0 + g)) * D_k, c0, D_k);
                 u32x4 pk = load_bf16_vec8(dk_hv + ((int64_t)t * H_v + (hv0 + g)) * D_k, c0, D_k);
                 float a, b;
-                bf16x2_to_f32x2(pq.x0, a, b); gq[0]+=a; gq[1]+=b; bf16x2_to_f32x2(pq.x1, a, b); gq[2]+=a; gq[3]+=b;
-                bf16x2_to_f32x2(pq.x2, a, b); gq[4]+=a; gq[5]+=b; bf16x2_to_f32x2(pq.x3, a, b); gq[6]+=a; gq[7]+=b;
-                bf16x2_to_f32x2(pk.x0, a, b); gk[0]+=a; gk[1]+=b; bf16x2_to_f32x2(pk.x1, a, b); gk[2]+=a; gk[3]+=b;
-                bf16x2_to_f32x2(pk.x2, a, b); gk[4]+=a; gk[5]+=b; bf16x2_to_f32x2(pk.x3, a, b); gk[6]+=a; gk[7]+=b;
+                bf16x2_to_f32x2(pq.x0, a, b);
+                gq[0]+=a;
+                gq[1]+=b;
+                bf16x2_to_f32x2(pq.x1, a, b);
+                gq[2]+=a;
+                gq[3]+=b;
+                bf16x2_to_f32x2(pq.x2, a, b);
+                gq[4]+=a;
+                gq[5]+=b;
+                bf16x2_to_f32x2(pq.x3, a, b);
+                gq[6]+=a;
+                gq[7]+=b;
+                bf16x2_to_f32x2(pk.x0, a, b);
+                gk[0]+=a;
+                gk[1]+=b;
+                bf16x2_to_f32x2(pk.x1, a, b);
+                gk[2]+=a;
+                gk[3]+=b;
+                bf16x2_to_f32x2(pk.x2, a, b);
+                gk[4]+=a;
+                gk[5]+=b;
+                bf16x2_to_f32x2(pk.x3, a, b);
+                gk[6]+=a;
+                gk[7]+=b;
             }
             u32x4 prq = load_bf16_vec8(qr, c0, D_k);
             u32x4 prk = load_bf16_vec8(kr, c0, D_k);
             float qv[8], kv[8];
-            bf16x2_to_f32x2(prq.x0, qv[0], qv[1]); bf16x2_to_f32x2(prq.x1, qv[2], qv[3]);
-            bf16x2_to_f32x2(prq.x2, qv[4], qv[5]); bf16x2_to_f32x2(prq.x3, qv[6], qv[7]);
-            bf16x2_to_f32x2(prk.x0, kv[0], kv[1]); bf16x2_to_f32x2(prk.x1, kv[2], kv[3]);
-            bf16x2_to_f32x2(prk.x2, kv[4], kv[5]); bf16x2_to_f32x2(prk.x3, kv[6], kv[7]);
+            bf16x2_to_f32x2(prq.x0, qv[0], qv[1]);
+            bf16x2_to_f32x2(prq.x1, qv[2], qv[3]);
+            bf16x2_to_f32x2(prq.x2, qv[4], qv[5]);
+            bf16x2_to_f32x2(prq.x3, qv[6], qv[7]);
+            bf16x2_to_f32x2(prk.x0, kv[0], kv[1]);
+            bf16x2_to_f32x2(prk.x1, kv[2], kv[3]);
+            bf16x2_to_f32x2(prk.x2, kv[4], kv[5]);
+            bf16x2_to_f32x2(prk.x3, kv[6], kv[7]);
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 dot_q = __fmaf_rn(gq[i], qv[i] * rq, dot_q);
@@ -65,19 +89,43 @@ extern "C" __global__ void linear_gva_l2norm_bwd_kernel(
             u32x4 pq = load_bf16_vec8(dq_hv + ((int64_t)t * H_v + (hv0 + g)) * D_k, c0, D_k);
             u32x4 pk = load_bf16_vec8(dk_hv + ((int64_t)t * H_v + (hv0 + g)) * D_k, c0, D_k);
             float a, b;
-            bf16x2_to_f32x2(pq.x0, a, b); gq[0]+=a; gq[1]+=b; bf16x2_to_f32x2(pq.x1, a, b); gq[2]+=a; gq[3]+=b;
-            bf16x2_to_f32x2(pq.x2, a, b); gq[4]+=a; gq[5]+=b; bf16x2_to_f32x2(pq.x3, a, b); gq[6]+=a; gq[7]+=b;
-            bf16x2_to_f32x2(pk.x0, a, b); gk[0]+=a; gk[1]+=b; bf16x2_to_f32x2(pk.x1, a, b); gk[2]+=a; gk[3]+=b;
-            bf16x2_to_f32x2(pk.x2, a, b); gk[4]+=a; gk[5]+=b; bf16x2_to_f32x2(pk.x3, a, b); gk[6]+=a; gk[7]+=b;
+            bf16x2_to_f32x2(pq.x0, a, b);
+            gq[0]+=a;
+            gq[1]+=b;
+            bf16x2_to_f32x2(pq.x1, a, b);
+            gq[2]+=a;
+            gq[3]+=b;
+            bf16x2_to_f32x2(pq.x2, a, b);
+            gq[4]+=a;
+            gq[5]+=b;
+            bf16x2_to_f32x2(pq.x3, a, b);
+            gq[6]+=a;
+            gq[7]+=b;
+            bf16x2_to_f32x2(pk.x0, a, b);
+            gk[0]+=a;
+            gk[1]+=b;
+            bf16x2_to_f32x2(pk.x1, a, b);
+            gk[2]+=a;
+            gk[3]+=b;
+            bf16x2_to_f32x2(pk.x2, a, b);
+            gk[4]+=a;
+            gk[5]+=b;
+            bf16x2_to_f32x2(pk.x3, a, b);
+            gk[6]+=a;
+            gk[7]+=b;
         }
         if (do_l2norm) {
             u32x4 prq = load_bf16_vec8(qr, c0, D_k);
             u32x4 prk = load_bf16_vec8(kr, c0, D_k);
             float qv[8], kv[8];
-            bf16x2_to_f32x2(prq.x0, qv[0], qv[1]); bf16x2_to_f32x2(prq.x1, qv[2], qv[3]);
-            bf16x2_to_f32x2(prq.x2, qv[4], qv[5]); bf16x2_to_f32x2(prq.x3, qv[6], qv[7]);
-            bf16x2_to_f32x2(prk.x0, kv[0], kv[1]); bf16x2_to_f32x2(prk.x1, kv[2], kv[3]);
-            bf16x2_to_f32x2(prk.x2, kv[4], kv[5]); bf16x2_to_f32x2(prk.x3, kv[6], kv[7]);
+            bf16x2_to_f32x2(prq.x0, qv[0], qv[1]);
+            bf16x2_to_f32x2(prq.x1, qv[2], qv[3]);
+            bf16x2_to_f32x2(prq.x2, qv[4], qv[5]);
+            bf16x2_to_f32x2(prq.x3, qv[6], qv[7]);
+            bf16x2_to_f32x2(prk.x0, kv[0], kv[1]);
+            bf16x2_to_f32x2(prk.x1, kv[2], kv[3]);
+            bf16x2_to_f32x2(prk.x2, kv[4], kv[5]);
+            bf16x2_to_f32x2(prk.x3, kv[6], kv[7]);
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 gq[i] = (gq[i] - dot_q * (qv[i] * rq)) * rq;

@@ -140,7 +140,7 @@ __device__ __forceinline__ void mt_hb_eco_apply_impl(
     uint8_t* __restrict__ q_scale,
     int64_t N, float R, float lr, float beta1, float bc1, float eco_alpha,
     float tensor_scale, float inv_tensor_scale,
-    int mom_mode, int use_sr, int use_hyst, uint32_t rng_seed, uint32_t mom_rng_seed
+    int mom_mode, int use_sr, int use_hyst, uint32_t coord_seed, uint32_t mom_coord_seed, uint32_t step_t
 ) {
     int64_t blk = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int64_t base = blk * 16;
@@ -171,7 +171,7 @@ __device__ __forceinline__ void mt_hb_eco_apply_impl(
     eco_update_master_and_mom_blk16<MASTER_MODE>(
         w_bf16, m_data, m_scale, q_data, q_scale, blk, base, full, cnt,
         eff_wd, eff_lr, eco_alpha, eco_gain, tensor_scale, inv_tensor_scale,
-        eff_mom_mode, use_sr, use_hyst, rng_seed, mom_rng_seed, step_u, m
+        eff_mom_mode, use_sr, use_hyst, coord_seed, mom_coord_seed, step_t, step_u, m
     );
 }
 
@@ -181,12 +181,12 @@ extern "C" __global__ void mt_hb_eco_apply_##SUFFIX( \
     uint8_t* m_data, uint8_t* m_scale, uint8_t* q_data, uint8_t* q_scale, \
     int64_t N, float R, float lr, float beta1, float bc1, float eco_alpha, \
     float tensor_scale, float inv_tensor_scale, \
-    int mom_mode, int use_sr, int use_hyst, uint32_t rng_seed, uint32_t mom_rng_seed \
+    int mom_mode, int use_sr, int use_hyst, uint32_t coord_seed, uint32_t mom_coord_seed, uint32_t step_t \
 ) { \
     mt_hb_eco_apply_impl<MODE_CONST>( \
         w_bf16, u_buf, stats3, m_data, m_scale, q_data, q_scale, \
         N, R, lr, beta1, bc1, eco_alpha, tensor_scale, inv_tensor_scale, \
-        mom_mode, use_sr, use_hyst, rng_seed, mom_rng_seed \
+        mom_mode, use_sr, use_hyst, coord_seed, mom_coord_seed, step_t \
     ); \
 }
 
@@ -214,7 +214,7 @@ __device__ __forceinline__ void mt_hb_eco_apply_batched_impl(
     int mom_mode, int use_sr, int use_hyst, uint32_t base_seed, uint32_t step_t
 ) {
     int p = static_cast<int>(blockIdx.y);
-    uint32_t rng_seed = base_seed ^ (step_t * 0x9E3779B1u) ^ (static_cast<uint32_t>(p_idx_arr[p]) * 0x85EBCA6Bu);
+    uint32_t coord_seed = base_seed ^ (static_cast<uint32_t>(p_idx_arr[p]) * 0x85EBCA6Bu);
     mt_hb_eco_apply_impl<MASTER_MODE>(
         reinterpret_cast<__nv_bfloat16*>(w_ptrs[p]),
         u_ws + static_cast<int64_t>(p) * numel,
@@ -225,7 +225,7 @@ __device__ __forceinline__ void mt_hb_eco_apply_batched_impl(
         reinterpret_cast<uint8_t*>(q_scale_ptrs[p]),
         numel, hb_radius_arr[p], lr, beta1, bc1, eco_alpha,
         ts_arr[p], inv_ts_arr[p], mom_mode, use_sr, use_hyst,
-        rng_seed, rng_seed ^ 0xaa55aa55u
+        coord_seed, coord_seed ^ 0xaa55aa55u, step_t
     );
 }
 
@@ -312,7 +312,7 @@ extern "C" __global__ void mt_soap_rot_right_t_hb_prep_batched_hmma(
     uint8_t* m_data = reinterpret_cast<uint8_t*>(m_data_ptrs[p]);
     uint8_t* m_scale = reinterpret_cast<uint8_t*>(m_scale_ptrs[p]);
     __nv_bfloat16* u_out = u_ws + p_off;
-    uint32_t rng_seed = base_seed ^ (step_t * 0x9E3779B1u) ^ (static_cast<uint32_t>(p_idx_arr[p]) * 0x85EBCA6Bu);
+    uint32_t coord_seed = base_seed ^ (static_cast<uint32_t>(p_idx_arr[p]) * 0x85EBCA6Bu);
     float inv_bc1 = ptx_rcp_f32(bc1);
     float one_m_b1 = 1.0f - beta1;
     int r_l = tid >> 2;
@@ -352,7 +352,7 @@ extern "C" __global__ void mt_soap_rot_right_t_hb_prep_batched_hmma(
                         step_u[2 * k + 1] = su1;
                         if (use_cautious) ps += cautious_phi_f32(su0, g0) + cautious_phi_f32(su1, g1);
                     }
-                    store_mom_blk16(mom_mode, m_data, m_scale, blk, m, rng_seed ^ 0xaa55aa55u);
+                    store_mom_blk16(mom_mode, m_data, m_scale, blk, m, coord_seed ^ 0xaa55aa55u, step_t);
                 } else {
                     #pragma unroll
                     for (int i = 0; i < 16; ++i) step_u[i] = 0.0f;
@@ -397,7 +397,7 @@ extern "C" __global__ void mt_soap_hb_prep(
     __nv_bfloat16* __restrict__ u_out,
     float* __restrict__ stats3,
     int64_t N, float beta1, float bc1,
-    int mom_mode, int use_nesterov, int use_cautious, uint32_t rng_seed
+    int mom_mode, int use_nesterov, int use_cautious, uint32_t coord_seed, uint32_t step_t
 ) {
     int64_t blk = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int64_t base = blk * 16;
@@ -436,7 +436,7 @@ extern "C" __global__ void mt_soap_hb_prep(
                     step_u[i] = su;
                     if (use_cautious) ps += cautious_phi_f32(su, g[i]);
                 }
-                store_mom_blk16(mom_mode, m_data, m_scale, blk, m, rng_seed ^ 0xaa55aa55u);
+                store_mom_blk16(mom_mode, m_data, m_scale, blk, m, coord_seed ^ 0xaa55aa55u, step_t);
             } else {
                 #pragma unroll
                 for (int i = 0; i < 16; ++i) step_u[i] = 0.0f;
@@ -469,7 +469,7 @@ extern "C" __global__ void mt_q_soap_diag_bl4_hb_prep(
     __nv_bfloat16* __restrict__ u_out,
     float* __restrict__ stats3,
     int64_t N, float beta1, float beta2, float eps, float bc1, float bc2,
-    int mom_mode, int use_nesterov, int use_cautious, uint32_t rng_seed
+    int mom_mode, int use_nesterov, int use_cautious, uint32_t coord_seed, uint32_t step_t
 ) {
     int64_t blk = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int64_t base = blk * 16;
@@ -511,10 +511,10 @@ extern "C" __global__ void mt_q_soap_diag_bl4_hb_prep(
             float l_lo_base = static_cast<float>(new_s) - 133.0f;
             uint64_t new_pk = 0ULL;
             uint32_t eb = static_cast<uint32_t>(blk * 16);
-            uint32_t v_seed = rng_seed ^ 0x55555555u;
+            uint32_t v_seed = coord_seed ^ 0x55555555u;
             #pragma unroll
             for (int i = 0; i < 16; ++i) {
-                uint32_t c = bl4_encode_v_sr(vn[i], l_lo_base, ptx_hash_rng_u32(v_seed, eb + i, 301u + i));
+                uint32_t c = bl4_encode_v_sr(vn[i], l_lo_base, ptx_weyl_rng_u32(v_seed, step_t, eb + i, 301u + i));
                 new_pk |= (static_cast<uint64_t>(c & 0xfu) << (4 * i));
                 g[i] = g[i] * ptx_rcp_f32(ptx_sqrt_f32(fmaxf(vn[i] * inv_bc2, 0.0f)) + eps);
             }
@@ -537,7 +537,7 @@ extern "C" __global__ void mt_q_soap_diag_bl4_hb_prep(
                     step_u[i] = su;
                     if (use_cautious) ps += cautious_phi_f32(su, g[i]);
                 }
-                store_mom_blk16(mom_mode, m_data, m_scale, blk, m, rng_seed ^ 0xaa55aa55u);
+                store_mom_blk16(mom_mode, m_data, m_scale, blk, m, coord_seed ^ 0xaa55aa55u, step_t);
             } else {
                 #pragma unroll
                 for (int i = 0; i < 16; ++i) step_u[i] = 0.0f;
@@ -572,7 +572,7 @@ extern "C" __global__ void mt_q_adafactor_hb_prep(
     float* __restrict__ stats3,
     int M, int N, int G, int rb, int cb,
     float beta1, float eps, float bc1, float bc2,
-    int mom_mode, int use_nesterov, int use_cautious, uint32_t rng_seed
+    int mom_mode, int use_nesterov, int use_cautious, uint32_t coord_seed, uint32_t step_t
 ) {
     int64_t total = static_cast<int64_t>(M) * N;
     int64_t blk = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -658,7 +658,7 @@ extern "C" __global__ void mt_q_adafactor_hb_prep(
                     step_u[i] = su;
                     if (use_cautious) ps += cautious_phi_f32(su, u[i]);
                 }
-                store_mom_blk16(mom_mode, m_data, m_scale, blk, m, rng_seed ^ 0x55aa55aau);
+                store_mom_blk16(mom_mode, m_data, m_scale, blk, m, coord_seed ^ 0x55aa55aau, step_t);
             } else {
                 #pragma unroll
                 for (int i = 0; i < 16; ++i) step_u[i] = 0.0f;

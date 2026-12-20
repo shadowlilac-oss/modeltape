@@ -31,6 +31,7 @@ class KernelResourceInfo:
     spill_stores: int
     spill_loads: int
     smem_bytes: int
+    barriers: int = 0
 
 
 @dataclass(frozen=True)
@@ -56,15 +57,17 @@ def cache_root() -> Path:
 def _parse_ptxas_log(log: str) -> tuple[KernelResourceInfo, ...]:
     cur_fn: str | None = None
     cur_stack = cur_ss = cur_sl = 0
-    cur_regs = cur_smem = 0
+    cur_regs = cur_smem = cur_barriers = 0
     out: list[KernelResourceInfo] = []
 
     def flush() -> None:
-        nonlocal cur_fn, cur_stack, cur_ss, cur_sl, cur_regs, cur_smem
+        nonlocal cur_fn, cur_stack, cur_ss, cur_sl, cur_regs, cur_smem, cur_barriers
         if cur_fn is not None:
-            out.append(KernelResourceInfo(cur_fn, cur_regs, cur_stack, cur_ss, cur_sl, cur_smem))
+            out.append(
+                KernelResourceInfo(cur_fn, cur_regs, cur_stack, cur_ss, cur_sl, cur_smem, cur_barriers)
+            )
         cur_fn = None
-        cur_stack = cur_ss = cur_sl = cur_regs = cur_smem = 0
+        cur_stack = cur_ss = cur_sl = cur_regs = cur_smem = cur_barriers = 0
 
     for line in log.splitlines():
         m = re.search(r"Compiling entry function '([^']+)'", line)
@@ -79,6 +82,9 @@ def _parse_ptxas_log(log: str) -> tuple[KernelResourceInfo, ...]:
         mr = re.search(r"Used (\d+) registers", line)
         if mr:
             cur_regs = int(mr.group(1))
+        mb = re.search(r"\bused\s+(\d+)\s+barriers?\b", line, re.I)
+        if mb:
+            cur_barriers = int(mb.group(1))
         msm = re.search(r"(\d+) bytes smem", line)
         if msm:
             cur_smem = int(msm.group(1))
@@ -157,9 +163,11 @@ def compile_cuda(
 
     if cubin_path.exists() and meta_path.exists():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        kernels = tuple(KernelResourceInfo(**k) for k in meta["kernels"])
+        raw_kernels = meta.get("kernels", [])
+        has_barriers = all("barriers" in k for k in raw_kernels)
+        kernels = tuple(KernelResourceInfo(**k) for k in raw_kernels)
         sass_counts = dict(meta.get("sass_counts", {}))
-        if not verify_sass or sass_counts:
+        if has_barriers and (not verify_sass or sass_counts):
             _enforce_gates(kernels, sass_counts, strict_spills=strict_spills, expected_sass=expected_sass)
             return CompiledCubin(name, cubin_path, cubin_path.read_bytes(), kernels, sass_counts)
 

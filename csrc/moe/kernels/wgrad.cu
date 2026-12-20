@@ -1,5 +1,5 @@
-// SM121A (Blackwell GB10) Longest-First Varlen-K CLC Grouped MoE Wgrad Kernel
-// (fused split-write dW_gate/dW_up & 32B-sector-coalesced transposed dW_down, 0 spills).
+ // SM121A (Blackwell GB10) Longest-First Varlen-K CLC Grouped MoE Wgrad Kernel
+ // (fused split-write dW_gate/dW_up & 32B-sector-coalesced transposed dW_down, 0 spills).
 #include "moe/moe_common.cuh"
 
 template <bool IS_SPARSE, bool TRANSPOSE_OUT>
@@ -68,7 +68,8 @@ __device__ __forceinline__ void mt_moe_wgrad_impl(
                 for (int kl = 0; kl < nk; ++kl) {
                     if (p_cnt >= AB_STAGE) {
                         if (lane_idx == 0) {
-                            ptx_mbar_wait_parity(smem_base + L::EMPTY_MBAR_OFF + static_cast<uint32_t>(p_idx * 8), static_cast<uint32_t>(p_par ^ 1));
+                            ptx_mbar_wait_parity(
+                                smem_base + L::EMPTY_MBAR_OFF + static_cast<uint32_t>(p_idx * 8), static_cast<uint32_t>(p_par ^ 1));
                         }
                         __syncwarp();
                     }
@@ -78,17 +79,30 @@ __device__ __forceinline__ void mt_moe_wgrad_impl(
                         int slab = k_start + kl;
                         int a_row_tile = slab * num_m_tiles + m_tile;
                         int b_row_tile = slab * num_n_tiles + n_tile;
-                        ptx_cp_async_bulk_g2s_oob_hint(smem_base + L::SSFA_OFF + static_cast<uint32_t>(p_idx * 1024), sfa + static_cast<int64_t>(a_row_tile) * 1024, 1024u, bar_u32, pol_last);
-                        ptx_cp_async_bulk_g2s_oob_hint(smem_base + L::SSFB_OFF + static_cast<uint32_t>(p_idx * 1024), sfb + static_cast<int64_t>(b_row_tile) * 1024, 1024u, bar_u32, pol_last);
+                        ptx_cp_async_bulk_g2s_oob_hint(
+                            smem_base + L::SSFA_OFF + static_cast<uint32_t>(p_idx * 1024),
+                            sfa + static_cast<int64_t>(a_row_tile) * 1024, 1024u, bar_u32, pol_last);
+                        ptx_cp_async_bulk_g2s_oob_hint(
+                            smem_base + L::SSFB_OFF + static_cast<uint32_t>(p_idx * 1024),
+                            sfb + static_cast<int64_t>(b_row_tile) * 1024, 1024u, bar_u32, pol_last);
                         if constexpr (IS_SPARSE) {
-                            ptx_cp_async_bulk_g2s_oob_hint(smem_base + L::SE_OFF + static_cast<uint32_t>(p_idx * 2048), e_ptr + static_cast<int64_t>(a_row_tile) * 2048, 2048u, bar_u32, pol_last);
+                            ptx_cp_async_bulk_g2s_oob_hint(
+                                smem_base + L::SE_OFF + static_cast<uint32_t>(p_idx * 2048),
+                                e_ptr + static_cast<int64_t>(a_row_tile) * 2048, 2048u, bar_u32, pol_last);
                         }
-                        ptx_tma_load_2d_hint(smem_base + L::SA_OFF + static_cast<uint32_t>(p_idx) * L::A_STG_B, tmap_a, 0, a_row_tile * 128, bar_u32, pol_last);
-                        ptx_tma_load_2d_hint(smem_base + L::SB_OFF + static_cast<uint32_t>(p_idx) * L::B_STG_B, tmap_b, 0, b_row_tile * 128, bar_u32, pol_last);
+                        ptx_tma_load_2d_hint(
+                            smem_base + L::SA_OFF + static_cast<uint32_t>(p_idx) * L::A_STG_B, tmap_a, 0, a_row_tile * 128, bar_u32,
+                            pol_last);
+                        ptx_tma_load_2d_hint(
+                            smem_base + L::SB_OFF + static_cast<uint32_t>(p_idx) * L::B_STG_B, tmap_b, 0, b_row_tile * 128, bar_u32,
+                            pol_last);
                     }
                     p_cnt++;
                     p_idx++;
-                    if (p_idx == AB_STAGE) { p_idx = 0; p_par ^= 1; }
+                    if (p_idx == AB_STAGE) {
+                        p_idx = 0;
+                        p_par ^= 1;
+                    }
                 }
 
                 tile_id = moe_clc_producer_next(
@@ -146,7 +160,7 @@ __device__ __forceinline__ void mt_moe_wgrad_impl(
         uint32_t warp_sc = smem_base + L::SC_OFF + static_cast<uint32_t>(warp_idx * 1024);
 
         if constexpr (!TRANSPOSE_OUT) {
-            // Fused split-write directly into dW_gate (even rows) and dW_up (odd rows)
+             // Fused split-write directly into dW_gate (even rows) and dW_up (odd rows)
             int stg_row4 = lane_idx >> 3;
             int stg_col8 = lane_idx & 7;
             int col_g = n_tile * 128 + warp_n * 64 + stg_col8 * 8;
@@ -187,7 +201,7 @@ __device__ __forceinline__ void mt_moe_wgrad_impl(
                 });
             });
         } else {
-            // 32B-sector-coalesced transposed store directly into dW_down: (E, H_orig=N_orig, I_orig=M_orig)
+             // 32B-sector-coalesced transposed store directly into dW_down: (E, H_orig=N_orig, I_orig=M_orig)
             int tr_row16 = lane_idx >> 1;
             int tr_col2 = lane_idx & 1;
             ptx_static_for<2>([&](auto WM) {
@@ -202,8 +216,12 @@ __device__ __forceinline__ void mt_moe_wgrad_impl(
                         for (int j = 0; j < 4; ++j) {
                             int wn = wn_half * 4 + j;
                             int h_loc0 = j * 8 + t_lane * 2;
-                            ptx_sts_u16(warp_sc + static_cast<uint32_t>((h_loc0 * 16 + i_loc) * 2), ptx_f32_to_bf16_u16(acc[half * 2][wm][wn] * outer_scale));
-                            ptx_sts_u16(warp_sc + static_cast<uint32_t>(((h_loc0 + 1) * 16 + i_loc) * 2), ptx_f32_to_bf16_u16(acc[half * 2 + 1][wm][wn] * outer_scale));
+                            ptx_sts_u16(
+                                warp_sc + static_cast<uint32_t>((h_loc0 * 16 + i_loc) * 2),
+                                ptx_f32_to_bf16_u16(acc[half * 2][wm][wn] * outer_scale));
+                            ptx_sts_u16(
+                                warp_sc + static_cast<uint32_t>(((h_loc0 + 1) * 16 + i_loc) * 2),
+                                ptx_f32_to_bf16_u16(acc[half * 2 + 1][wm][wn] * outer_scale));
                         }
                     });
                     __syncwarp();
@@ -244,7 +262,9 @@ extern "C" __global__ __launch_bounds__(384, 1) void mt_moe_wgrad_d_w1(
     __nv_bfloat16* __restrict__ dw_gate, __nv_bfloat16* __restrict__ dw_up,
     const float* __restrict__ bwd_scales, int scale_idx, int E, int N1_pad, int H_pad, int I_orig, int H_orig
 ) {
-    mt_moe_wgrad_impl<false, false>(&tmap_a, &tmap_b, sfa, sfb, e_ptr, ord_expert, ord_k_start, ord_nk, dw_gate, dw_up, bwd_scales, scale_idx, E, N1_pad, H_pad, I_orig, H_orig);
+    mt_moe_wgrad_impl<false, false>(
+        &tmap_a, &tmap_b, sfa, sfb, e_ptr, ord_expert, ord_k_start, ord_nk, dw_gate, dw_up, bwd_scales, scale_idx, E, N1_pad, H_pad,
+        I_orig, H_orig);
 }
 
 extern "C" __global__ __launch_bounds__(384, 1) void mt_moe_wgrad_s_w1(
@@ -254,7 +274,9 @@ extern "C" __global__ __launch_bounds__(384, 1) void mt_moe_wgrad_s_w1(
     __nv_bfloat16* __restrict__ dw_gate, __nv_bfloat16* __restrict__ dw_up,
     const float* __restrict__ bwd_scales, int scale_idx, int E, int N1_pad, int H_pad, int I_orig, int H_orig
 ) {
-    mt_moe_wgrad_impl<true, false>(&tmap_a, &tmap_b, sfa, sfb, e_ptr, ord_expert, ord_k_start, ord_nk, dw_gate, dw_up, bwd_scales, scale_idx, E, N1_pad, H_pad, I_orig, H_orig);
+    mt_moe_wgrad_impl<true, false>(
+        &tmap_a, &tmap_b, sfa, sfb, e_ptr, ord_expert, ord_k_start, ord_nk, dw_gate, dw_up, bwd_scales, scale_idx, E, N1_pad, H_pad,
+        I_orig, H_orig);
 }
 
 extern "C" __global__ __launch_bounds__(384, 1) void mt_moe_wgrad_d_w2(
@@ -264,7 +286,9 @@ extern "C" __global__ __launch_bounds__(384, 1) void mt_moe_wgrad_d_w2(
     __nv_bfloat16* __restrict__ dw_down, __nv_bfloat16* __restrict__ unused_b,
     const float* __restrict__ bwd_scales, int scale_idx, int E, int I_pad, int H_pad, int I_orig, int H_orig
 ) {
-    mt_moe_wgrad_impl<false, true>(&tmap_a, &tmap_b, sfa, sfb, e_ptr, ord_expert, ord_k_start, ord_nk, dw_down, unused_b, bwd_scales, scale_idx, E, I_pad, H_pad, I_orig, H_orig);
+    mt_moe_wgrad_impl<false, true>(
+        &tmap_a, &tmap_b, sfa, sfb, e_ptr, ord_expert, ord_k_start, ord_nk, dw_down, unused_b, bwd_scales, scale_idx, E, I_pad, H_pad,
+        I_orig, H_orig);
 }
 
 extern "C" __global__ __launch_bounds__(384, 1) void mt_moe_wgrad_s_w2(
@@ -274,5 +298,7 @@ extern "C" __global__ __launch_bounds__(384, 1) void mt_moe_wgrad_s_w2(
     __nv_bfloat16* __restrict__ dw_down, __nv_bfloat16* __restrict__ unused_b,
     const float* __restrict__ bwd_scales, int scale_idx, int E, int I_pad, int H_pad, int I_orig, int H_orig
 ) {
-    mt_moe_wgrad_impl<true, true>(&tmap_a, &tmap_b, sfa, sfb, e_ptr, ord_expert, ord_k_start, ord_nk, dw_down, unused_b, bwd_scales, scale_idx, E, I_pad, H_pad, I_orig, H_orig);
+    mt_moe_wgrad_impl<true, true>(
+        &tmap_a, &tmap_b, sfa, sfb, e_ptr, ord_expert, ord_k_start, ord_nk, dw_down, unused_b, bwd_scales, scale_idx, E, I_pad, H_pad,
+        I_orig, H_orig);
 }

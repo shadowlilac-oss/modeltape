@@ -1,13 +1,13 @@
-// SM121A (Blackwell GB10) 256-bit Streaming Gradient Accumulation Kernels:
-//   - Single-tensor BF16/F32 <-> F32/BF16 accumulation & fused K-th micro-step finalize
-//   - Single-launch persistent multi-tensor batched accumulation across all model parameters
-// Strictly 0 register spills, zero duplicated PTX, zero magic shape hardcoding.
+ // SM121A (Blackwell GB10) 256-bit Streaming Gradient Accumulation Kernels:
+ //   - Single-tensor BF16/F32 <-> F32/BF16 accumulation & fused K-th micro-step finalize
+ //   - Single-launch persistent multi-tensor batched accumulation across all model parameters
+ // Strictly 0 register spills, zero duplicated PTX, zero magic shape hardcoding.
 
 #include "train_common.cuh"
 
-// ============================================================================
-// Device 256-bit Streaming Accumulate / Finalize Helpers (aligned + tail)
-// ============================================================================
+ // ============================================================================
+ // Device 256-bit Streaming Accumulate / Finalize Helpers (aligned + tail)
+ // ============================================================================
 
 __device__ __forceinline__ void tu_accum_bf16_to_f32_step(
     const __nv_bfloat16* __restrict__ g,
@@ -21,8 +21,10 @@ __device__ __forceinline__ void tu_accum_bf16_to_f32_step(
     if (i + 16 <= N && ((((uintptr_t)(g + i)) & 31u) == 0u) && ((((uintptr_t)(acc + i)) & 31u) == 0u)) {
         u32x8 vg = ld_global_256_ef(g + i);
         float f0, f1, f2, f3, f4, f5, f6, f7;
-        bf16x2_to_f32x2(vg.x0, f0, f1); bf16x2_to_f32x2(vg.x1, f2, f3);
-        bf16x2_to_f32x2(vg.x2, f4, f5); bf16x2_to_f32x2(vg.x3, f6, f7);
+        bf16x2_to_f32x2(vg.x0, f0, f1);
+        bf16x2_to_f32x2(vg.x1, f2, f3);
+        bf16x2_to_f32x2(vg.x2, f4, f5);
+        bf16x2_to_f32x2(vg.x3, f6, f7);
         u32x8 vo0;
         if (beta == 0.0f) {
             vo0 = {
@@ -46,8 +48,10 @@ __device__ __forceinline__ void tu_accum_bf16_to_f32_step(
         }
         st_global_256_ef(acc + i, vo0);
 
-        bf16x2_to_f32x2(vg.x4, f0, f1); bf16x2_to_f32x2(vg.x5, f2, f3);
-        bf16x2_to_f32x2(vg.x6, f4, f5); bf16x2_to_f32x2(vg.x7, f6, f7);
+        bf16x2_to_f32x2(vg.x4, f0, f1);
+        bf16x2_to_f32x2(vg.x5, f2, f3);
+        bf16x2_to_f32x2(vg.x6, f4, f5);
+        bf16x2_to_f32x2(vg.x7, f6, f7);
         u32x8 vo1;
         if (beta == 0.0f) {
             vo1 = {
@@ -153,10 +157,14 @@ __device__ __forceinline__ void tu_accum_bf16_to_bf16_step(
         u32x8 vo;
         if (beta == 0.0f) {
             float sc = alpha * out_scale;
-            vo.x0 = tu_scale_bf16x2(vs.x0, sc); vo.x1 = tu_scale_bf16x2(vs.x1, sc);
-            vo.x2 = tu_scale_bf16x2(vs.x2, sc); vo.x3 = tu_scale_bf16x2(vs.x3, sc);
-            vo.x4 = tu_scale_bf16x2(vs.x4, sc); vo.x5 = tu_scale_bf16x2(vs.x5, sc);
-            vo.x6 = tu_scale_bf16x2(vs.x6, sc); vo.x7 = tu_scale_bf16x2(vs.x7, sc);
+            vo.x0 = tu_scale_bf16x2(vs.x0, sc);
+            vo.x1 = tu_scale_bf16x2(vs.x1, sc);
+            vo.x2 = tu_scale_bf16x2(vs.x2, sc);
+            vo.x3 = tu_scale_bf16x2(vs.x3, sc);
+            vo.x4 = tu_scale_bf16x2(vs.x4, sc);
+            vo.x5 = tu_scale_bf16x2(vs.x5, sc);
+            vo.x6 = tu_scale_bf16x2(vs.x6, sc);
+            vo.x7 = tu_scale_bf16x2(vs.x7, sc);
         } else {
             u32x8 vd = ld_global_256_ef(dst + i);
             float a0, a1, b0, b1;
@@ -166,8 +174,14 @@ __device__ __forceinline__ void tu_accum_bf16_to_bf16_step(
                 vo.FLD = f32x2_to_bf16x2(fmaf(alpha, a0, beta * b0) * out_scale, \
                                          fmaf(alpha, a1, beta * b1) * out_scale); \
             } while (0)
-            TU_COMB_BF16(x0); TU_COMB_BF16(x1); TU_COMB_BF16(x2); TU_COMB_BF16(x3);
-            TU_COMB_BF16(x4); TU_COMB_BF16(x5); TU_COMB_BF16(x6); TU_COMB_BF16(x7);
+            TU_COMB_BF16(x0);
+            TU_COMB_BF16(x1);
+            TU_COMB_BF16(x2);
+            TU_COMB_BF16(x3);
+            TU_COMB_BF16(x4);
+            TU_COMB_BF16(x5);
+            TU_COMB_BF16(x6);
+            TU_COMB_BF16(x7);
             #undef TU_COMB_BF16
         }
         st_global_256_ef(dst + i, vo);
@@ -252,22 +266,32 @@ __device__ __forceinline__ void tu_accum_f32_to_bf16_step(
             } else {
                 u32x8 vb = ld_global_256_ef(b + i);
                 float b0, b1;
-                bf16x2_to_f32x2(vb.x0, b0, b1); vo.x0 = f32x2_to_bf16x2(fmaf(alpha, __uint_as_float(va0.x0), beta * b0), fmaf(alpha, __uint_as_float(va0.x1), beta * b1));
-                bf16x2_to_f32x2(vb.x1, b0, b1); vo.x1 = f32x2_to_bf16x2(fmaf(alpha, __uint_as_float(va0.x2), beta * b0), fmaf(alpha, __uint_as_float(va0.x3), beta * b1));
-                bf16x2_to_f32x2(vb.x2, b0, b1); vo.x2 = f32x2_to_bf16x2(fmaf(alpha, __uint_as_float(va0.x4), beta * b0), fmaf(alpha, __uint_as_float(va0.x5), beta * b1));
-                bf16x2_to_f32x2(vb.x3, b0, b1); vo.x3 = f32x2_to_bf16x2(fmaf(alpha, __uint_as_float(va0.x6), beta * b0), fmaf(alpha, __uint_as_float(va0.x7), beta * b1));
-                bf16x2_to_f32x2(vb.x4, b0, b1); vo.x4 = f32x2_to_bf16x2(fmaf(alpha, __uint_as_float(va1.x0), beta * b0), fmaf(alpha, __uint_as_float(va1.x1), beta * b1));
-                bf16x2_to_f32x2(vb.x5, b0, b1); vo.x5 = f32x2_to_bf16x2(fmaf(alpha, __uint_as_float(va1.x2), beta * b0), fmaf(alpha, __uint_as_float(va1.x3), beta * b1));
-                bf16x2_to_f32x2(vb.x6, b0, b1); vo.x6 = f32x2_to_bf16x2(fmaf(alpha, __uint_as_float(va1.x4), beta * b0), fmaf(alpha, __uint_as_float(va1.x5), beta * b1));
-                bf16x2_to_f32x2(vb.x7, b0, b1); vo.x7 = f32x2_to_bf16x2(fmaf(alpha, __uint_as_float(va1.x6), beta * b0), fmaf(alpha, __uint_as_float(va1.x7), beta * b1));
+                bf16x2_to_f32x2(vb.x0, b0, b1);
+                vo.x0 = f32x2_to_bf16x2(fmaf(alpha, __uint_as_float(va0.x0), beta * b0), fmaf(alpha, __uint_as_float(va0.x1), beta * b1));
+                bf16x2_to_f32x2(vb.x1, b0, b1);
+                vo.x1 = f32x2_to_bf16x2(fmaf(alpha, __uint_as_float(va0.x2), beta * b0), fmaf(alpha, __uint_as_float(va0.x3), beta * b1));
+                bf16x2_to_f32x2(vb.x2, b0, b1);
+                vo.x2 = f32x2_to_bf16x2(fmaf(alpha, __uint_as_float(va0.x4), beta * b0), fmaf(alpha, __uint_as_float(va0.x5), beta * b1));
+                bf16x2_to_f32x2(vb.x3, b0, b1);
+                vo.x3 = f32x2_to_bf16x2(fmaf(alpha, __uint_as_float(va0.x6), beta * b0), fmaf(alpha, __uint_as_float(va0.x7), beta * b1));
+                bf16x2_to_f32x2(vb.x4, b0, b1);
+                vo.x4 = f32x2_to_bf16x2(fmaf(alpha, __uint_as_float(va1.x0), beta * b0), fmaf(alpha, __uint_as_float(va1.x1), beta * b1));
+                bf16x2_to_f32x2(vb.x5, b0, b1);
+                vo.x5 = f32x2_to_bf16x2(fmaf(alpha, __uint_as_float(va1.x2), beta * b0), fmaf(alpha, __uint_as_float(va1.x3), beta * b1));
+                bf16x2_to_f32x2(vb.x6, b0, b1);
+                vo.x6 = f32x2_to_bf16x2(fmaf(alpha, __uint_as_float(va1.x4), beta * b0), fmaf(alpha, __uint_as_float(va1.x5), beta * b1));
+                bf16x2_to_f32x2(vb.x7, b0, b1);
+                vo.x7 = f32x2_to_bf16x2(fmaf(alpha, __uint_as_float(va1.x6), beta * b0), fmaf(alpha, __uint_as_float(va1.x7), beta * b1));
             }
             st_global_256_ef(b + i, vo);
             return;
         }
         u32x8 vb = ld_global_256_ef(b + i);
         float f0, f1, f2, f3, f4, f5, f6, f7;
-        bf16x2_to_f32x2(vb.x0, f0, f1); bf16x2_to_f32x2(vb.x1, f2, f3);
-        bf16x2_to_f32x2(vb.x2, f4, f5); bf16x2_to_f32x2(vb.x3, f6, f7);
+        bf16x2_to_f32x2(vb.x0, f0, f1);
+        bf16x2_to_f32x2(vb.x1, f2, f3);
+        bf16x2_to_f32x2(vb.x2, f4, f5);
+        bf16x2_to_f32x2(vb.x3, f6, f7);
         u32x8 vo0;
         if (mode == 2) {
             u32x8 va0 = ld_global_256_ef(a + i);
@@ -291,8 +315,10 @@ __device__ __forceinline__ void tu_accum_f32_to_bf16_step(
         }
         st_global_256_ef(a + i, vo0);
 
-        bf16x2_to_f32x2(vb.x4, f0, f1); bf16x2_to_f32x2(vb.x5, f2, f3);
-        bf16x2_to_f32x2(vb.x6, f4, f5); bf16x2_to_f32x2(vb.x7, f6, f7);
+        bf16x2_to_f32x2(vb.x4, f0, f1);
+        bf16x2_to_f32x2(vb.x5, f2, f3);
+        bf16x2_to_f32x2(vb.x6, f4, f5);
+        bf16x2_to_f32x2(vb.x7, f6, f7);
         u32x8 vo1;
         if (mode == 2) {
             u32x8 va1 = ld_global_256_ef(a + i + 8);
@@ -329,9 +355,9 @@ __device__ __forceinline__ void tu_accum_f32_to_bf16_step(
     }
 }
 
-// ============================================================================
-// Single-Tensor & Multi-Tensor Gradient Accumulation Entry Points
-// ============================================================================
+ // ============================================================================
+ // Single-Tensor & Multi-Tensor Gradient Accumulation Entry Points
+ // ============================================================================
 
 extern "C" __global__ void mt_train_grad_accum_bf16_to_f32(
     const __nv_bfloat16* __restrict__ g, float* __restrict__ acc, int64_t N, float alpha, float beta
@@ -371,8 +397,8 @@ extern "C" __global__ void mt_train_grad_accum_f32(
     }
 }
 
-// mode: 0 = accum (b = beta*b + alpha*a), 1 = finalize (a = b*out_scale),
-//       2 = fused last (a = (b + alpha*a)*out_scale), 3 = scale a (a *= out_scale)
+ // mode: 0 = accum (b = beta*b + alpha*a), 1 = finalize (a = b*out_scale),
+ //       2 = fused last (a = (b + alpha*a)*out_scale), 3 = scale a (a *= out_scale)
 extern "C" __global__ void mt_multi_grad_accum(
     const MtTrainTensorDesc* __restrict__ descs,
     const int64_t* __restrict__ prefix_chunks,

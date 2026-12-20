@@ -12,7 +12,7 @@ from modeltape.runtime.tensor import GpuTensor
 
 _BASIC_SRC = "core/basic_ops.cu"
 _REDUCE_SRC = "core/reduce_ops.cu"
-_EXTRA_SRC = "core/elem_extra.cu"
+_REDUCE_MINMAX_SRC = "core/reduce_minmax.cu"
 
 
 def _reduce_layout(x_shape: tuple[int, ...], dim: int | None) -> tuple[int, int, int]:
@@ -54,7 +54,7 @@ def launch_reduce_fwd(
     if node.op in (OpKind.REDUCE_MAX, OpKind.REDUCE_MIN):
         suffix = "f32" if out.dtype == "f32" else "bf16"
         argidx = ctx.aux.get((node.outputs[0].id, "argidx"))
-        fn = ctx.get_csrc_fn(_EXTRA_SRC, f"mt_reduce_minmax_fwd_{suffix}")
+        fn = ctx.get_csrc_fn(_REDUCE_MINMAX_SRC, f"mt_reduce_minmax_fwd_{suffix}")
         if inner == 1:
             grid = cdiv(max(1, outer), 8) if R <= 1024 else max(1, outer)
         else:
@@ -138,7 +138,7 @@ def launch_reduce_bwd(
         ctx.drv.memset_async(dx.ptr, 0, dx.nbytes, stream)
         argidx = ctx.get_aux(fwd_out_ids[0], "argidx")
         suffix = "f32" if dx.dtype == "f32" else "bf16"
-        fn = ctx.get_csrc_fn(_EXTRA_SRC, f"mt_reduce_minmax_bwd_{suffix}")
+        fn = ctx.get_csrc_fn(_REDUCE_MINMAX_SRC, f"mt_reduce_minmax_bwd_{suffix}")
         ctx.drv.launch(
             fn, (cdiv(max(1, outer * inner), 256), 1, 1), (256, 1, 1),
             [c_ptr(dy.ptr), c_ptr(argidx.ptr), c_ptr(dx.ptr), c_i64(outer), c_i64(R), c_i64(inner)],

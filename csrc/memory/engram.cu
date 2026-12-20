@@ -1,5 +1,5 @@
-// SM121A (Blackwell GB10) Engram (DeepSeek-V4 / Qwen 4 Conditional Hash N-Gram Memory + NVMe Offload).
-// UBLKPF.L2 Hash/Staged Gather + Single-Read Reg-Cached 256-bit Gate Fwd/Bwd + REDG.E.ADD.F32x4 Scatter (0 spills).
+ // SM121A (Blackwell GB10) Engram (DeepSeek-V4 / Qwen 4 Conditional Hash N-Gram Memory + NVMe Offload).
+ // UBLKPF.L2 Hash/Staged Gather + Single-Read Reg-Cached 256-bit Gate Fwd/Bwd + REDG.E.ADD.F32x4 Scatter (0 spills).
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include "common/ptx/ptx_math.cuh"
@@ -17,14 +17,14 @@ __device__ __forceinline__ int engram_hash(int32_t tok_prev, int32_t tok_cur, in
     return static_cast<int>(h % static_cast<uint64_t>(n_slots));
 }
 
-// 1. GPU-Resident Multi-Head Hash Gather (UBLKPF.L2 lookahead + 256-bit LDG/STG.256, 100% CUDA-Graph safe).
-//    Optional pos[T] seals cross-document bigrams at pos[t] == 0 for padding-free packed sequences.
-// Grid: (T, 1, 1), blockDim.x = 32
+ // 1. GPU-Resident Multi-Head Hash Gather (UBLKPF.L2 lookahead + 256-bit LDG/STG.256, 100% CUDA-Graph safe).
+ //    Optional pos[T] seals cross-document bigrams at pos[t] == 0 for padding-free packed sequences.
+ // Grid: (T, 1, 1), blockDim.x = 32
 extern "C" __global__ void mt_engram_hash_gather_fwd(
-    const int32_t* __restrict__ tokens,         // [T]
-    const int32_t* __restrict__ pos,            // [T] optional (nullable)
-    const __nv_bfloat16* __restrict__ table,    // [N_slots, D_e]
-    __nv_bfloat16* __restrict__ e_out,          // [T, D_e]
+    const int32_t* __restrict__ tokens, // [T]
+    const int32_t* __restrict__ pos, // [T] optional (nullable)
+    const __nv_bfloat16* __restrict__ table, // [N_slots, D_e]
+    __nv_bfloat16* __restrict__ e_out, // [T, D_e]
     int T, int N_slots, int D_e, int n_hashes
 ) {
     int t = blockIdx.x;
@@ -72,12 +72,12 @@ extern "C" __global__ void mt_engram_hash_gather_fwd(
     }
 }
 
-// 2. NVMe Offload Zero-Copy Staged Gather (reads directly from pinned staging buffer populated by pread/preadv).
-// Grid: (T, 1, 1), blockDim.x = 32
+ // 2. NVMe Offload Zero-Copy Staged Gather (reads directly from pinned staging buffer populated by pread/preadv).
+ // Grid: (T, 1, 1), blockDim.x = 32
 extern "C" __global__ void mt_engram_gather_staged_fwd(
-    const int32_t* __restrict__ inv_idx,        // [T, n_hashes] slot index in [0, U)
-    const __nv_bfloat16* __restrict__ staged,   // [U, D_e] BF16 rows in pinned staging buffer
-    __nv_bfloat16* __restrict__ e_out,          // [T, D_e]
+    const int32_t* __restrict__ inv_idx, // [T, n_hashes] slot index in [0, U)
+    const __nv_bfloat16* __restrict__ staged, // [U, D_e] BF16 rows in pinned staging buffer
+    __nv_bfloat16* __restrict__ e_out, // [T, D_e]
     int T, int D_e, int n_hashes
 ) {
     int t = blockIdx.x;
@@ -120,14 +120,14 @@ extern "C" __global__ void mt_engram_gather_staged_fwd(
     }
 }
 
-// 3. Single-Read Register-Cached 256-bit Engram Context-Aware Gate + Residual Add Forward.
-// Grid: (T, 1, 1), blockDim.x = 256
+ // 3. Single-Read Register-Cached 256-bit Engram Context-Aware Gate + Residual Add Forward.
+ // Grid: (T, 1, 1), blockDim.x = 256
 extern "C" __global__ void mt_engram_gate_res_fwd(
-    const __nv_bfloat16* __restrict__ x,        // [T, D]
-    const __nv_bfloat16* __restrict__ k,        // [T, D]
-    const __nv_bfloat16* __restrict__ v,        // [T, D]
-    __nv_bfloat16* __restrict__ out,            // [T, D]
-    float* __restrict__ stats_out,              // [T, 4]: (alpha, rx, rk, c_val) (nullable)
+    const __nv_bfloat16* __restrict__ x, // [T, D]
+    const __nv_bfloat16* __restrict__ k, // [T, D]
+    const __nv_bfloat16* __restrict__ v, // [T, D]
+    __nv_bfloat16* __restrict__ out, // [T, D]
+    float* __restrict__ stats_out, // [T, 4]: (alpha, rx, rk, c_val) (nullable)
     int T, int D, float eps
 ) {
     int t = blockIdx.x;
@@ -144,7 +144,7 @@ extern "C" __global__ void mt_engram_gate_res_fwd(
 
     __shared__ float s_alpha;
 
-    // Register-cached single-read path for D <= 8192 && D % 16 == 0 (reads x, k, v ONCE each).
+     // Register-cached single-read path for D <= 8192 && D % 16 == 0 (reads x, k, v ONCE each).
     if (n_blk <= bdim * 2 && (D & 15) == 0) {
         u32x8 xp0 = {0, 0, 0, 0, 0, 0, 0, 0}, xp1 = {0, 0, 0, 0, 0, 0, 0, 0};
         float sq_x = 0.0f, sq_k = 0.0f, dot_xk = 0.0f;
@@ -187,7 +187,10 @@ extern "C" __global__ void mt_engram_gate_res_fwd(
             s_alpha = alpha;
             if (stats_out != nullptr) {
                 float* sp = stats_out + static_cast<int64_t>(t) * 4;
-                sp[0] = alpha; sp[1] = rx; sp[2] = rk; sp[3] = c_val;
+                sp[0] = alpha;
+                sp[1] = rx;
+                sp[2] = rk;
+                sp[3] = c_val;
             }
         }
         __syncthreads();
@@ -211,7 +214,7 @@ extern "C" __global__ void mt_engram_gate_res_fwd(
         return;
     }
 
-    // General D > 8192 or odd tail: 256-bit streaming loads/stores + predicated tail.
+     // General D > 8192 or odd tail: 256-bit streaming loads/stores + predicated tail.
     float sq_x = 0.0f, sq_k = 0.0f, dot_xk = 0.0f;
     for (int blk = tid; blk < n_blk; blk += bdim) {
         int d0 = blk * 16;
@@ -244,7 +247,10 @@ extern "C" __global__ void mt_engram_gate_res_fwd(
         s_alpha = alpha;
         if (stats_out != nullptr) {
             float* sp = stats_out + static_cast<int64_t>(t) * 4;
-            sp[0] = alpha; sp[1] = rx; sp[2] = rk; sp[3] = c_val;
+            sp[0] = alpha;
+            sp[1] = rx;
+            sp[2] = rk;
+            sp[3] = c_val;
         }
     }
     __syncthreads();
@@ -263,17 +269,17 @@ extern "C" __global__ void mt_engram_gate_res_fwd(
     }
 }
 
-// 4. Single-Read Register-Cached 256-bit Engram Context-Gate + Residual Backward.
-// Grid: (T, 1, 1), blockDim.x = 256
+ // 4. Single-Read Register-Cached 256-bit Engram Context-Gate + Residual Backward.
+ // Grid: (T, 1, 1), blockDim.x = 256
 extern "C" __global__ void mt_engram_gate_res_bwd(
-    const __nv_bfloat16* __restrict__ dy,       // [T, D]
-    const __nv_bfloat16* __restrict__ x,        // [T, D]
-    const __nv_bfloat16* __restrict__ k,        // [T, D]
-    const __nv_bfloat16* __restrict__ v,        // [T, D]
-    const float* __restrict__ stats_in,         // [T, 4] (alpha, rx, rk, c_val) (nullable)
-    __nv_bfloat16* __restrict__ dx,             // [T, D]
-    __nv_bfloat16* __restrict__ dk,             // [T, D]
-    __nv_bfloat16* __restrict__ dv,             // [T, D]
+    const __nv_bfloat16* __restrict__ dy, // [T, D]
+    const __nv_bfloat16* __restrict__ x, // [T, D]
+    const __nv_bfloat16* __restrict__ k, // [T, D]
+    const __nv_bfloat16* __restrict__ v, // [T, D]
+    const float* __restrict__ stats_in, // [T, 4] (alpha, rx, rk, c_val) (nullable)
+    __nv_bfloat16* __restrict__ dx, // [T, D]
+    __nv_bfloat16* __restrict__ dk, // [T, D]
+    __nv_bfloat16* __restrict__ dv, // [T, D]
     int T, int D, float eps
 ) {
     int t = blockIdx.x;
@@ -292,9 +298,9 @@ extern "C" __global__ void mt_engram_gate_res_bwd(
     __nv_bfloat16* dkt       = dk + static_cast<int64_t>(t) * D;
     __nv_bfloat16* dvt       = dv + static_cast<int64_t>(t) * D;
 
-    __shared__ float s_st[5];  // alpha, dlogit, rx, rk, c_val
+    __shared__ float s_st[5]; // alpha, dlogit, rx, rk, c_val
 
-    // Register-cached single-read path for D <= 8192 && D % 16 == 0.
+     // Register-cached single-read path for D <= 8192 && D % 16 == 0.
     if (n_blk <= bdim * 2 && (D & 15) == 0 && stats_in != nullptr) {
         u32x8 dyp0 = {0, 0, 0, 0, 0, 0, 0, 0}, dyp1 = {0, 0, 0, 0, 0, 0, 0, 0};
         float d_alpha = 0.0f;
@@ -409,7 +415,9 @@ extern "C" __global__ void mt_engram_gate_res_bwd(
             float alpha = sp[0];
             s_st[0] = alpha;
             s_st[1] = d_alpha * alpha * (1.0f - alpha) * inv_sd;
-            s_st[2] = sp[1]; s_st[3] = sp[2]; s_st[4] = sp[3];
+            s_st[2] = sp[1];
+            s_st[3] = sp[2];
+            s_st[4] = sp[3];
         } else {
             float rx = fast_rsqrt_f32(sq_x * inv_D + eps);
             float rk = fast_rsqrt_f32(sq_k * inv_D + eps);
@@ -417,7 +425,9 @@ extern "C" __global__ void mt_engram_gate_res_bwd(
             float alpha = fast_sigmoid_f32(dot_xk * rx * rk * inv_sd);
             s_st[0] = alpha;
             s_st[1] = d_alpha * alpha * (1.0f - alpha) * inv_sd;
-            s_st[2] = rx; s_st[3] = rk; s_st[4] = c_val;
+            s_st[2] = rx;
+            s_st[3] = rk;
+            s_st[4] = c_val;
         }
     }
     __syncthreads();
@@ -451,14 +461,14 @@ extern "C" __global__ void mt_engram_gate_res_bwd(
     }
 }
 
-// 5. Vectorized 128-bit REDG.E.ADD.F32x4 Scatter Backward for Engram Table (GPU or NVMe compact [U, D_e]).
-// Grid: (T, 1, 1), blockDim.x = 32
+ // 5. Vectorized 128-bit REDG.E.ADD.F32x4 Scatter Backward for Engram Table (GPU or NVMe compact [U, D_e]).
+ // Grid: (T, 1, 1), blockDim.x = 32
 extern "C" __global__ void mt_engram_hash_scatter_bwd(
-    const __nv_bfloat16* __restrict__ de,       // [T, D_e]
-    const int32_t* __restrict__ tokens,         // [T] (used when inv_idx == nullptr)
-    const int32_t* __restrict__ pos,            // [T] optional packed-sequence positions (nullable)
-    const int32_t* __restrict__ inv_idx,        // [T, n_hashes] (nullable -> hash tokens directly)
-    float* __restrict__ dtable_f32,             // [N_slots or U, D_e] (zeroed)
+    const __nv_bfloat16* __restrict__ de, // [T, D_e]
+    const int32_t* __restrict__ tokens, // [T] (used when inv_idx == nullptr)
+    const int32_t* __restrict__ pos, // [T] optional packed-sequence positions (nullable)
+    const int32_t* __restrict__ inv_idx, // [T, n_hashes] (nullable -> hash tokens directly)
+    float* __restrict__ dtable_f32, // [N_slots or U, D_e] (zeroed)
     int T, int N_slots, int D_e, int n_hashes
 ) {
     int t = blockIdx.x;

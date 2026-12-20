@@ -57,7 +57,7 @@ def launch_moe_fwd(
     topk_idx = ctx.get_aux(oid, "topk_idx")
     topk_w = ctx.get_aux(oid, "topk_w")
     probs = ctx.get_aux(oid, "probs")
-    scales = prequant.scales if prequant is not None else ctx.get_aux(oid, "scales")
+    scales = ctx.get_aux(oid, "scales")
     expert_counts = ctx.get_aux(oid, "expert_counts")
     plan_meta = ctx.get_aux(oid, "plan_meta")
     sorted_tok = ctx.get_aux(oid, "sorted_tok")
@@ -88,6 +88,9 @@ def launch_moe_fwd(
     a_e = ctx.get_scratch(node.id, "a_e")
 
     if prequant is not None:
+        # Copy weight outer scales[0..5] (24 B) into per-node aux `scales` so looped/shared MoE
+        # layers keep independent per-activation `scales[6..12]` across forward & backward.
+        drv.memcpy_d2d_async(scales.ptr, prequant.scales.ptr, 24, stream)
         w1_row_fp4, w1_row_sfb = prequant.w1_row_fp4, prequant.w1_row_sfb
         w2_row_fp4, w2_row_sfb = prequant.w2_row_fp4, prequant.w2_row_sfb
     else:

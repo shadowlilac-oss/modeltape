@@ -1,6 +1,6 @@
-// SM121A (Blackwell GB10) mHC (DeepSeek-V4 Sinkhorn-Knopp Doubly-Stochastic Hyper-Connections).
-// 256-bit LDG/STG.256 + Register Sinkhorn-Knopp + Persistent TMA UBLKRED Backward (0 register spills).
-// out[t, i, d] = sum_j M[i, j] * streams[t, j, d] + sigmoid(w_out[i]) * branch[t, d]
+ // SM121A (Blackwell GB10) mHC (DeepSeek-V4 Sinkhorn-Knopp Doubly-Stochastic Hyper-Connections).
+ // 256-bit LDG/STG.256 + Register Sinkhorn-Knopp + Persistent TMA UBLKRED Backward (0 register spills).
+ // out[t, i, d] = sum_j M[i, j] * streams[t, j, d] + sigmoid(w_out[i]) * branch[t, d]
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include "common/ptx/ptx_math.cuh"
@@ -46,20 +46,28 @@ __device__ __forceinline__ uint32_t mhc_mix_word_n4(
     float b0, b1, x0, x1;
     bf16x2_to_f32x2(bw, b0, b1);
     float a0 = gi * b0, a1 = gi * b1;
-    bf16x2_to_f32x2(s0w, x0, x1); a0 = __fmaf_rn(m0, x0, a0); a1 = __fmaf_rn(m0, x1, a1);
-    bf16x2_to_f32x2(s1w, x0, x1); a0 = __fmaf_rn(m1, x0, a0); a1 = __fmaf_rn(m1, x1, a1);
-    bf16x2_to_f32x2(s2w, x0, x1); a0 = __fmaf_rn(m2, x0, a0); a1 = __fmaf_rn(m2, x1, a1);
-    bf16x2_to_f32x2(s3w, x0, x1); a0 = __fmaf_rn(m3, x0, a0); a1 = __fmaf_rn(m3, x1, a1);
+    bf16x2_to_f32x2(s0w, x0, x1);
+    a0 = __fmaf_rn(m0, x0, a0);
+    a1 = __fmaf_rn(m0, x1, a1);
+    bf16x2_to_f32x2(s1w, x0, x1);
+    a0 = __fmaf_rn(m1, x0, a0);
+    a1 = __fmaf_rn(m1, x1, a1);
+    bf16x2_to_f32x2(s2w, x0, x1);
+    a0 = __fmaf_rn(m2, x0, a0);
+    a1 = __fmaf_rn(m2, x1, a1);
+    bf16x2_to_f32x2(s3w, x0, x1);
+    a0 = __fmaf_rn(m3, x0, a0);
+    a1 = __fmaf_rn(m3, x1, a1);
     return f32x2_to_bf16x2(a0, a1);
 }
 
 template <int N_FIXED>
 __device__ __forceinline__ void mt_mhc_fwd_impl(
-    const __nv_bfloat16* __restrict__ streams,  // [T, N, D]
-    const __nv_bfloat16* __restrict__ branch,   // [T, D]
-    const __nv_bfloat16* __restrict__ w_mix,    // [N, N]
-    const __nv_bfloat16* __restrict__ w_out,    // [N]
-    __nv_bfloat16* __restrict__ out,            // [T, N, D]
+    const __nv_bfloat16* __restrict__ streams, // [T, N, D]
+    const __nv_bfloat16* __restrict__ branch, // [T, D]
+    const __nv_bfloat16* __restrict__ w_mix, // [N, N]
+    const __nv_bfloat16* __restrict__ w_out, // [N]
+    __nv_bfloat16* __restrict__ out, // [T, N, D]
     int T, int N_arg, int D, int iters
 ) {
     const int N = (N_FIXED > 0) ? N_FIXED : N_arg;
@@ -133,7 +141,7 @@ __device__ __forceinline__ void mt_mhc_fwd_impl(
         }
     }
 
-    // Predicated tail for D % 16 != 0
+     // Predicated tail for D % 16 != 0
     for (int d = (n_blk << 4) + tid; d < D; d += bdim) {
         float bv = __bfloat162float(bt[d]);
         for (int i = 0; i < N; ++i) {
@@ -168,19 +176,19 @@ extern "C" __global__ void mt_mhc_fwd(
     mt_mhc_fwd_impl<0>(streams, branch, w_mix, w_out, out, T, N, D, iters);
 }
 
-// Persistent 256-bit mHC Backward with ZERO inner atomics + single TMA UBLKRED flush per CTA.
-// dM_f32 padded to >= 16-byte multiple; dw_out_f32 padded to >= ((N+3)&~3) floats.
+ // Persistent 256-bit mHC Backward with ZERO inner atomics + single TMA UBLKRED flush per CTA.
+ // dM_f32 padded to >= 16-byte multiple; dw_out_f32 padded to >= ((N+3)&~3) floats.
 template <int N_FIXED>
 __device__ __forceinline__ void mt_mhc_bwd_data_impl(
-    const __nv_bfloat16* __restrict__ dy,       // [T, N, D]
-    const __nv_bfloat16* __restrict__ streams,  // [T, N, D]
-    const __nv_bfloat16* __restrict__ branch,   // [T, D]
-    const __nv_bfloat16* __restrict__ w_mix,    // [N, N]
-    const __nv_bfloat16* __restrict__ w_out,    // [N]
-    __nv_bfloat16* __restrict__ d_streams,      // [T, N, D]
-    __nv_bfloat16* __restrict__ d_branch,       // [T, D]
-    float* __restrict__ dM_f32,                 // [padded >= N*N] (zeroed)
-    float* __restrict__ dw_out_f32,             // [padded >= N]   (zeroed)
+    const __nv_bfloat16* __restrict__ dy, // [T, N, D]
+    const __nv_bfloat16* __restrict__ streams, // [T, N, D]
+    const __nv_bfloat16* __restrict__ branch, // [T, D]
+    const __nv_bfloat16* __restrict__ w_mix, // [N, N]
+    const __nv_bfloat16* __restrict__ w_out, // [N]
+    __nv_bfloat16* __restrict__ d_streams, // [T, N, D]
+    __nv_bfloat16* __restrict__ d_branch, // [T, D]
+    float* __restrict__ dM_f32, // [padded >= N*N] (zeroed)
+    float* __restrict__ dw_out_f32, // [padded >= N]   (zeroed)
     int T, int N_arg, int D, int iters
 ) {
     const int N = (N_FIXED > 0) ? N_FIXED : N_arg;
@@ -231,17 +239,29 @@ __device__ __forceinline__ void mt_mhc_bwd_data_impl(
                 u32x8 dyp2 = ld_global_256_safe(dyt + static_cast<int64_t>(2) * D + d0);
                 u32x8 dyp3 = ld_global_256_safe(dyt + static_cast<int64_t>(3) * D + d0);
 
-                // Compute d_branch + loc_dg[0..3]
+                 // Compute d_branch + loc_dg[0..3]
                 {
                     u32x8 bp = ld_global_256_safe(bt + d0);
                     u32x8 dbo;
                     auto do_db = [&](uint32_t bw, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) -> uint32_t {
                         float b0, b1, y0, y1, a0 = 0.0f, a1 = 0.0f;
                         bf16x2_to_f32x2(bw, b0, b1);
-                        bf16x2_to_f32x2(w0, y0, y1); a0 = __fmaf_rn(g0, y0, a0); a1 = __fmaf_rn(g0, y1, a1); loc_dg[0] = __fmaf_rn(y0, b0, __fmaf_rn(y1, b1, loc_dg[0]));
-                        bf16x2_to_f32x2(w1, y0, y1); a0 = __fmaf_rn(g1, y0, a0); a1 = __fmaf_rn(g1, y1, a1); loc_dg[1] = __fmaf_rn(y0, b0, __fmaf_rn(y1, b1, loc_dg[1]));
-                        bf16x2_to_f32x2(w2, y0, y1); a0 = __fmaf_rn(g2, y0, a0); a1 = __fmaf_rn(g2, y1, a1); loc_dg[2] = __fmaf_rn(y0, b0, __fmaf_rn(y1, b1, loc_dg[2]));
-                        bf16x2_to_f32x2(w3, y0, y1); a0 = __fmaf_rn(g3, y0, a0); a1 = __fmaf_rn(g3, y1, a1); loc_dg[3] = __fmaf_rn(y0, b0, __fmaf_rn(y1, b1, loc_dg[3]));
+                        bf16x2_to_f32x2(w0, y0, y1);
+                        a0 = __fmaf_rn(g0, y0, a0);
+                        a1 = __fmaf_rn(g0, y1, a1);
+                        loc_dg[0] = __fmaf_rn(y0, b0, __fmaf_rn(y1, b1, loc_dg[0]));
+                        bf16x2_to_f32x2(w1, y0, y1);
+                        a0 = __fmaf_rn(g1, y0, a0);
+                        a1 = __fmaf_rn(g1, y1, a1);
+                        loc_dg[1] = __fmaf_rn(y0, b0, __fmaf_rn(y1, b1, loc_dg[1]));
+                        bf16x2_to_f32x2(w2, y0, y1);
+                        a0 = __fmaf_rn(g2, y0, a0);
+                        a1 = __fmaf_rn(g2, y1, a1);
+                        loc_dg[2] = __fmaf_rn(y0, b0, __fmaf_rn(y1, b1, loc_dg[2]));
+                        bf16x2_to_f32x2(w3, y0, y1);
+                        a0 = __fmaf_rn(g3, y0, a0);
+                        a1 = __fmaf_rn(g3, y1, a1);
+                        loc_dg[3] = __fmaf_rn(y0, b0, __fmaf_rn(y1, b1, loc_dg[3]));
                         return f32x2_to_bf16x2(a0, a1);
                     };
                     dbo.x0 = do_db(bp.x0, dyp0.x0, dyp1.x0, dyp2.x0, dyp3.x0);
@@ -255,7 +275,7 @@ __device__ __forceinline__ void mt_mhc_bwd_data_impl(
                     st_global_256_safe(dbt + d0, dbo);
                 }
 
-                // Compute d_streams[j] + loc_dM[0..3][j] reading each stream j ONCE.
+                 // Compute d_streams[j] + loc_dM[0..3][j] reading each stream j ONCE.
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     float m0 = s_M[0 * 4 + j], m1 = s_M[1 * 4 + j], m2 = s_M[2 * 4 + j], m3 = s_M[3 * 4 + j];
@@ -264,10 +284,22 @@ __device__ __forceinline__ void mt_mhc_bwd_data_impl(
                     auto do_ds = [&](uint32_t sw, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) -> uint32_t {
                         float s0, s1, y0, y1, a0 = 0.0f, a1 = 0.0f;
                         bf16x2_to_f32x2(sw, s0, s1);
-                        bf16x2_to_f32x2(w0, y0, y1); a0 = __fmaf_rn(m0, y0, a0); a1 = __fmaf_rn(m0, y1, a1); loc_dM[0][j] = __fmaf_rn(y0, s0, __fmaf_rn(y1, s1, loc_dM[0][j]));
-                        bf16x2_to_f32x2(w1, y0, y1); a0 = __fmaf_rn(m1, y0, a0); a1 = __fmaf_rn(m1, y1, a1); loc_dM[1][j] = __fmaf_rn(y0, s0, __fmaf_rn(y1, s1, loc_dM[1][j]));
-                        bf16x2_to_f32x2(w2, y0, y1); a0 = __fmaf_rn(m2, y0, a0); a1 = __fmaf_rn(m2, y1, a1); loc_dM[2][j] = __fmaf_rn(y0, s0, __fmaf_rn(y1, s1, loc_dM[2][j]));
-                        bf16x2_to_f32x2(w3, y0, y1); a0 = __fmaf_rn(m3, y0, a0); a1 = __fmaf_rn(m3, y1, a1); loc_dM[3][j] = __fmaf_rn(y0, s0, __fmaf_rn(y1, s1, loc_dM[3][j]));
+                        bf16x2_to_f32x2(w0, y0, y1);
+                        a0 = __fmaf_rn(m0, y0, a0);
+                        a1 = __fmaf_rn(m0, y1, a1);
+                        loc_dM[0][j] = __fmaf_rn(y0, s0, __fmaf_rn(y1, s1, loc_dM[0][j]));
+                        bf16x2_to_f32x2(w1, y0, y1);
+                        a0 = __fmaf_rn(m1, y0, a0);
+                        a1 = __fmaf_rn(m1, y1, a1);
+                        loc_dM[1][j] = __fmaf_rn(y0, s0, __fmaf_rn(y1, s1, loc_dM[1][j]));
+                        bf16x2_to_f32x2(w2, y0, y1);
+                        a0 = __fmaf_rn(m2, y0, a0);
+                        a1 = __fmaf_rn(m2, y1, a1);
+                        loc_dM[2][j] = __fmaf_rn(y0, s0, __fmaf_rn(y1, s1, loc_dM[2][j]));
+                        bf16x2_to_f32x2(w3, y0, y1);
+                        a0 = __fmaf_rn(m3, y0, a0);
+                        a1 = __fmaf_rn(m3, y1, a1);
+                        loc_dM[3][j] = __fmaf_rn(y0, s0, __fmaf_rn(y1, s1, loc_dM[3][j]));
                         return f32x2_to_bf16x2(a0, a1);
                     };
                     dso.x0 = do_ds(sp.x0, dyp0.x0, dyp1.x0, dyp2.x0, dyp3.x0);
@@ -289,19 +321,24 @@ __device__ __forceinline__ void mt_mhc_bwd_data_impl(
                 float y2 = __bfloat162float(dyt[static_cast<int64_t>(2) * D + d]);
                 float y3 = __bfloat162float(dyt[static_cast<int64_t>(3) * D + d]);
                 dbt[d] = __float2bfloat16(g0 * y0 + g1 * y1 + g2 * y2 + g3 * y3);
-                loc_dg[0] += y0 * bv; loc_dg[1] += y1 * bv; loc_dg[2] += y2 * bv; loc_dg[3] += y3 * bv;
+                loc_dg[0] += y0 * bv;
+                loc_dg[1] += y1 * bv;
+                loc_dg[2] += y2 * bv;
+                loc_dg[3] += y3 * bv;
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     float sv = __bfloat162float(st[static_cast<int64_t>(j) * D + d]);
                     float ds = s_M[0 * 4 + j] * y0 + s_M[1 * 4 + j] * y1 + s_M[2 * 4 + j] * y2 + s_M[3 * 4 + j] * y3;
                     dst[static_cast<int64_t>(j) * D + d] = __float2bfloat16(ds);
-                    loc_dM[0][j] += y0 * sv; loc_dM[1][j] += y1 * sv;
-                    loc_dM[2][j] += y2 * sv; loc_dM[3][j] += y3 * sv;
+                    loc_dM[0][j] += y0 * sv;
+                    loc_dM[1][j] += y1 * sv;
+                    loc_dM[2][j] += y2 * sv;
+                    loc_dM[3][j] += y3 * sv;
                 }
             }
         }
 
-        // Warp reduce -> CTA SMEM -> single TMA UBLKRED.
+         // Warp reduce -> CTA SMEM -> single TMA UBLKRED.
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             float wg = warp_reduce_sum(loc_dg[i]);
@@ -421,14 +458,14 @@ extern "C" __global__ void mt_mhc_bwd_data(
     mt_mhc_bwd_data_impl<0>(dy, streams, branch, w_mix, w_out, d_streams, d_branch, dM_f32, dw_out_f32, T, N, D, iters);
 }
 
-// Phase 2 of mHC backward: exact reverse-mode Sinkhorn using cumulative (u_k, v_k) in SMEM.
-// Supports iters <= 32, N <= 8 with 0 stack bytes / 0 register spills, and casts dw_out_f32 -> dw_out.
+ // Phase 2 of mHC backward: exact reverse-mode Sinkhorn using cumulative (u_k, v_k) in SMEM.
+ // Supports iters <= 32, N <= 8 with 0 stack bytes / 0 register spills, and casts dw_out_f32 -> dw_out.
 extern "C" __global__ void mt_mhc_bwd_sinkhorn(
-    const __nv_bfloat16* __restrict__ w_mix,    // [N, N]
-    const float* __restrict__ dM_f32,           // [N, N]
-    const float* __restrict__ dw_out_f32,       // [N]
-    __nv_bfloat16* __restrict__ dw_mix,         // [N, N]
-    __nv_bfloat16* __restrict__ dw_out,         // [N]
+    const __nv_bfloat16* __restrict__ w_mix, // [N, N]
+    const float* __restrict__ dM_f32, // [N, N]
+    const float* __restrict__ dw_out_f32, // [N]
+    __nv_bfloat16* __restrict__ dw_mix, // [N, N]
+    __nv_bfloat16* __restrict__ dw_out, // [N]
     int N, int iters
 ) {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;

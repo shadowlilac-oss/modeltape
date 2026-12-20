@@ -74,13 +74,13 @@ __device__ __forceinline__ void mt_gemm_fused_epi_impl(
         gemm_clc_init_mbars<AB_STAGES>(
             sbase + OFF_FULL_MB, sbase + OFF_EMPTY_MB,
             sbase + OFF_CLC_MB, sbase + OFF_CLCT_MB, sbase + OFF_CLCD_MB,
-            1u, 256u
+            1u, 8u
         );
     }
     __syncthreads();
 
     if (wid >= 8) {
-        ptx_setmaxnreg_dec<40>();
+        ptx_setmaxnreg_dec<24>();
         if (wid == 8) {
             uint64_t pol_last = ptx_createpolicy_l2_evict_last();
             constexpr uint32_t TOTAL_TX = static_cast<uint32_t>(A_STG_B + B_STG_B + SFA_STG_B + SFB_STG_B + E_STG_B);
@@ -93,23 +93,25 @@ __device__ __forceinline__ void mt_gemm_fused_epi_impl(
             int seq = 0;
             uint32_t clc_par0 = 0u, clc_par1 = 0u, done_par0 = 0u, done_par1 = 0u;
 
-            if (lane == 0) {
+            if (ptx_elect_sync()) {
                 gemm_clc_producer_start(
                     sbase + OFF_CLC_MB, sbase + OFF_CLCT_MB, sbase + OFF_CLC_RESP, clc_tile_id_ptr, tile_id
                 );
             }
+            ptx_bar_warp_sync();
+            ptx_pdl_wait();
 
             while (tile_id >= 0) {
                 int m_tile, n_tile;
                 ptx_serpentine_tile_2d(tile_id, num_m_tiles, num_n_tiles, swz_grp, sweep_m, m_tile, n_tile);
                 for (int k_tile = 0; k_tile < num_k_tiles; ++k_tile) {
-                    if (p_cnt >= AB_STAGES && lane == 0) {
-                        ptx_mbar_wait_parity_acquire_cta(
-                            sbase + OFF_EMPTY_MB + static_cast<uint32_t>(p_idx) * 8u,
-                            static_cast<uint32_t>(p_par ^ 1)
-                        );
-                    }
-                    if (lane == 0) {
+                    if (ptx_elect_sync()) {
+                        if (p_cnt >= AB_STAGES) {
+                            ptx_mbar_wait_parity_acquire_cta(
+                                sbase + OFF_EMPTY_MB + static_cast<uint32_t>(p_idx) * 8u,
+                                static_cast<uint32_t>(p_par ^ 1)
+                            );
+                        }
                         uint32_t bar = sbase + OFF_FULL_MB + static_cast<uint32_t>(p_idx) * 8u;
                         ptx_mbar_arrive_expect_tx_release_cta(bar, TOTAL_TX);
                         ptx_tma_load_2d_hint(sbase + OFF_A + p_idx * A_STG_B, tmap_a, k_tile * A_K_BYTES, m_tile * TILE_M, bar, pol_last);
@@ -122,6 +124,7 @@ __device__ __forceinline__ void mt_gemm_fused_epi_impl(
                             ptx_cp_async_bulk_g2s_oob_hint(sbase + OFF_E + p_idx * E_STG_B, e_gbase + tm * E_STG_B, E_STG_B, bar, pol_last);
                         }
                     }
+                    ptx_bar_warp_sync();
                     ++p_cnt;
                     ++p_idx;
                     if (p_idx == AB_STAGES) { p_idx = 0; p_par ^= 1; }
@@ -131,11 +134,12 @@ __device__ __forceinline__ void mt_gemm_fused_epi_impl(
                     clc_tile_id_ptr, lane, seq, clc_par0, clc_par1, done_par0, done_par1
                 );
             }
+            ptx_pdl_launch_dependents();
         }
         return;
     }
 
-    ptx_setmaxnreg_inc<232>();
+    ptx_setmaxnreg_inc<240>();
 
     int warp_m = wid >> 1;
     int warp_n = wid & 1;
@@ -163,6 +167,7 @@ __device__ __forceinline__ void mt_gemm_fused_epi_impl(
     uint32_t c_par = 0u;
     int c_seq = 0;
     int tile_idx = gemm_clc_consumer_next(sbase + OFF_CLCT_MB, sbase + OFF_CLCD_MB, clc_tile_id_ptr, c_seq);
+    ptx_pdl_wait();
 
     float acc[NUM_WM][8][4];
     uint32_t a_frg[NUM_WM][4];
@@ -238,7 +243,10 @@ __device__ __forceinline__ void mt_gemm_fused_epi_impl(
                             );
                         }
                         if constexpr (kb == 1 && wn == 7 && wm == 0) {
-                            ptx_mbar_arrive_release_cta(sbase + OFF_EMPTY_MB + static_cast<uint32_t>(c_idx) * 8u);
+                            ptx_bar_warp_sync();
+                            if (ptx_elect_sync()) {
+                                ptx_mbar_arrive_release_cta(sbase + OFF_EMPTY_MB + static_cast<uint32_t>(c_idx) * 8u);
+                            }
                             ++c_idx;
                             if (c_idx == AB_STAGES) { c_idx = 0; c_par ^= 1u; }
                         }
@@ -271,6 +279,7 @@ __device__ __forceinline__ void mt_gemm_fused_epi_impl(
 
         tile_idx = gemm_clc_consumer_next(sbase + OFF_CLCT_MB, sbase + OFF_CLCD_MB, clc_tile_id_ptr, c_seq);
     }
+    ptx_pdl_launch_dependents();
 }
 
 #define DEFINE_FUSED_EPI_GEMM(NAME, MODE, EPI, RHT) \

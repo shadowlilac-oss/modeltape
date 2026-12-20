@@ -14,7 +14,7 @@ if str(ROOT) not in sys.path:
 
 from modeltape import Model, SafeTensors
 from modeltape.runtime.tensor import f32_to_bf16_bytes
-from tests.weights.helpers import np, write_st_dict
+from tests.weights.fixtures import np, write_st_dict
 
 
 def test_cpu_1_zero_pytorch_imports() -> None:

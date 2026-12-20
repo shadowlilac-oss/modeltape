@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tests.weights.helpers import has_cuda_gpu, np
+from tests.weights.fixtures import has_cuda_gpu, np
 from tests.weights.test_cache_export_gpu import run_cache_export_gpu_tests
 from tests.weights.test_loader_gpu import run_loader_gpu_tests
 from tests.weights.test_safetensors_expr import run_cpu_tests

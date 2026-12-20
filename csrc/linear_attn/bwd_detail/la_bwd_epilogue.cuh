@@ -1,6 +1,6 @@
 #pragma once
-// Stage B3 Phase C2 fragment pre-scaling and Phase C3 epilogue:
-// dbeta output, fused L2Norm-Bwd + 128-bit dq/dk store, exact reverse-cumsum dG, dA_log & ddt_bias.
+ // Stage B3 Phase C2 fragment pre-scaling and Phase C3 epilogue:
+ // dbeta output, fused L2Norm-Bwd + 128-bit dq/dk store, exact reverse-cumsum dG, dA_log & ddt_bias.
 
 #include "linear_attn/common/la_quant_tiles.cuh"
 
@@ -43,16 +43,24 @@ __device__ __forceinline__ float bwd_dqkg_scale_frags(
             float g00 = s_G_c[kda_g_idx<DK_MAX>(i0, d0_c)], g01 = s_G_c[kda_g_idx<DK_MAX>(i0, d1_c)];
             float g10 = s_G_c[kda_g_idx<DK_MAX>(i1, d0_c)], g11 = s_G_c[kda_g_idx<DK_MAX>(i1, d1_c)];
             float gl0 = s_G_last[d0_c], gl1 = s_G_last[d1_c];
-            e0_0 = fast_ex2_f32(g00); e0_1 = fast_ex2_f32(g01);
-            e1_0 = fast_ex2_f32(g10); e1_1 = fast_ex2_f32(g11);
-            ed0_0 = fast_ex2_f32(gl0 - g00); ed0_1 = fast_ex2_f32(gl1 - g01);
-            ed1_0 = fast_ex2_f32(gl0 - g10); ed1_1 = fast_ex2_f32(gl1 - g11);
+            e0_0 = fast_ex2_f32(g00);
+            e0_1 = fast_ex2_f32(g01);
+            e1_0 = fast_ex2_f32(g10);
+            e1_1 = fast_ex2_f32(g11);
+            ed0_0 = fast_ex2_f32(gl0 - g00);
+            ed0_1 = fast_ex2_f32(gl1 - g01);
+            ed1_0 = fast_ex2_f32(gl0 - g10);
+            ed1_1 = fast_ex2_f32(gl1 - g11);
         }
-        frag_dQg[lk][0] *= scale * e0_0; frag_dQg[lk][1] *= scale * e0_1;
-        frag_dQg[lk][2] *= scale * e1_0; frag_dQg[lk][3] *= scale * e1_1;
+        frag_dQg[lk][0] *= scale * e0_0;
+        frag_dQg[lk][1] *= scale * e0_1;
+        frag_dQg[lk][2] *= scale * e1_0;
+        frag_dQg[lk][3] *= scale * e1_1;
 
-        frag_dKdec[lk][0] *= ed0_0; frag_dKdec[lk][1] *= ed0_1;
-        frag_dKdec[lk][2] *= ed1_0; frag_dKdec[lk][3] *= ed1_1;
+        frag_dKdec[lk][0] *= ed0_0;
+        frag_dKdec[lk][1] *= ed0_1;
+        frag_dKdec[lk][2] *= ed1_0;
+        frag_dKdec[lk][3] *= ed1_1;
 
         float k00 = (d0_c < D_k && i0 < c_len) ? __bfloat162float(s_K[swz_idx<DK_MAX>(i0, d0_c)]) : 0.0f;
         float k01 = (d1_c < D_k && i0 < c_len) ? __bfloat162float(s_K[swz_idx<DK_MAX>(i0, d1_c)]) : 0.0f;
@@ -69,8 +77,10 @@ __device__ __forceinline__ float bwd_dqkg_scale_frags(
             db0 = __fmaf_rn(frag_dW[lk][0], k00 * e0_0, __fmaf_rn(frag_dW[lk][1], k01 * e0_1, db0));
             db1 = __fmaf_rn(frag_dW[lk][2], k10 * e1_0, __fmaf_rn(frag_dW[lk][3], k11 * e1_1, db1));
             float b0 = s_beta[i0], b1 = s_beta[i1];
-            frag_dW[lk][0] *= b0 * e0_0; frag_dW[lk][1] *= b0 * e0_1;
-            frag_dW[lk][2] *= b1 * e1_0; frag_dW[lk][3] *= b1 * e1_1;
+            frag_dW[lk][0] *= b0 * e0_0;
+            frag_dW[lk][1] *= b0 * e0_1;
+            frag_dW[lk][2] *= b1 * e1_0;
+            frag_dW[lk][3] *= b1 * e1_1;
         }
     }
     if constexpr (MODE != 2) {
@@ -167,7 +177,10 @@ __device__ __forceinline__ void bwd_dqkg_epilogue(
                 float k01 = __bfloat162float(s_K[swz_idx<DK_MAX>(i0, d1_c)]);
                 float dq00 = frag_dQg[lk][0], dq01 = frag_dQg[lk][1];
                 float dw00 = 0.0f, dw01 = 0.0f;
-                if constexpr (MODE != 2) { dw00 = frag_dW[lk][0]; dw01 = frag_dW[lk][1]; }
+                if constexpr (MODE != 2) {
+                    dw00 = frag_dW[lk][0];
+                    dw01 = frag_dW[lk][1];
+                }
                 float dk00 = dw00 + frag_dKdec[lk][0];
                 float dk01 = dw01 + frag_dKdec[lk][1];
                 float g00 = q00 * dq00 + k00 * (dw00 - frag_dKdec[lk][0]);
@@ -178,7 +191,8 @@ __device__ __forceinline__ void bwd_dqkg_epilogue(
                     s_G_c[kda_g_idx<DK_MAX>(i0, d0_c)] = g00;
                     s_G_c[kda_g_idx<DK_MAX>(i0, d1_c)] = g01;
                 }
-                frag_dKdec[lk][0] = dk00; frag_dKdec[lk][1] = dk01;
+                frag_dKdec[lk][0] = dk00;
+                frag_dKdec[lk][1] = dk01;
                 if (fuse_l2_here) {
                     dot_q0 = __fmaf_rn(dq00, q00, __fmaf_rn(dq01, q01, dot_q0));
                     dot_k0 = __fmaf_rn(dk00, k00, __fmaf_rn(dk01, k01, dot_k0));
@@ -194,7 +208,10 @@ __device__ __forceinline__ void bwd_dqkg_epilogue(
                 float k11 = __bfloat162float(s_K[swz_idx<DK_MAX>(i1, d1_c)]);
                 float dq10 = frag_dQg[lk][2], dq11 = frag_dQg[lk][3];
                 float dw10 = 0.0f, dw11 = 0.0f;
-                if constexpr (MODE != 2) { dw10 = frag_dW[lk][2]; dw11 = frag_dW[lk][3]; }
+                if constexpr (MODE != 2) {
+                    dw10 = frag_dW[lk][2];
+                    dw11 = frag_dW[lk][3];
+                }
                 float dk10 = dw10 + frag_dKdec[lk][2];
                 float dk11 = dw11 + frag_dKdec[lk][3];
                 float g10 = q10 * dq10 + k10 * (dw10 - frag_dKdec[lk][2]);
@@ -205,7 +222,8 @@ __device__ __forceinline__ void bwd_dqkg_epilogue(
                     s_G_c[kda_g_idx<DK_MAX>(i1, d0_c)] = g10;
                     s_G_c[kda_g_idx<DK_MAX>(i1, d1_c)] = g11;
                 }
-                frag_dKdec[lk][2] = dk10; frag_dKdec[lk][3] = dk11;
+                frag_dKdec[lk][2] = dk10;
+                frag_dKdec[lk][3] = dk11;
                 if (fuse_l2_here) {
                     dot_q1 = __fmaf_rn(dq10, q10, __fmaf_rn(dq11, q11, dot_q1));
                     dot_k1 = __fmaf_rn(dk10, k10, __fmaf_rn(dk11, k11, dot_k1));
@@ -223,13 +241,19 @@ __device__ __forceinline__ void bwd_dqkg_epilogue(
         dot_k0 = quad_reduce_sum(dot_k0);
         dot_k1 = quad_reduce_sum(dot_k1);
         if (t4 == 0) {
-            if (i0 < c_len) { atomicAdd(&s_dot_q[i0], dot_q0); atomicAdd(&s_dot_k[i0], dot_k0); }
-            if (i1 < c_len) { atomicAdd(&s_dot_q[i1], dot_q1); atomicAdd(&s_dot_k[i1], dot_k1); }
+            if (i0 < c_len) {
+                atomicAdd(&s_dot_q[i0], dot_q0);
+                atomicAdd(&s_dot_k[i0], dot_k0);
+            }
+            if (i1 < c_len) {
+                atomicAdd(&s_dot_q[i1], dot_q1);
+                atomicAdd(&s_dot_k[i1], dot_k1);
+            }
         }
         __syncthreads();
     }
 
-    // Stage final BF16 dq/dk IN-PLACE into dead s_W & s_K -> coalesced 128-bit STG.128!
+     // Stage final BF16 dq/dk IN-PLACE into dead s_W & s_K -> coalesced 128-bit STG.128!
     {
         float rq0 = (fuse_l2_here && i0 < c_len && q_rstd_in != nullptr) ? q_rstd_in[(t_start + i0) * H_k + h_k] : 1.0f;
         float rq1 = (fuse_l2_here && i1 < c_len && q_rstd_in != nullptr) ? q_rstd_in[(t_start + i1) * H_k + h_k] : 1.0f;
@@ -284,7 +308,7 @@ __device__ __forceinline__ void bwd_dqkg_epilogue(
         }
     }
 
-    // Reverse cumsum exact dG -> dg_out (direct BF16 or FP32!)
+     // Reverse cumsum exact dG -> dg_out (direct BF16 or FP32!)
     if constexpr (MODE != 1) {
         dg_s0 = quad_reduce_sum(dg_s0);
         dg_s1 = quad_reduce_sum(dg_s1);
@@ -364,8 +388,10 @@ __device__ __forceinline__ void bwd_dqkg_epilogue(
                         const float* gf = reinterpret_cast<const float*>(g_in);
                         if (((D_k & 3) == 0) && (((uintptr_t)gf & 15u) == 0u)) {
                             u32x4 gpk = ld_global_128_ef(gf + g_off);
-                            gx0 = __uint_as_float(gpk.x0); gx1 = __uint_as_float(gpk.x1);
-                            gx2 = __uint_as_float(gpk.x2); gx3 = __uint_as_float(gpk.x3);
+                            gx0 = __uint_as_float(gpk.x0);
+                            gx1 = __uint_as_float(gpk.x1);
+                            gx2 = __uint_as_float(gpk.x2);
+                            gx3 = __uint_as_float(gpk.x3);
                         } else {
                             gx0 = gf[g_off];
                             gx1 = (c + 1 < D_k) ? gf[g_off + 1] : 0.0f;
@@ -377,8 +403,10 @@ __device__ __forceinline__ void bwd_dqkg_epilogue(
                     if (dt_bias != nullptr) {
                         if (((D_k & 3) == 0) && (((uintptr_t)dt_bias & 15u) == 0u)) {
                             u32x4 bp = ld_global_128_ef(dt_bias + (int64_t)h_v * D_k + c);
-                            b0 = __uint_as_float(bp.x0); b1 = __uint_as_float(bp.x1);
-                            b2 = __uint_as_float(bp.x2); b3 = __uint_as_float(bp.x3);
+                            b0 = __uint_as_float(bp.x0);
+                            b1 = __uint_as_float(bp.x1);
+                            b2 = __uint_as_float(bp.x2);
+                            b3 = __uint_as_float(bp.x3);
                         } else {
                             b0 = dt_bias[(int64_t)h_v * D_k + c];
                             b1 = (c + 1 < D_k) ? dt_bias[(int64_t)h_v * D_k + c + 1] : 0.0f;
@@ -395,7 +423,10 @@ __device__ __forceinline__ void bwd_dqkg_epilogue(
                     o1 = o1 * a_neg * fast_sigmoid_f32(x1);
                     o2 = o2 * a_neg * fast_sigmoid_f32(x2);
                     o3 = o3 * a_neg * fast_sigmoid_f32(x3);
-                    gp[0] = o0; gp[1] = o1; gp[2] = o2; gp[3] = o3;
+                    gp[0] = o0;
+                    gp[1] = o1;
+                    gp[2] = o2;
+                    gp[3] = o3;
                 }
                 if (dg_out != nullptr) {
                     if (io_flags & IO_DG_BF16) {

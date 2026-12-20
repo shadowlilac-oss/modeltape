@@ -29,6 +29,20 @@ export function renderOverview(container, data, { onSelectTool, onSelectStep }) 
   const usedGb = (mem.used_ram_bytes || 0) / (1024 ** 3);
   const totalGb = (mem.unified_ram_bytes || 128 * (1024 ** 3)) / (1024 ** 3);
   const hfuDelta = Math.max(0, (kpis.hfu_pct || 0) - (kpis.mfu_pct || 0));
+  const peakBw = Number(hw.peak_bw_gbps || 273);
+  const isHwBw = kpis.bw_source && kpis.bw_source !== 'analytical_logical';
+  const bwLabel = isHwBw ? 'DRAM BW' : 'Logical BW';
+  const bwSub = isHwBw
+    ? `${Number(kpis.bw_util_pct || 0).toFixed(1)}% of ${peakBw} GB/s (CUPTI)`
+    : `analytical tensor traffic (peak ${peakBw} GB/s)`;
+  const precSummary = kpis.precision_summary || [];
+  const mfuSub = `${Number(kpis.achieved_model_tflops || 0).toFixed(1)} / ${Number(kpis.peak_tflops || 125).toFixed(0)} TF mixed` +
+    (precSummary.length ? ` · ${precSummary.map((p) => `${p.short_label} ${Number(p.active_mfu_pct || 0).toFixed(0)}%`).join(' / ')}` : '');
+  const envPrecStr = precSummary.length
+    ? `${Number(kpis.peak_tflops || 125).toFixed(0)} TF mixed (` +
+      precSummary.map((p) => `${p.short_label} ${Number(p.pct_flops ?? p.pct_step_time ?? 0).toFixed(0)}% @ ${Number(p.peak_tflops).toFixed(0)}`).join(', ') +
+      ')'
+    : escHtml(precLabel(kpis.active_precision));
   const stepLabel =
     data.selected_step === 'all'
       ? `avg (${stepChart.length} step${stepChart.length === 1 ? '' : 's'})`
@@ -46,9 +60,9 @@ export function renderOverview(container, data, { onSelectTool, onSelectStep }) 
 
       <section class="metric-strip" style="margin-bottom:0" aria-label="Summary metrics">
         <div class="metric-cell">
-          <div class="metric-k">MFU${hfuDelta > 0.1 ? ` (HFU ${Number(kpis.hfu_pct || 0).toFixed(1)}%)` : ''}</div>
+          <div class="metric-k">MFU${precSummary.length > 1 ? ' (time-wt avg)' : ''}${hfuDelta > 0.1 ? ` · HFU ${Number(kpis.hfu_pct || 0).toFixed(1)}%` : ''}</div>
           <div class="metric-v">${Number(kpis.mfu_pct || 0).toFixed(1)}<span class="unit">%</span></div>
-          <div class="metric-sub">${Number(kpis.achieved_model_tflops || 0).toFixed(1)} / ${Number(kpis.peak_tflops || 250).toFixed(0)} TF · ${escHtml(precLabel(kpis.active_precision))}</div>
+          <div class="metric-sub">${escHtml(mfuSub)}</div>
         </div>
         <div class="metric-cell">
           <div class="metric-k">Goodput</div>
@@ -56,9 +70,9 @@ export function renderOverview(container, data, { onSelectTool, onSelectStep }) 
           <div class="metric-sub">non-compute ${Math.max(0, 100 - (kpis.goodput_pct || 0)).toFixed(1)}%</div>
         </div>
         <div class="metric-cell">
-          <div class="metric-k">Memory BW</div>
+          <div class="metric-k">${bwLabel}</div>
           <div class="metric-v">${Number(kpis.achieved_bw_gbps || 0).toFixed(1)} <span class="unit">GB/s</span></div>
-          <div class="metric-sub">${Number(kpis.bw_util_pct || 0).toFixed(1)}% of 273 GB/s</div>
+          <div class="metric-sub">${escHtml(bwSub)}</div>
         </div>
         <div class="metric-cell">
           <div class="metric-k">Throughput</div>
@@ -176,7 +190,7 @@ export function renderOverview(container, data, { onSelectTool, onSelectStep }) 
           <table class="kv-table">
             <tr><td>Device</td><td class="mono">${escHtml(hw.short_name || 'GB10 SM121A')} (${hw.num_sms || 48} SM)</td></tr>
             <tr><td>Memory</td><td class="mono">273 GB/s · ${totalGb.toFixed(0)} GB</td></tr>
-            <tr><td>Precision</td><td class="mono">${escHtml(precLabel(kpis.active_precision))} (${Number(kpis.peak_tflops || 250).toFixed(0)} TF)</td></tr>
+            <tr><td>Precisions</td><td class="mono">${escHtml(envPrecStr)}</td></tr>
             <tr><td>Parameters</td><td class="mono">${fmtNum(model.total_param_elements || 0)} (${model.num_params || 0})</td></tr>
             <tr><td>SSA Nodes</td><td class="mono">${model.num_fwd_nodes || 0} fwd / ${model.num_recompute_nodes || 0} rc / ${(model.num_bwd_nodes || 0) - (model.num_recompute_nodes || 0)} bwd</td></tr>
             <tr><td>CUDA Graph</td><td class="mono">${model.cudagraph ? 'on' : 'off'}</td></tr>

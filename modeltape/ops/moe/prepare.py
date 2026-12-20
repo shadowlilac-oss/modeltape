@@ -54,10 +54,11 @@ def _prepare_moe_fwd(ctx: ExecContext, node: Node) -> None:
     ctx.alloc_scratch(node.id, "expert_cursor", (E,), "i32")
     ctx.alloc_scratch(node.id, "expert_offsets", (E,), "i32")
 
-    ctx.alloc_scratch(node.id, "w1_row_fp4", (E * N1_pad, H_pad // 2), "u8")
-    ctx.alloc_scratch(node.id, "w1_row_sfb", (E * (N1_pad // 128) * (H_pad // (256 if x_sp else 128)), 128, 8), "u8")
-    ctx.alloc_scratch(node.id, "w2_row_fp4", (E * H_pad, I_pad // 2), "u8")
-    ctx.alloc_scratch(node.id, "w2_row_sfb", (E * (H_pad // 128) * (I_pad // (256 if a_sp else 128)), 128, 8), "u8")
+    if not node.attrs.get("_use_moe_wcache"):
+        ctx.alloc_scratch(node.id, "w1_row_fp4", (E * N1_pad, H_pad // 2), "u8")
+        ctx.alloc_scratch(node.id, "w1_row_sfb", (E * (N1_pad // 128) * (H_pad // (256 if x_sp else 128)), 128, 8), "u8")
+        ctx.alloc_scratch(node.id, "w2_row_fp4", (E * H_pad, I_pad // 2), "u8")
+        ctx.alloc_scratch(node.id, "w2_row_sfb", (E * (H_pad // 128) * (I_pad // (256 if a_sp else 128)), 128, 8), "u8")
 
     ctx.alloc_scratch(node.id, "x_fp4", (T, H_pad // (4 if x_sp else 2)), "u8")
     ctx.alloc_scratch(node.id, "x_sfa", (T, H_pad // (32 if x_sp else 16)), "u8")
@@ -90,10 +91,11 @@ def _prepare_moe_bwd(ctx: ExecContext, node: Node) -> None:
     # Training-only saved aux on forward's oid so forward emits col weights + MXFP8 H
     ctx.alloc_aux(oid, "h_fp8", (max_m_tiles * 128, N1_pad), "u8")
     ctx.alloc_aux(oid, "h_sf", (max_m_tiles * 128, N1_pad // 32), "u8")
-    ctx.alloc_aux(oid, "w1_col_fp4", (E * H_pad, N1_pad // 2), "u8")
-    ctx.alloc_aux(oid, "w1_col_sfb", (E * (H_pad // 128) * (N1_pad // (256 if dh_sp else 128)), 128, 8), "u8")
-    ctx.alloc_aux(oid, "w2_col_fp4", (E * I_pad, H_pad // 2), "u8")
-    ctx.alloc_aux(oid, "w2_col_sfb", (E * (I_pad // 128) * (H_pad // (256 if do_sp else 128)), 128, 8), "u8")
+    if not node.attrs.get("_use_moe_wcache"):
+        ctx.alloc_aux(oid, "w1_col_fp4", (E * H_pad, N1_pad // 2), "u8")
+        ctx.alloc_aux(oid, "w1_col_sfb", (E * (H_pad // 128) * (N1_pad // (256 if dh_sp else 128)), 128, 8), "u8")
+        ctx.alloc_aux(oid, "w2_col_fp4", (E * I_pad, H_pad // 2), "u8")
+        ctx.alloc_aux(oid, "w2_col_sfb", (E * (I_pad // 128) * (H_pad // (256 if do_sp else 128)), 128, 8), "u8")
 
     # Backward scratch buffers
     ctx.alloc_scratch(node.id, "bwd_scales", (16,), "f32")

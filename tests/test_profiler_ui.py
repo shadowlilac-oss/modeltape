@@ -88,75 +88,134 @@ class TestProfilerAndUI(unittest.TestCase):
                     self.assertNotIn(top, forbidden, f"Forbidden import from {node.module!r} in {p}")
 
     def test_exact_kpi_math_and_goodput_breakdown(self) -> None:
-        """Verify MFU, HFU, Goodput, 8-segment breakdown sum=100%, BW GB/s, and Unified RAM non-double-counting."""
+        """Verify GB10 peaks, mixed-precision & per-precision MFU, Goodput, BW, and Unified RAM conservation."""
+        self.assertEqual(GB10_PEAK_TFLOPS["bf16"], 125.0)
+        self.assertEqual(GB10_PEAK_TFLOPS["mxfp8"], 250.0)
+        self.assertEqual(GB10_PEAK_TFLOPS["nvfp4"], 500.0)
+        self.assertEqual(GB10_PEAK_TFLOPS["nvfp4_sparse"], 1000.0)
+
         with tempfile.TemporaryDirectory() as tmp:
-            # Test across active precisions: BF16 (250), MXFP8 (500), NVFP4 (1000), 2:4 Sparse (2000)
-            for prec, expected_peak in [
-                ("bf16", 250.0),
-                ("mxfp8", 500.0),
-                ("nvfp4", 1000.0),
-                ("nvfp4_sparse", 2000.0),
-            ]:
-                with self.llama.profile(tmp, run_name=f"kpi_{prec}", active_precision=prec) as prof:
-                    rec = prof.record_step(
-                        step_idx=0,
-                        tokens_real=980,
-                        tokens_loss=970,
-                        num_docs=3,
-                        dataloader_wait_ms=1.5,
-                        optimizer_ms=2.2,
-                        optimizer_bytes=256 * 1024 * 1024,
-                        loss=2.41,
-                    )
-                payload = json.loads(prof.output_path.read_text(encoding="utf-8"))
-                kpis = rec["kpis"]
-                self.assertEqual(kpis["peak_tflops"], expected_peak)
-
-                # Exact MFU & HFU equations
-                wall_s = rec["wall_ms"] / 1e3
-                exp_model_tf = (rec["useful_flops"] / 1e12) / wall_s
-                exp_hw_tf = (rec["hw_flops"] / 1e12) / wall_s
-                self.assertAlmostEqual(kpis["achieved_model_tflops"], exp_model_tf, places=1)
-                self.assertAlmostEqual(kpis["achieved_hw_tflops"], exp_hw_tf, places=1)
-                self.assertAlmostEqual(kpis["mfu_pct"], 100.0 * exp_model_tf / expected_peak, places=1)
-                self.assertAlmostEqual(kpis["hfu_pct"], 100.0 * exp_hw_tf / expected_peak, places=1)
-                # Llama3 has @recompute -> HFU must strictly exceed MFU!
-                self.assertGreater(kpis["hfu_pct"], kpis["mfu_pct"])
-
-                # Exact 8-segment Goodput breakdown must sum to 100.0%
-                bd = rec["breakdown"]
-                self.assertEqual(len(bd), 8)
-                bd_keys = [s["key"] for s in bd]
-                self.assertEqual(
-                    bd_keys,
-                    [
-                        "useful_compute",
-                        "recompute",
-                        "packing_slack",
-                        "dataloader_stall",
-                        "comm_sync",
-                        "nvme_io",
-                        "optimizer_step",
-                        "launch_overhead",
-                    ],
+            fake_hw = {
+                "available": True,
+                "status": "ok",
+                "reason": "",
+                "chip_name": "GB20B",
+                "l2_util_pct": 28.4,
+                "l2_hit_rate_pct": 64.2,
+                "l2_bw_gbps": 412.5,
+                "l2_miss_bw_gbps": 148.0,
+                "l2_amplification": 2.75,
+                "dram_bw_gbps": 150.0,
+                "dram_util_pct": round(100.0 * 150.0 / GB10_PEAK_BW_GBPS, 2),
+                "dram_rx_gbps": 82.0,
+                "dram_tx_gbps": 68.0,
+                "dram_bw_source": "ctc_lpddr5x",
+                "tensor_pipe_util_pct": 54.0,
+                "hmma_pipe_util_pct": 12.0,
+                "imma_pipe_util_pct": 42.0,
+                "sm_clock_mhz": 2450.0,
+                "max_sm_clock_mhz": 3003.0,
+                "clock_ratio_pct": round(100.0 * 2450.0 / 3003.0, 2),
+                "tfu_pct": round(54.0 * 2450.0 / 3003.0, 2),
+                "num_samples": 40,
+                "overflow": False,
+                "sampling_interval_ms": 2.0,
+                "metrics_collected": ["lts__t_sector_throughput.avg.pct_of_peak_sustained_elapsed"],
+                "samples": [
+                    {"t_ms": 1.0, "l2_util_pct": 27.0, "l2_hit_rate_pct": 63.0, "l2_bw_gbps": 400.0, "dram_bw_gbps": 145.0, "dram_util_pct": 53.1, "tensor_pipe_util_pct": 52.0, "sm_clock_mhz": 2450.0},
+                    {"t_ms": 3.0, "l2_util_pct": 29.8, "l2_hit_rate_pct": 65.4, "l2_bw_gbps": 425.0, "dram_bw_gbps": 155.0, "dram_util_pct": 56.8, "tensor_pipe_util_pct": 56.0, "sm_clock_mhz": 2450.0},
+                ],
+            }
+            with self.llama.profile(tmp, run_name="kpi_mixed", enable_cupti=False) as prof:
+                rec = prof.record_step(
+                    step_idx=0,
+                    tokens_real=980,
+                    tokens_loss=970,
+                    num_docs=4,
+                    cu_seqlens=[0, 256, 512, 768, 1024],
+                    dataloader_wait_ms=1.5,
+                    optimizer_ms=2.2,
+                    optimizer_bytes=256 * 1024 * 1024,
+                    loss=2.41,
+                    hardware_telemetry=fake_hw,
                 )
-                self.assertAlmostEqual(sum(s["pct"] for s in bd), 100.0, delta=0.15)
-                self.assertAlmostEqual(kpis["goodput_pct"], bd[0]["pct"], delta=0.05)
+            payload = json.loads(prof.output_path.read_text(encoding="utf-8"))
+            kpis = rec["kpis"]
+            pmfu = rec["precision_mfu"]
+            self.assertGreaterEqual(len(pmfu), 2)  # Mixed NVFP4 + BF16/FP32
 
-                # Exact Memory BW % of 273 GB/s
-                exp_gbps = (rec["total_bytes"] / 1e9) / (rec["gpu_active_ms"] / 1e3)
-                self.assertAlmostEqual(kpis["achieved_bw_gbps"], exp_gbps, places=1)
-                self.assertAlmostEqual(kpis["bw_util_pct"], 100.0 * exp_gbps / GB10_PEAK_BW_GBPS, places=1)
+            # Mixed-precision MFU identity: sum of per-precision step MFU contributions == overall MFU!
+            sum_contrib = sum(r["step_mfu_contrib_pct"] for r in pmfu)
+            self.assertAlmostEqual(kpis["mfu_pct"], sum_contrib, delta=0.1)
+            wall_s = rec["wall_ms"] / 1e3
+            exp_model_tf = (rec["useful_flops"] / 1e12) / wall_s
+            self.assertAlmostEqual(kpis["achieved_model_tflops"], exp_model_tf, places=1)
+            self.assertAlmostEqual(kpis["mfu_pct"], 100.0 * exp_model_tf / kpis["peak_tflops"], delta=0.15)
+            # Llama3 has @recompute -> HFU must strictly exceed MFU!
+            self.assertGreater(kpis["hfu_pct"], kpis["mfu_pct"])
 
-                # Exact Unified RAM conservation (no double-counting param_grads inside arena!)
-                mem = payload["memory"]
-                self.assertEqual(mem["unified_ram_bytes"], GB10_UNIFIED_RAM_BYTES)
-                self.assertEqual(
-                    mem["param_bytes"] + mem["param_grad_bytes"] + mem["activation_arena_bytes"] + mem["optimizer_bytes"] + mem["aux_scratch_bytes"],
-                    mem["used_ram_bytes"],
-                )
-                self.assertEqual(mem["used_ram_bytes"] + mem["free_ram_bytes"], GB10_UNIFIED_RAM_BYTES)
-                self.assertAlmostEqual(mem["reuse_ratio"], self.llama.mem_plan.reuse_ratio, places=2)
+            # Exact 8-segment Goodput breakdown must sum to 100.0%
+            bd = rec["breakdown"]
+            self.assertEqual(len(bd), 8)
+            self.assertEqual(
+                [s["key"] for s in bd],
+                [
+                    "useful_compute", "recompute", "packing_slack", "dataloader_stall",
+                    "comm_sync", "nvme_io", "optimizer_step", "launch_overhead",
+                ],
+            )
+            self.assertAlmostEqual(sum(s["pct"] for s in bd), 100.0, delta=0.15)
+            self.assertAlmostEqual(kpis["goodput_pct"], bd[0]["pct"], delta=0.05)
+
+            # CUPTI hardware DRAM BW overrides analytical logical BW honestly
+            self.assertEqual(kpis["bw_source"], "ctc_lpddr5x")
+            self.assertAlmostEqual(kpis["achieved_bw_gbps"], 150.0, places=1)
+            exp_logical_gbps = (rec["total_bytes"] / 1e9) / (rec["gpu_active_ms"] / 1e3)
+            self.assertAlmostEqual(kpis["logical_bw_gbps"], exp_logical_gbps, places=1)
+            self.assertAlmostEqual(payload["precision_hw"]["hardware_telemetry"]["l2_util_pct"], 28.4, places=1)
+
+            # Exact Unified RAM conservation (no double-counting param_grads inside arena!)
+            mem = payload["memory"]
+            self.assertEqual(mem["unified_ram_bytes"], GB10_UNIFIED_RAM_BYTES)
+            self.assertEqual(
+                mem["param_bytes"] + mem["param_grad_bytes"] + mem["activation_arena_bytes"] + mem["optimizer_bytes"] + mem["aux_scratch_bytes"],
+                mem["used_ram_bytes"],
+            )
+            self.assertEqual(mem["used_ram_bytes"] + mem["free_ram_bytes"], GB10_UNIFIED_RAM_BYTES)
+            self.assertAlmostEqual(mem["reuse_ratio"], self.llama.mem_plan.reuse_ratio, places=2)
+
+            # Verify cu_seqlens reduces packed attention FLOPs cleanly vs single-doc T^2
+            with self.llama.profile(tmp, run_name="cu_1doc", enable_cupti=False) as p1:
+                r1 = p1.record_step(step_idx=0, num_docs=1, cu_seqlens=[0, 1024])
+            with self.llama.profile(tmp, run_name="cu_4doc", enable_cupti=False) as p4:
+                r4 = p4.record_step(step_idx=0, num_docs=4, cu_seqlens=[0, 256, 512, 768, 1024])
+            self.assertGreater(r1["useful_flops"], r4["useful_flops"])
+
+    def test_w_g_swiglu_not_gdn_and_fusion_metadata(self) -> None:
+        """Verify Llama/SmolLM2 w_g/w_u/w_d SwiGLU never gets mislabeled as 'gdn' and fusions serialize."""
+        smol_like_src = (
+            DUMMY_DENSE_GQA
+            .replace("DummyDenseGQA", "SmolLike")
+            .replace("w_gate", "w_g")
+            .replace("w_up", "w_u")
+            .replace("w_down", "w_d")
+        )
+        m = Model.from_source(smol_like_src, compile_only=True, L=2, T=512, D=512, H=8, H_kv=4, Dh=64, F=1536, V=4096)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = m.export_graph_profile(tmp, run_name="smol_scope_test", num_steps=1)
+            d = json.loads(p.read_text(encoding="utf-8"))
+            scope_ids = {s["id"] for s in d["graph"]["scopes"]}
+            self.assertIn("SmolLike/layers.0/attn", scope_ids)
+            self.assertIn("SmolLike/layers.0/ffn", scope_ids)
+            self.assertFalse(any("/gdn" in sid for sid in scope_ids), f"Unexpected /gdn scope in {scope_ids}")
+            # Horizontal GEMMs must resolve to NVFP4 and carry fusion annotations
+            horiz_nodes = [n for n in d["graph"]["nodes"] if n["op"] == "GEMM_HORIZ"]
+            self.assertGreaterEqual(len(horiz_nodes), 1)
+            for hn in horiz_nodes:
+                self.assertEqual(hn["precision"], "nvfp4")
+                self.assertTrue(hn["is_fused"])
+                self.assertTrue(any(f["kind"] == "horiz" for f in hn["fusions"]))
+            self.assertGreater(d["graph"]["fusions_summary"].get("fused_nodes", 0), 0)
 
     def test_scopes_dag_and_memory_lifetimes_across_frontier_models(self) -> None:
         """Verify hierarchical .tape block scopes, looped core detection, edges, and MemoryPlan 2D rectangles."""
@@ -284,6 +343,7 @@ class TestProfilerAndUI(unittest.TestCase):
             for static_route in (
                 "/", "/index.html", "/index.js", "/app.js",
                 "/styles/tokens.css", "/styles/layout.css", "/styles/charts.css", "/styles/tables.css", "/styles/graph.css",
+                "/views/precision_hw.js", "/views/trace_viewer.js",
                 "/views/graph_viewer.js", "/views/graph/styles.js", "/views/graph/layout.js",
                 "/views/graph/renderer.js", "/views/graph/inspector.js",
             ):
@@ -298,7 +358,7 @@ class TestProfilerAndUI(unittest.TestCase):
             run_ids = {r["id"] for r in runs_json["runs"]}
             self.assertEqual(run_ids, {"llama3_exp", "ouro_exp"})
 
-            for ep in ("/api/overview", "/api/op_profile", "/api/roofline", "/api/trace", "/api/memory", "/api/graph", "/api/input_pipeline"):
+            for ep in ("/api/overview", "/api/precision_hw", "/api/op_profile", "/api/roofline", "/api/trace", "/api/memory", "/api/graph", "/api/input_pipeline"):
                 code, _, body = _call_wsgi(apps[ep], ep, "run=llama3_exp&step=all")
                 self.assertEqual(code, 200, f"API {ep} failed")
                 parsed = json.loads(body.decode("utf-8"))
@@ -362,6 +422,7 @@ class TestProfilerAndUI(unittest.TestCase):
             try:
                 for tool, expected_text in [
                     ("overview", "Step-Time Breakdown"),
+                    ("precision_hw", "Per-Precision MFU Breakdown"),
                     ("op_profile", "Scope Hierarchy"),
                     ("roofline", "Roofline"),
                     ("trace", "Trace Viewer"),

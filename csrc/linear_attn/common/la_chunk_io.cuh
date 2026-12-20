@@ -1,5 +1,5 @@
 #pragma once
-// Shared SM121A V-chunk BF16 / compact OCP-MXFP8 tile loaders, stores, and compact T I/O.
+ // Shared SM121A V-chunk BF16 / compact OCP-MXFP8 tile loaders, stores, and compact T I/O.
 
 #include "linear_attn/common/la_quant_tiles.cuh"
 
@@ -24,13 +24,20 @@ __device__ __forceinline__ void load_v_chunk_smem(
                 if (s_row_scale != nullptr) {
                     float sc = s_row_scale[r];
                     float a, b;
-                    bf16x2_to_f32x2(dp[0], a, b); dp[0] = f32x2_to_bf16x2(a * sc, b * sc);
-                    bf16x2_to_f32x2(dp[1], a, b); dp[1] = f32x2_to_bf16x2(a * sc, b * sc);
-                    bf16x2_to_f32x2(dp[2], a, b); dp[2] = f32x2_to_bf16x2(a * sc, b * sc);
-                    bf16x2_to_f32x2(dp[3], a, b); dp[3] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(dp[0], a, b);
+                    dp[0] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(dp[1], a, b);
+                    dp[1] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(dp[2], a, b);
+                    dp[2] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(dp[3], a, b);
+                    dp[3] = f32x2_to_bf16x2(a * sc, b * sc);
                 }
             } else {
-                dp[0] = 0; dp[1] = 0; dp[2] = 0; dp[3] = 0;
+                dp[0] = 0;
+                dp[1] = 0;
+                dp[2] = 0;
+                dp[3] = 0;
             }
         }
         return;
@@ -45,15 +52,25 @@ __device__ __forceinline__ void load_v_chunk_smem(
                 if (s_row_scale != nullptr) {
                     float sc = s_row_scale[r];
                     float a, b;
-                    bf16x2_to_f32x2(p.x0, a, b); dp[0] = f32x2_to_bf16x2(a * sc, b * sc);
-                    bf16x2_to_f32x2(p.x1, a, b); dp[1] = f32x2_to_bf16x2(a * sc, b * sc);
-                    bf16x2_to_f32x2(p.x2, a, b); dp[2] = f32x2_to_bf16x2(a * sc, b * sc);
-                    bf16x2_to_f32x2(p.x3, a, b); dp[3] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(p.x0, a, b);
+                    dp[0] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(p.x1, a, b);
+                    dp[1] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(p.x2, a, b);
+                    dp[2] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(p.x3, a, b);
+                    dp[3] = f32x2_to_bf16x2(a * sc, b * sc);
                 } else {
-                    dp[0] = p.x0; dp[1] = p.x1; dp[2] = p.x2; dp[3] = p.x3;
+                    dp[0] = p.x0;
+                    dp[1] = p.x1;
+                    dp[2] = p.x2;
+                    dp[3] = p.x3;
                 }
             } else {
-                dp[0] = 0; dp[1] = 0; dp[2] = 0; dp[3] = 0;
+                dp[0] = 0;
+                dp[1] = 0;
+                dp[2] = 0;
+                dp[3] = 0;
             }
         }
     } else {
@@ -68,13 +85,20 @@ __device__ __forceinline__ void load_v_chunk_smem(
                 if (s_row_scale != nullptr) {
                     float sc = s_row_scale[r];
                     float a, b;
-                    bf16x2_to_f32x2(dp[0], a, b); dp[0] = f32x2_to_bf16x2(a * sc, b * sc);
-                    bf16x2_to_f32x2(dp[1], a, b); dp[1] = f32x2_to_bf16x2(a * sc, b * sc);
-                    bf16x2_to_f32x2(dp[2], a, b); dp[2] = f32x2_to_bf16x2(a * sc, b * sc);
-                    bf16x2_to_f32x2(dp[3], a, b); dp[3] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(dp[0], a, b);
+                    dp[0] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(dp[1], a, b);
+                    dp[1] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(dp[2], a, b);
+                    dp[2] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(dp[3], a, b);
+                    dp[3] = f32x2_to_bf16x2(a * sc, b * sc);
                 }
             } else {
-                dp[0] = 0; dp[1] = 0; dp[2] = 0; dp[3] = 0;
+                dp[0] = 0;
+                dp[1] = 0;
+                dp[2] = 0;
+                dp[3] = 0;
             }
         }
     }
@@ -182,8 +206,14 @@ __device__ __forceinline__ void load_chunk_compact(
             } else {
                 uint32_t* p0 = reinterpret_cast<uint32_t*>(s_dst + swz_idx<COLS>(r, c));
                 uint32_t* p1 = reinterpret_cast<uint32_t*>(s_dst + swz_idx<COLS>(r, c + 8));
-                p0[0]=0; p0[1]=0; p0[2]=0; p0[3]=0;
-                p1[0]=0; p1[1]=0; p1[2]=0; p1[3]=0;
+                p0[0]=0;
+                p0[1]=0;
+                p0[2]=0;
+                p0[3]=0;
+                p1[0]=0;
+                p1[1]=0;
+                p1[2]=0;
+                p1[3]=0;
             }
         }
     }
@@ -248,21 +278,27 @@ __device__ __forceinline__ void load_bf16_chunk_to_fp8_smem(
             float amax = 0.0f;
             #pragma unroll
             for (int i = 0; i < 16; ++i) {
-                float a, b_; bf16x2_to_f32x2(ws[i], a, b_);
+                float a, b_;
+                bf16x2_to_f32x2(ws[i], a, b_);
                 amax = fmaxf(amax, fmaxf(fabsf(a * rsc), fabsf(b_ * rsc)));
             }
             float inv_sf;
             s_dst_sc[r * N_B32 + b] = encode_ue8m0_rp(amax * (1.0f / 448.0f), inv_sf);
             float qsc = inv_sf * rsc;
             auto pk = [&](int base) -> u32x4 {
-                u32x4 o; float a, b_, c_, d_;
-                bf16x2_to_f32x2(ws[base+0], a, b_); bf16x2_to_f32x2(ws[base+1], c_, d_);
+                u32x4 o;
+                float a, b_, c_, d_;
+                bf16x2_to_f32x2(ws[base+0], a, b_);
+                bf16x2_to_f32x2(ws[base+1], c_, d_);
                 o.x0 = (uint32_t)quant_f32x2_to_e4m3x2(a*qsc, b_*qsc) | ((uint32_t)quant_f32x2_to_e4m3x2(c_*qsc, d_*qsc) << 16);
-                bf16x2_to_f32x2(ws[base+2], a, b_); bf16x2_to_f32x2(ws[base+3], c_, d_);
+                bf16x2_to_f32x2(ws[base+2], a, b_);
+                bf16x2_to_f32x2(ws[base+3], c_, d_);
                 o.x1 = (uint32_t)quant_f32x2_to_e4m3x2(a*qsc, b_*qsc) | ((uint32_t)quant_f32x2_to_e4m3x2(c_*qsc, d_*qsc) << 16);
-                bf16x2_to_f32x2(ws[base+4], a, b_); bf16x2_to_f32x2(ws[base+5], c_, d_);
+                bf16x2_to_f32x2(ws[base+4], a, b_);
+                bf16x2_to_f32x2(ws[base+5], c_, d_);
                 o.x2 = (uint32_t)quant_f32x2_to_e4m3x2(a*qsc, b_*qsc) | ((uint32_t)quant_f32x2_to_e4m3x2(c_*qsc, d_*qsc) << 16);
-                bf16x2_to_f32x2(ws[base+6], a, b_); bf16x2_to_f32x2(ws[base+7], c_, d_);
+                bf16x2_to_f32x2(ws[base+6], a, b_);
+                bf16x2_to_f32x2(ws[base+7], c_, d_);
                 o.x3 = (uint32_t)quant_f32x2_to_e4m3x2(a*qsc, b_*qsc) | ((uint32_t)quant_f32x2_to_e4m3x2(c_*qsc, d_*qsc) << 16);
                 return o;
             };
@@ -306,20 +342,26 @@ __device__ __forceinline__ void store_T_compact(
             float amax = 0.0f;
             #pragma unroll
             for (int i = 0; i < 16; ++i) {
-                float a, b_; bf16x2_to_f32x2(ws[i], a, b_);
+                float a, b_;
+                bf16x2_to_f32x2(ws[i], a, b_);
                 amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(b_)));
             }
             float inv_sf;
             s_dst[idx] = encode_ue8m0_rp(amax * (1.0f / 448.0f), inv_sf);
             auto pk = [&](int base) -> u32x4 {
-                u32x4 o; float a, b_, c_, d_;
-                bf16x2_to_f32x2(ws[base+0], a, b_); bf16x2_to_f32x2(ws[base+1], c_, d_);
+                u32x4 o;
+                float a, b_, c_, d_;
+                bf16x2_to_f32x2(ws[base+0], a, b_);
+                bf16x2_to_f32x2(ws[base+1], c_, d_);
                 o.x0 = (uint32_t)quant_f32x2_to_e4m3x2(a*inv_sf, b_*inv_sf) | ((uint32_t)quant_f32x2_to_e4m3x2(c_*inv_sf, d_*inv_sf) << 16);
-                bf16x2_to_f32x2(ws[base+2], a, b_); bf16x2_to_f32x2(ws[base+3], c_, d_);
+                bf16x2_to_f32x2(ws[base+2], a, b_);
+                bf16x2_to_f32x2(ws[base+3], c_, d_);
                 o.x1 = (uint32_t)quant_f32x2_to_e4m3x2(a*inv_sf, b_*inv_sf) | ((uint32_t)quant_f32x2_to_e4m3x2(c_*inv_sf, d_*inv_sf) << 16);
-                bf16x2_to_f32x2(ws[base+4], a, b_); bf16x2_to_f32x2(ws[base+5], c_, d_);
+                bf16x2_to_f32x2(ws[base+4], a, b_);
+                bf16x2_to_f32x2(ws[base+5], c_, d_);
                 o.x2 = (uint32_t)quant_f32x2_to_e4m3x2(a*inv_sf, b_*inv_sf) | ((uint32_t)quant_f32x2_to_e4m3x2(c_*inv_sf, d_*inv_sf) << 16);
-                bf16x2_to_f32x2(ws[base+6], a, b_); bf16x2_to_f32x2(ws[base+7], c_, d_);
+                bf16x2_to_f32x2(ws[base+6], a, b_);
+                bf16x2_to_f32x2(ws[base+7], c_, d_);
                 o.x3 = (uint32_t)quant_f32x2_to_e4m3x2(a*inv_sf, b_*inv_sf) | ((uint32_t)quant_f32x2_to_e4m3x2(c_*inv_sf, d_*inv_sf) << 16);
                 return o;
             };

@@ -103,6 +103,7 @@ class OpKind(Enum):
     GRAD_ACCUM = auto()
     BWD_EMBED = auto()
     BWD_GEMM = auto()
+    BWD_GEMM_HORIZ = auto()
     BWD_ATTN = auto()
     BWD_SPARSE_INDEX = auto()
     BWD_SPARSE_INDEX_KL = auto()

@@ -1,19 +1,129 @@
 // SM121A (Blackwell GB10) Tensor Core Sparse Attention Indexer.
 #include "indexer/idx_common.cuh"
 
+template <int D_I, bool RELU_ONLY, int S_PAD, int SC_U32, int MAX_MPIN, int K_STEPS>
+__device__ __forceinline__ void flash_dsa_nvfp4_d64_d256_tile(
+    const uint32_t s_K[2][64][S_PAD],
+    const uint32_t s_Ksc[2][64][SC_U32],
+    float s_out[8][64],
+    const uint32_t q_a0[MAX_MPIN][K_STEPS],
+    const uint32_t q_a1[MAX_MPIN][K_STEPS],
+    const uint32_t q_a2[MAX_MPIN][K_STEPS],
+    const uint32_t q_a3[MAX_MPIN][K_STEPS],
+    const uint32_t q_sf[MAX_MPIN][K_STEPS],
+    const uint32_t w01[MAX_MPIN],
+    int buf, int wid, int lane, int g, int lt, int ldm_r, int ldm_c,
+    int m_active, int act_mode
+) {
+    auto eval_a = [&](float x) -> float {
+        if constexpr (RELU_ONLY) return fmaxf(0.0f, x);
+        else return eval_idx_act(x, act_mode);
+    };
+
+    #pragma unroll 1
+    for (int nt = 0; nt < 8; ++nt) {
+        int kr = nt * 8 + g;
+        float ae = 0.0f, ao = 0.0f;
+
+        if constexpr (D_I == 64) {
+            uint32_t b0_0, b1_0;
+            ldmatrix_x2(b0_0, b1_0, &s_K[buf][nt * 8 + ldm_r][((lane >> 3) & 1) * 4]);
+            uint32_t sfb0 = (lt == 0) ? s_Ksc[buf][kr][0] : 0u;
+            if (m_active == 4) {
+                float c0[4]={0,0,0,0}, c1[4]={0,0,0,0}, c2[4]={0,0,0,0}, c3[4]={0,0,0,0};
+                #pragma unroll
+                for (int m = 0; m < 4; ++m)
+                    omma_sf_16864(c0[m], c1[m], c2[m], c3[m], q_a0[m][0], q_a1[m][0], q_a2[m][0], q_a3[m][0], b0_0, b1_0, q_sf[m][0], sfb0);
+                #pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    float fw0, fw1;
+                    bf16x2_to_f32x2(w01[m], fw0, fw1);
+                    ae = __fmaf_rn(fw0, eval_a(c0[m]), __fmaf_rn(fw1, eval_a(c2[m]), ae));
+                    ao = __fmaf_rn(fw0, eval_a(c1[m]), __fmaf_rn(fw1, eval_a(c3[m]), ao));
+                }
+            } else {
+                #pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    if (m < m_active) {
+                        float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+                        omma_sf_16864(c0, c1, c2, c3, q_a0[m][0], q_a1[m][0], q_a2[m][0], q_a3[m][0], b0_0, b1_0, q_sf[m][0], sfb0);
+                        float fw0, fw1;
+                        bf16x2_to_f32x2(w01[m], fw0, fw1);
+                        ae = __fmaf_rn(fw0, eval_a(c0), __fmaf_rn(fw1, eval_a(c2), ae));
+                        ao = __fmaf_rn(fw0, eval_a(c1), __fmaf_rn(fw1, eval_a(c3), ao));
+                    }
+                }
+            }
+        } else {
+            uint32_t b0_0, b1_0, b0_1, b1_1, b0_2, b1_2, b0_3, b1_3;
+            ldmatrix_x4(b0_0, b1_0, b0_1, b1_1, &s_K[buf][nt * 8 + ldm_r][ldm_c]);
+            ldmatrix_x4(b0_2, b1_2, b0_3, b1_3, &s_K[buf][nt * 8 + ldm_r][16 + ldm_c]);
+            uint4 sfb4 = *reinterpret_cast<const uint4*>(&s_Ksc[buf][kr][0]);
+            uint32_t sf0 = (lt == 0) ? sfb4.x : 0u;
+            uint32_t sf1 = (lt == 0) ? sfb4.y : 0u;
+            uint32_t sf2 = (lt == 0) ? sfb4.z : 0u;
+            uint32_t sf3 = (lt == 0) ? sfb4.w : 0u;
+            float c0[2]={0,0}, c1[2]={0,0}, c2[2]={0,0}, c3[2]={0,0};
+            #pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                if (m < m_active) {
+                    omma_sf_16864(c0[m], c1[m], c2[m], c3[m], q_a0[m][0], q_a1[m][0], q_a2[m][0], q_a3[m][0], b0_0, b1_0, q_sf[m][0], sf0);
+                    omma_sf_16864(c0[m], c1[m], c2[m], c3[m], q_a0[m][1], q_a1[m][1], q_a2[m][1], q_a3[m][1], b0_1, b1_1, q_sf[m][1], sf1);
+                    omma_sf_16864(c0[m], c1[m], c2[m], c3[m], q_a0[m][2], q_a1[m][2], q_a2[m][2], q_a3[m][2], b0_2, b1_2, q_sf[m][2], sf2);
+                    omma_sf_16864(c0[m], c1[m], c2[m], c3[m], q_a0[m][3], q_a1[m][3], q_a2[m][3], q_a3[m][3], b0_3, b1_3, q_sf[m][3], sf3);
+                    float fw0, fw1;
+                    bf16x2_to_f32x2(w01[m], fw0, fw1);
+                    ae = __fmaf_rn(fw0, eval_a(c0[m]), __fmaf_rn(fw1, eval_a(c2[m]), ae));
+                    ao = __fmaf_rn(fw0, eval_a(c1[m]), __fmaf_rn(fw1, eval_a(c3[m]), ao));
+                }
+            }
+        }
+
+        ae += __shfl_xor_sync(0xffffffffu, ae, 16);
+        ao += __shfl_xor_sync(0xffffffffu, ao, 16);
+        ae += __shfl_xor_sync(0xffffffffu, ae, 8);
+        ao += __shfl_xor_sync(0xffffffffu, ao, 8);
+        ae += __shfl_xor_sync(0xffffffffu, ae, 4);
+        ao += __shfl_xor_sync(0xffffffffu, ao, 4);
+        if (g == 0) {
+            s_out[wid][nt * 8 + 2 * lt]     = ae;
+            s_out[wid][nt * 8 + 2 * lt + 1] = ao;
+        }
+    }
+}
+
+__device__ __forceinline__ void flash_dsa_nvfp4_fill_tail(
+    __half* __restrict__ scores_out,
+    int q_rel, int B_k_chunk, int tail_start, int kb_end, int lane
+) {
+    __half* base_row = scores_out + (int64_t)q_rel * B_k_chunk;
+    __half neg_h = __float2half(-65504.0f);
+    __half2 neg_h2 = __halves2half2(neg_h, neg_h);
+    int len = kb_end - tail_start;
+    __half* dst = base_row + tail_start;
+    if ((((uintptr_t)dst) & 3u) == 0u) {
+        int len2 = len >> 1;
+        __half2* dst2 = reinterpret_cast<__half2*>(dst);
+        for (int j = lane; j < len2; j += 32) dst2[j] = neg_h2;
+        if ((len & 1) && lane == 0) dst[len - 1] = neg_h;
+    } else {
+        for (int j = lane; j < len; j += 32) dst[j] = neg_h;
+    }
+}
+
 template <int D_I, bool RELU_ONLY>
 __device__ __forceinline__ void flash_dsa_scores_nvfp4_impl(
-    const uint8_t* __restrict__ q_data,    // [T, H_pad, D_I/2]
-    const uint8_t* __restrict__ q_sc,      // [T, H_pad, D_I/16]
-    const uint8_t* __restrict__ k_data,    // [N_k, D_I/2]
-    const uint8_t* __restrict__ k_sc,      // [N_k, D_I/16]
+    const uint8_t* __restrict__ q_data, // [T, H_pad, D_I/2]
+    const uint8_t* __restrict__ q_sc, // [T, H_pad, D_I/16]
+    const uint8_t* __restrict__ k_data, // [N_k, D_I/2]
+    const uint8_t* __restrict__ k_sc, // [N_k, D_I/16]
     const __nv_bfloat16* __restrict__ w_I, // [T, w_stride] (nullable -> 1.0!)
     const int32_t* __restrict__ q_doc_ids, // [T] (opt)
     const int32_t* __restrict__ k_doc_ids, // [N_k] (opt)
     const int32_t* __restrict__ k_end_tok, // [N_k] (opt)
     const int32_t* __restrict__ k_beg_tok, // [N_k] (opt)
-    const int32_t* __restrict__ prefix_end,// [T] (opt)
-    __half* __restrict__ scores_out,       // [B_q_chunk, B_k_chunk] FP16
+    const int32_t* __restrict__ prefix_end, // [T] (opt)
+    __half* __restrict__ scores_out, // [B_q_chunk, B_k_chunk] FP16
     int T, int H_I, int H_real, int w_stride, int w_off, int N_k,
     int q_off, int B_q_chunk,
     int k_off, int B_k_chunk,
@@ -118,7 +228,11 @@ __device__ __forceinline__ void flash_dsa_scores_nvfp4_impl(
             } else {
                 #pragma unroll
                 for (int ks = 0; ks < K_STEPS; ++ks) {
-                    q_a0[m][ks] = 0u; q_a1[m][ks] = 0u; q_a2[m][ks] = 0u; q_a3[m][ks] = 0u; q_sf[m][ks] = 0u;
+                    q_a0[m][ks] = 0u;
+                    q_a1[m][ks] = 0u;
+                    q_a2[m][ks] = 0u;
+                    q_a3[m][ks] = 0u;
+                    q_sf[m][ks] = 0u;
                 }
                 w01[m] = 0u;
             }
@@ -138,7 +252,10 @@ __device__ __forceinline__ void flash_dsa_scores_nvfp4_impl(
         int kv = B_k_chunk - kr_off;
         if (kv > 64) kv = 64;
         if (kg + kv > N_k) kv = N_k - kg;
-        if (kv <= 0) { idx_cp_async_commit(); return; }
+        if (kv <= 0) {
+            idx_cp_async_commit();
+            return;
+        }
         if (is_causal && k_beg_tok != nullptr && k_beg_tok[kg] > max_pref_cta) {
             idx_cp_async_commit();
             return;
@@ -152,7 +269,10 @@ __device__ __forceinline__ void flash_dsa_scores_nvfp4_impl(
             if (kr < kv) {
                 idx_cp_async_cg_16(dst, k32 + (int64_t)(kg + kr) * K_U32 + kc4 * 4);
             } else {
-                dst[0] = 0u; dst[1] = 0u; dst[2] = 0u; dst[3] = 0u;
+                dst[0] = 0u;
+                dst[1] = 0u;
+                dst[2] = 0u;
+                dst[3] = 0u;
             }
         }
         if (tid < 64) {
@@ -215,8 +335,14 @@ __device__ __forceinline__ void flash_dsa_scores_nvfp4_impl(
                                 float c0[4][2], c1[4][2], c2[4][2], c3[4][2];
                                 #pragma unroll
                                 for (int m = 0; m < 4; ++m) {
-                                    c0[m][0]=0; c1[m][0]=0; c2[m][0]=0; c3[m][0]=0;
-                                    c0[m][1]=0; c1[m][1]=0; c2[m][1]=0; c3[m][1]=0;
+                                    c0[m][0]=0;
+                                    c1[m][0]=0;
+                                    c2[m][0]=0;
+                                    c3[m][0]=0;
+                                    c0[m][1]=0;
+                                    c1[m][1]=0;
+                                    c2[m][1]=0;
+                                    c3[m][1]=0;
                                 }
                                 #pragma unroll
                                 for (int m = 0; m < 4; ++m) {
@@ -233,13 +359,17 @@ __device__ __forceinline__ void flash_dsa_scores_nvfp4_impl(
                                     float ae = 0.0f, ao = 0.0f;
                                     #pragma unroll
                                     for (int m = 0; m < 4; ++m) {
-                                        float fw0, fw1; bf16x2_to_f32x2(w01[m], fw0, fw1);
+                                        float fw0, fw1;
+                                        bf16x2_to_f32x2(w01[m], fw0, fw1);
                                         ae = __fmaf_rn(fw0, eval_a(c0[m][s]), __fmaf_rn(fw1, eval_a(c2[m][s]), ae));
                                         ao = __fmaf_rn(fw0, eval_a(c1[m][s]), __fmaf_rn(fw1, eval_a(c3[m][s]), ao));
                                     }
-                                    ae += __shfl_xor_sync(0xffffffffu, ae, 16); ao += __shfl_xor_sync(0xffffffffu, ao, 16);
-                                    ae += __shfl_xor_sync(0xffffffffu, ae, 8);  ao += __shfl_xor_sync(0xffffffffu, ao, 8);
-                                    ae += __shfl_xor_sync(0xffffffffu, ae, 4);  ao += __shfl_xor_sync(0xffffffffu, ao, 4);
+                                    ae += __shfl_xor_sync(0xffffffffu, ae, 16);
+                                    ao += __shfl_xor_sync(0xffffffffu, ao, 16);
+                                    ae += __shfl_xor_sync(0xffffffffu, ae, 8);
+                                    ao += __shfl_xor_sync(0xffffffffu, ao, 8);
+                                    ae += __shfl_xor_sync(0xffffffffu, ae, 4);
+                                    ao += __shfl_xor_sync(0xffffffffu, ao, 4);
                                     if (g == 0) {
                                         s_out[wid][(nt0 + s) * 8 + 2 * lt]     = ae;
                                         s_out[wid][(nt0 + s) * 8 + 2 * lt + 1] = ao;
@@ -262,14 +392,18 @@ __device__ __forceinline__ void flash_dsa_scores_nvfp4_impl(
                                         float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
                                         omma_sf_16864(c0, c1, c2, c3, q_a0[m][0], q_a1[m][0], q_a2[m][0], q_a3[m][0], b0_0, b1_0, q_sf[m][0], sfb0);
                                         omma_sf_16864(c0, c1, c2, c3, q_a0[m][1], q_a1[m][1], q_a2[m][1], q_a3[m][1], b0_1, b1_1, q_sf[m][1], sfb1);
-                                        float fw0, fw1; bf16x2_to_f32x2(w01[m], fw0, fw1);
+                                        float fw0, fw1;
+                                        bf16x2_to_f32x2(w01[m], fw0, fw1);
                                         ae = __fmaf_rn(fw0, eval_a(c0), __fmaf_rn(fw1, eval_a(c2), ae));
                                         ao = __fmaf_rn(fw0, eval_a(c1), __fmaf_rn(fw1, eval_a(c3), ao));
                                     }
                                 }
-                                ae += __shfl_xor_sync(0xffffffffu, ae, 16); ao += __shfl_xor_sync(0xffffffffu, ao, 16);
-                                ae += __shfl_xor_sync(0xffffffffu, ae, 8);  ao += __shfl_xor_sync(0xffffffffu, ao, 8);
-                                ae += __shfl_xor_sync(0xffffffffu, ae, 4);  ao += __shfl_xor_sync(0xffffffffu, ao, 4);
+                                ae += __shfl_xor_sync(0xffffffffu, ae, 16);
+                                ao += __shfl_xor_sync(0xffffffffu, ao, 16);
+                                ae += __shfl_xor_sync(0xffffffffu, ae, 8);
+                                ao += __shfl_xor_sync(0xffffffffu, ao, 8);
+                                ae += __shfl_xor_sync(0xffffffffu, ae, 4);
+                                ao += __shfl_xor_sync(0xffffffffu, ao, 4);
                                 if (g == 0) {
                                     s_out[wid][nt * 8 + 2 * lt]     = ae;
                                     s_out[wid][nt * 8 + 2 * lt + 1] = ao;
@@ -277,70 +411,10 @@ __device__ __forceinline__ void flash_dsa_scores_nvfp4_impl(
                             }
                         }
                     } else {
-                        #pragma unroll 1
-                        for (int nt = 0; nt < 8; ++nt) {
-                            int kr = nt * 8 + g;
-                            float ae = 0.0f, ao = 0.0f;
-
-                            if constexpr (D_I == 64) {
-                                uint32_t b0_0, b1_0;
-                                ldmatrix_x2(b0_0, b1_0, &s_K[buf][nt * 8 + ldm_r][((lane >> 3) & 1) * 4]);
-                                uint32_t sfb0 = (lt == 0) ? s_Ksc[buf][kr][0] : 0u;
-                                if (m_active == 4) {
-                                    float c0[4]={0,0,0,0}, c1[4]={0,0,0,0}, c2[4]={0,0,0,0}, c3[4]={0,0,0,0};
-                                    #pragma unroll
-                                    for (int m = 0; m < 4; ++m)
-                                        omma_sf_16864(c0[m], c1[m], c2[m], c3[m], q_a0[m][0], q_a1[m][0], q_a2[m][0], q_a3[m][0], b0_0, b1_0, q_sf[m][0], sfb0);
-                                    #pragma unroll
-                                    for (int m = 0; m < 4; ++m) {
-                                        float fw0, fw1; bf16x2_to_f32x2(w01[m], fw0, fw1);
-                                        ae = __fmaf_rn(fw0, eval_a(c0[m]), __fmaf_rn(fw1, eval_a(c2[m]), ae));
-                                        ao = __fmaf_rn(fw0, eval_a(c1[m]), __fmaf_rn(fw1, eval_a(c3[m]), ao));
-                                    }
-                                } else {
-                                    #pragma unroll
-                                    for (int m = 0; m < 4; ++m) {
-                                        if (m < m_active) {
-                                            float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
-                                            omma_sf_16864(c0, c1, c2, c3, q_a0[m][0], q_a1[m][0], q_a2[m][0], q_a3[m][0], b0_0, b1_0, q_sf[m][0], sfb0);
-                                            float fw0, fw1; bf16x2_to_f32x2(w01[m], fw0, fw1);
-                                            ae = __fmaf_rn(fw0, eval_a(c0), __fmaf_rn(fw1, eval_a(c2), ae));
-                                            ao = __fmaf_rn(fw0, eval_a(c1), __fmaf_rn(fw1, eval_a(c3), ao));
-                                        }
-                                    }
-                                }
-                            } else {
-                                uint32_t b0_0, b1_0, b0_1, b1_1, b0_2, b1_2, b0_3, b1_3;
-                                ldmatrix_x4(b0_0, b1_0, b0_1, b1_1, &s_K[buf][nt * 8 + ldm_r][ldm_c]);
-                                ldmatrix_x4(b0_2, b1_2, b0_3, b1_3, &s_K[buf][nt * 8 + ldm_r][16 + ldm_c]);
-                                uint4 sfb4 = *reinterpret_cast<const uint4*>(&s_Ksc[buf][kr][0]);
-                                uint32_t sf0 = (lt == 0) ? sfb4.x : 0u;
-                                uint32_t sf1 = (lt == 0) ? sfb4.y : 0u;
-                                uint32_t sf2 = (lt == 0) ? sfb4.z : 0u;
-                                uint32_t sf3 = (lt == 0) ? sfb4.w : 0u;
-                                float c0[2]={0,0}, c1[2]={0,0}, c2[2]={0,0}, c3[2]={0,0};
-                                #pragma unroll
-                                for (int m = 0; m < 2; ++m) {
-                                    if (m < m_active) {
-                                        omma_sf_16864(c0[m], c1[m], c2[m], c3[m], q_a0[m][0], q_a1[m][0], q_a2[m][0], q_a3[m][0], b0_0, b1_0, q_sf[m][0], sf0);
-                                        omma_sf_16864(c0[m], c1[m], c2[m], c3[m], q_a0[m][1], q_a1[m][1], q_a2[m][1], q_a3[m][1], b0_1, b1_1, q_sf[m][1], sf1);
-                                        omma_sf_16864(c0[m], c1[m], c2[m], c3[m], q_a0[m][2], q_a1[m][2], q_a2[m][2], q_a3[m][2], b0_2, b1_2, q_sf[m][2], sf2);
-                                        omma_sf_16864(c0[m], c1[m], c2[m], c3[m], q_a0[m][3], q_a1[m][3], q_a2[m][3], q_a3[m][3], b0_3, b1_3, q_sf[m][3], sf3);
-                                        float fw0, fw1; bf16x2_to_f32x2(w01[m], fw0, fw1);
-                                        ae = __fmaf_rn(fw0, eval_a(c0[m]), __fmaf_rn(fw1, eval_a(c2[m]), ae));
-                                        ao = __fmaf_rn(fw0, eval_a(c1[m]), __fmaf_rn(fw1, eval_a(c3[m]), ao));
-                                    }
-                                }
-                            }
-
-                            ae += __shfl_xor_sync(0xffffffffu, ae, 16); ao += __shfl_xor_sync(0xffffffffu, ao, 16);
-                            ae += __shfl_xor_sync(0xffffffffu, ae, 8);  ao += __shfl_xor_sync(0xffffffffu, ao, 8);
-                            ae += __shfl_xor_sync(0xffffffffu, ae, 4);  ao += __shfl_xor_sync(0xffffffffu, ao, 4);
-                            if (g == 0) {
-                                s_out[wid][nt * 8 + 2 * lt]     = ae;
-                                s_out[wid][nt * 8 + 2 * lt + 1] = ao;
-                            }
-                        }
+                        flash_dsa_nvfp4_d64_d256_tile<D_I, RELU_ONLY, S_PAD, SC_U32, MAX_MPIN, K_STEPS>(
+                            s_K, s_Ksc, s_out, q_a0, q_a1, q_a2, q_a3, q_sf, w01,
+                            buf, wid, lane, g, lt, ldm_r, ldm_c, m_active, act_mode
+                        );
                     }
                 } else {
                     const uint32_t* q32  = reinterpret_cast<const uint32_t*>(q_data);
@@ -374,9 +448,12 @@ __device__ __forceinline__ void flash_dsa_scores_nvfp4_impl(
                                 }
                                 float ae = __fmaf_rn(pw0, eval_a(c0), pw1 * eval_a(c2));
                                 float ao = __fmaf_rn(pw0, eval_a(c1), pw1 * eval_a(c3));
-                                ae += __shfl_xor_sync(0xffffffffu, ae, 16); ao += __shfl_xor_sync(0xffffffffu, ao, 16);
-                                ae += __shfl_xor_sync(0xffffffffu, ae, 8);  ao += __shfl_xor_sync(0xffffffffu, ao, 8);
-                                ae += __shfl_xor_sync(0xffffffffu, ae, 4);  ao += __shfl_xor_sync(0xffffffffu, ao, 4);
+                                ae += __shfl_xor_sync(0xffffffffu, ae, 16);
+                                ao += __shfl_xor_sync(0xffffffffu, ao, 16);
+                                ae += __shfl_xor_sync(0xffffffffu, ae, 8);
+                                ao += __shfl_xor_sync(0xffffffffu, ao, 8);
+                                ae += __shfl_xor_sync(0xffffffffu, ae, 4);
+                                ao += __shfl_xor_sync(0xffffffffu, ao, 4);
                                 if (g == 0) {
                                     s_out[wid][nt * 8 + 2 * lt]     += ae;
                                     s_out[wid][nt * 8 + 2 * lt + 1] += ao;
@@ -441,19 +518,7 @@ __device__ __forceinline__ void flash_dsa_scores_nvfp4_impl(
 
     int tail_start = (kb_active_end > kb_start) ? kb_active_end : kb_start;
     if (tail_start < kb_end && hw_idx == 0 && q_valid) {
-        __half* base_row = scores_out + (int64_t)q_rel * B_k_chunk;
-        __half neg_h = __float2half(-65504.0f);
-        __half2 neg_h2 = __halves2half2(neg_h, neg_h);
-        int len = kb_end - tail_start;
-        __half* dst = base_row + tail_start;
-        if ((((uintptr_t)dst) & 3u) == 0u) {
-            int len2 = len >> 1;
-            __half2* dst2 = reinterpret_cast<__half2*>(dst);
-            for (int j = lane; j < len2; j += 32) dst2[j] = neg_h2;
-            if ((len & 1) && lane == 0) dst[len - 1] = neg_h;
-        } else {
-            for (int j = lane; j < len; j += 32) dst[j] = neg_h;
-        }
+        flash_dsa_nvfp4_fill_tail(scores_out, q_rel, B_k_chunk, tail_start, kb_end, lane);
     }
 }
 
@@ -464,7 +529,9 @@ extern "C" __global__ __launch_bounds__(256, 2) void NAME( \
     const int32_t* kend, const int32_t* kbeg, const int32_t* pref, \
     __half* out, int T, int H_I, int H_real, int w_stride, int w_off, int N_k, \
     int q_off, int Bq, int k_off, int Bk, int causal, int act_mode \
-) { flash_dsa_scores_nvfp4_impl<DI, RELU_B>(qd,qs,kd,ks,w,qdoc,kdoc,kend,kbeg,pref,out,T,H_I,H_real,w_stride,w_off,N_k,q_off,Bq,k_off,Bk,causal,act_mode); }
+) { \
+    flash_dsa_scores_nvfp4_impl<DI, RELU_B>(qd,qs,kd,ks,w,qdoc,kdoc,kend,kbeg,pref,out,T,H_I,H_real,w_stride,w_off,N_k,q_off,Bq,k_off,Bk,causal,act_mode); \
+}
 
 DEFINE_NVFP4_IDX_KERNEL(flash_dsa_scores_nvfp4_d64_relu,   64, true)
 DEFINE_NVFP4_IDX_KERNEL(flash_dsa_scores_nvfp4_d128_relu, 128, true)

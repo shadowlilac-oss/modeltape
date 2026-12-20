@@ -56,13 +56,14 @@ __device__ __forceinline__ void mt_gemm_hmma_pers_impl(
         gemm_clc_init_mbars<AB_STAGES>(
             full_mbar_base, empty_mbar_base,
             clc_mbar_base, clc_tile_mbar_b, clc_done_mbar_b,
-            USE_TMA ? 1u : 128u, USE_TMA ? 256u : 352u
+            USE_TMA ? 1u : 4u, USE_TMA ? 8u : 11u
         );
     }
     __syncthreads();
 
     if (wid >= 8) {
-        ptx_setmaxnreg_dec<40>();
+        if constexpr (USE_TMA) ptx_setmaxnreg_dec<24>();
+        else ptx_setmaxnreg_dec<40>();
         int pw = wid - 8;
         if (USE_TMA && pw > 0) return;
 
@@ -73,30 +74,29 @@ __device__ __forceinline__ void mt_gemm_hmma_pers_impl(
         uint32_t clc_par0 = 0u, clc_par1 = 0u, done_par0 = 0u, done_par1 = 0u;
 
         if (pw == 0) {
-            if (lane == 0) {
+            if (ptx_elect_sync()) {
                 gemm_clc_producer_start(clc_mbar_base, clc_tile_mbar_b, clc_resp_base, clc_tile_id_ptr, tile_id);
             }
+            ptx_bar_warp_sync();
         } else {
             tile_id = gemm_clc_consumer_next(clc_tile_mbar_b, clc_done_mbar_b, clc_tile_id_ptr, seq);
         }
+        ptx_pdl_wait();
 
         while (tile_id >= 0) {
             int m_tile, n_tile;
             ptx_serpentine_tile_2d(tile_id, num_m_tiles, num_n_tiles, swz_grp, sweep_m, m_tile, n_tile);
 
             for (int k_tile = 0; k_tile < num_k_tiles; ++k_tile) {
-                if (p_cnt >= AB_STAGES) {
-                    if (lane == 0) {
-                        ptx_mbar_wait_parity_acquire_cta(
-                            empty_mbar_base + static_cast<uint32_t>(p_idx) * 8u,
-                            static_cast<uint32_t>(p_par ^ 1)
-                        );
-                    }
-                    __syncwarp();
-                }
                 uint32_t bar = full_mbar_base + static_cast<uint32_t>(p_idx) * 8u;
                 if constexpr (USE_TMA) {
-                    if (lane == 0) {
+                    if (ptx_elect_sync()) {
+                        if (p_cnt >= AB_STAGES) {
+                            ptx_mbar_wait_parity_acquire_cta(
+                                empty_mbar_base + static_cast<uint32_t>(p_idx) * 8u,
+                                static_cast<uint32_t>(p_par ^ 1)
+                            );
+                        }
                         ptx_mbar_arrive_expect_tx_release_cta(bar, static_cast<uint32_t>(A_STG_B + B_STG_B));
                         uint32_t sa = a_sbase + p_idx * A_STG_B;
                         uint32_t sb = b_sbase + p_idx * B_STG_B;
@@ -115,7 +115,17 @@ __device__ __forceinline__ void mt_gemm_hmma_pers_impl(
                             ptx_tma_load_2d_hint(sb + 4096u, tmap_b, (n_tile * 128 + 64) * 2, k_tile * 32, bar, pol_last);
                         }
                     }
+                    ptx_bar_warp_sync();
                 } else {
+                    if (p_cnt >= AB_STAGES) {
+                        if (ptx_elect_sync()) {
+                            ptx_mbar_wait_parity_acquire_cta(
+                                empty_mbar_base + static_cast<uint32_t>(p_idx) * 8u,
+                                static_cast<uint32_t>(p_par ^ 1)
+                            );
+                        }
+                        ptx_bar_warp_sync();
+                    }
                     int ptid = pw * 32 + lane;
                     uint32_t sa = a_sbase + p_idx * A_STG_B;
                     uint32_t sb = b_sbase + p_idx * B_STG_B;
@@ -148,7 +158,8 @@ __device__ __forceinline__ void mt_gemm_hmma_pers_impl(
                             *reinterpret_cast<uint16_t*>(smem_raw + (sb - sbase) + slab * 4096u + swz_k128_byte_off(c, rl * 2)) = v;
                         }
                     }
-                    ptx_mbar_arrive_release_cta(bar);
+                    ptx_bar_warp_sync();
+                    if (ptx_elect_sync()) ptx_mbar_arrive_release_cta(bar);
                 }
 
                 ++p_cnt;
@@ -165,11 +176,13 @@ __device__ __forceinline__ void mt_gemm_hmma_pers_impl(
                 tile_id = gemm_clc_consumer_next(clc_tile_mbar_b, clc_done_mbar_b, clc_tile_id_ptr, seq);
             }
         }
+        ptx_pdl_launch_dependents();
         return;
     }
 
-    // --- HMMA Consumer Warps 0..7 (232 regs/thread) ---
-    ptx_setmaxnreg_inc<232>();
+    // --- HMMA Consumer Warps 0..7 ---
+    if constexpr (USE_TMA) ptx_setmaxnreg_inc<240>();
+    else ptx_setmaxnreg_inc<232>();
 
     int warp_m = wid >> 1;
     int warp_n = wid & 1;
@@ -193,6 +206,7 @@ __device__ __forceinline__ void mt_gemm_hmma_pers_impl(
     uint32_t c_par = 0u;
     int c_seq = 0;
     int tile_idx = gemm_clc_consumer_next(clc_tile_mbar_b, clc_done_mbar_b, clc_tile_id_ptr, c_seq);
+    ptx_pdl_wait();
 
     float acc[NUM_WM][8][4];
     uint32_t a_frg[NUM_WM][4];
@@ -263,7 +277,10 @@ __device__ __forceinline__ void mt_gemm_hmma_pers_impl(
                             b_buf[cur][0], b_buf[cur][1]
                         );
                         if constexpr (kb == 1 && wn == 7 && wm == 0) {
-                            ptx_mbar_arrive_release_cta(empty_mbar_base + static_cast<uint32_t>(c_idx) * 8u);
+                            ptx_bar_warp_sync();
+                            if (ptx_elect_sync()) {
+                                ptx_mbar_arrive_release_cta(empty_mbar_base + static_cast<uint32_t>(c_idx) * 8u);
+                            }
                             ++c_idx;
                             if (c_idx == AB_STAGES) { c_idx = 0; c_par ^= 1u; }
                         }
@@ -280,6 +297,7 @@ __device__ __forceinline__ void mt_gemm_hmma_pers_impl(
 
         tile_idx = gemm_clc_consumer_next(clc_tile_mbar_b, clc_done_mbar_b, clc_tile_id_ptr, c_seq);
     }
+    ptx_pdl_launch_dependents();
 }
 
 #define DEFINE_HMMA_GEMM(NAME, OP_MODE, TM, USE_TMA) \

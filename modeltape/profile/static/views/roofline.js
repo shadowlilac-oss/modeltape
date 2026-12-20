@@ -23,12 +23,16 @@ export function renderRoofline(container, data) {
     selected: allPoints[0] || null,
   };
 
+  const ceilingSummary = ceilings.length
+    ? ceilings.map((c) => `${c.key.replace('nvfp4_sparse', 'SP').toUpperCase()} ${c.tflops}`).join(' / ') + ' TF'
+    : 'BF16 125 / MXFP8 250 / NVFP4 500 / SP 1000 TF';
+
   container.classList.remove('full-bleed');
   container.innerHTML = `
     <div class="view-bar">
       <div>
         <span class="view-title">Roofline</span>
-        <span class="view-meta mono">${peakBw} GB/s &middot; BF16 250 / MXFP8 500 / NVFP4 1000 / SP 2000 TF</span>
+        <span class="view-meta mono">${peakBw} GB/s &middot; ${escHtml(ceilingSummary)}</span>
       </div>
       <div class="seg-group" id="rf-phase-pills">
         <button class="seg-btn active" data-phase="all">All (${allPoints.length})</button>
@@ -88,7 +92,7 @@ export function renderRoofline(container, data) {
       return;
     }
     const bwCapTf = (p.ai * peakBw) / 1000;
-    const roofCap = Math.min(p.peak_tflops || 250, bwCapTf);
+    const roofCap = Math.min(p.peak_tflops || 125, bwCapTf);
     const headroom = Math.max(0, roofCap - p.tflops);
     inspector.innerHTML = `
       <div class="panel-header" style="margin-bottom:4px">
@@ -157,7 +161,7 @@ export function renderRoofline(container, data) {
     }
 
     const aiStart = 10 ** minLogX;
-    const maxCeilingTf = Math.max(...ceilings.map((c) => c.tflops), 2000);
+    const maxCeilingTf = Math.max(...ceilings.map((c) => c.tflops), 1000);
     const aiTopBw = maxCeilingTf / (peakBw / 1000);
     const bwX1 = xOf(aiStart);
     const bwY1 = yOf(aiStart * (peakBw / 1000));

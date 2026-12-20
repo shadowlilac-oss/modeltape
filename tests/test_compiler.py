@@ -67,7 +67,12 @@ def test_all_6_dummy_topologies_compile_at_32k() -> None:
 
 def test_macro_fusions_and_custom_elemwise_codegen() -> None:
     """Verify known macro-fusions AND arbitrary novel 1-line .tape mutations emit valid CUDA."""
-    hybrid = Model.from_source(DUMMY_HYBRID_GDN_MOE, compile_only=True, L=4, T=128, D=256, H=4, H_kv=2, H_v=4, Dh=64, E=4, K_top=2, H_e=128, V=512, N_ENG=256, D_ENG=64, TOP_K=32)
+    hybrid = Model.from_source(
+        DUMMY_HYBRID_GDN_MOE,
+        compile_only=True,
+        L=4, T=128, D=256, H=4, H_kv=2, H_v=4, Dh=64,
+        E=4, K_top=2, H_e=128, V=512, N_ENG=256, D_ENG=64, TOP_K=32,
+    )
     ops = {nd.op for nd in hybrid.graph.nodes}
     assert OpKind.CAUSAL_CONV1D_SILU in ops, "CONV1D+SILU macro fusion missed"
     assert OpKind.RMSNORM_GATED in ops, "RMSNORM*SILU macro fusion missed"
@@ -103,32 +108,58 @@ model Mutant<D=128, V=64, T=32>:
 
 def test_looped_shared_weights_and_grad_accum() -> None:
     """Verify looped model shares identical core params across R iterations and emits GRAD_ACCUM."""
-    m1 = Model.from_source(DUMMY_LOOPED_SHARED, compile_only=True, P=1, C=2, K_CODA=1, R=1, D=128, H=4, H_kv=2, Dh=32, F=256, V=256, T=64)
-    m4 = Model.from_source(DUMMY_LOOPED_SHARED, compile_only=True, P=1, C=2, K_CODA=1, R=4, D=128, H=4, H_kv=2, Dh=32, F=256, V=256, T=64)
+    m1 = Model.from_source(
+        DUMMY_LOOPED_SHARED, compile_only=True,
+        P=1, C=2, K_CODA=1, R=1, D=128, H=4, H_kv=2, Dh=32, F=256, V=256, T=64,
+    )
+    m4 = Model.from_source(
+        DUMMY_LOOPED_SHARED, compile_only=True,
+        P=1, C=2, K_CODA=1, R=4, D=128, H=4, H_kv=2, Dh=32, F=256, V=256, T=64,
+    )
     assert len(m1.graph.params) == len(m4.graph.params), "Looped R=4 must NOT duplicate core Params!"
     acc_nodes = [nd for nd in m4.graph.nodes if nd.op == OpKind.GRAD_ACCUM]
     assert len(acc_nodes) >= 10, f"Expected GRAD_ACCUM nodes for R=4 shared core + tied w_tok, got {len(acc_nodes)}"
     recomp_nodes = [nd for nd in m4.graph.nodes if nd.attrs.get("_recomputed")]
     assert len(recomp_nodes) > 0, "Expected @recompute replay nodes in backward pass"
-    print(f"[PASS] Looped shared weights: {len(m4.graph.params)} params (invariant to R=4), {len(acc_nodes)} GRAD_ACCUM, {len(recomp_nodes)} recomputed nodes")
+    print(
+        f"[PASS] Looped shared weights: {len(m4.graph.params)} params (invariant to R=4), "
+        f"{len(acc_nodes)} GRAD_ACCUM, {len(recomp_nodes)} recomputed nodes"
+    )
 
 
 def test_distributed_pass_all_5_strategies() -> None:
     """Verify day-1 distributed seam transforms unmodified .tape models for DDP/FSDP/EP/PP/DiLoCo."""
-    m_ddp = Model.from_source(DUMMY_DENSE_GQA, compile_only=True, L=2, D=128, H=4, H_kv=2, Dh=32, F=256, V=256, T=64, dist=DistConfig(strategy="ddp", world_size=2, rank=0))
+    m_ddp = Model.from_source(
+        DUMMY_DENSE_GQA, compile_only=True,
+        L=2, D=128, H=4, H_kv=2, Dh=32, F=256, V=256, T=64,
+        dist=DistConfig(strategy="ddp", world_size=2, rank=0),
+    )
     assert any(nd.op == OpKind.ALL_REDUCE and nd.stream == StreamId.COMM for nd in m_ddp.graph.nodes)
 
-    m_fsdp = Model.from_source(DUMMY_DENSE_GQA, compile_only=True, L=2, D=128, H=4, H_kv=2, Dh=32, F=256, V=256, T=64, dist=DistConfig(strategy="fsdp", world_size=2, rank=0))
+    m_fsdp = Model.from_source(
+        DUMMY_DENSE_GQA, compile_only=True,
+        L=2, D=128, H=4, H_kv=2, Dh=32, F=256, V=256, T=64,
+        dist=DistConfig(strategy="fsdp", world_size=2, rank=0),
+    )
     assert any(nd.op == OpKind.ALL_GATHER and nd.stream == StreamId.COMM for nd in m_fsdp.graph.nodes)
     assert any(nd.op == OpKind.REDUCE_SCATTER and nd.stream == StreamId.COMM for nd in m_fsdp.graph.nodes)
     assert any(p.shard.kind == ShardKind.SHARDED for p in m_fsdp.graph.params.values())
 
-    m_ep = Model.from_source(DUMMY_HYBRID_GDN_MOE, compile_only=True, L=2, D=128, H=4, H_kv=2, H_v=4, Dh=32, E=8, K_top=2, H_e=64, V=256, N_ENG=128, D_ENG=32, TOP_K=16, T=64, ENG_OFFLOAD="nvme", dist=DistConfig(strategy="ep", world_size=2, ep_size=2, rank=0))
+    m_ep = Model.from_source(
+        DUMMY_HYBRID_GDN_MOE, compile_only=True,
+        L=2, D=128, H=4, H_kv=2, H_v=4, Dh=32, E=8, K_top=2, H_e=64, V=256,
+        N_ENG=128, D_ENG=32, TOP_K=16, T=64, ENG_OFFLOAD="nvme",
+        dist=DistConfig(strategy="ep", world_size=2, ep_size=2, rank=0),
+    )
     assert any(nd.op == OpKind.ALL_TO_ALL and nd.stream == StreamId.COMM for nd in m_ep.graph.nodes)
     assert any(p.shard.kind == ShardKind.EXPERT_SHARDED for p in m_ep.graph.params.values())
     assert any(nd.op == OpKind.ENGRAM and nd.stream == StreamId.IO for nd in m_ep.graph.nodes)
 
-    m_diloco = Model.from_source(DUMMY_DENSE_GQA, compile_only=True, L=2, D=128, H=4, H_kv=2, Dh=32, F=256, V=256, T=64, dist=DistConfig(strategy="diloco", world_size=2, rank=0, diloco_inner_steps=50))
+    m_diloco = Model.from_source(
+        DUMMY_DENSE_GQA, compile_only=True,
+        L=2, D=128, H=4, H_kv=2, Dh=32, F=256, V=256, T=64,
+        dist=DistConfig(strategy="diloco", world_size=2, rank=0, diloco_inner_steps=50),
+    )
     assert not any(nd.op == OpKind.ALL_REDUCE for nd in m_diloco.graph.nodes), "DiLoCo inner steps must stay local!"
 
     print("[PASS] distributed IR pass verified across DDP / FSDP / EP / DiLoCo + StreamId.IO Engram")
@@ -191,10 +222,35 @@ def test_multi_output_moe_attn_dsa_and_packed_cu_seqlens() -> None:
     # 1. Verify default MAX_DOCS=0 omits cu_seqlens (backward compatible), while MAX_DOCS=16 wires cu_seqlens everywhere
     packed_models = [
         ("dummy_dense_gqa", DUMMY_DENSE_GQA, dict(L=2, D=64, H=4, H_kv=2, Dh=16, F=128, V=64, T=32)),
-        ("dummy_sandwich_swa_ple", DUMMY_SANDWICH_SWA_PLE, dict(L=2, D=64, D_PLE=32, H=4, H_kv=2, Dh=16, F=128, SWA_WIN=8, V=64, T=32)),
-        ("dummy_hybrid_gdn_moe", DUMMY_HYBRID_GDN_MOE, dict(L=4, D=64, H=4, H_kv=2, H_v=4, Dh=16, H_idx=2, D_idx=16, TOP_K=8, E=4, K_top=2, H_e=32, N_ENG=64, D_ENG=32, V=64, T=32)),
-        ("dummy_mla_mhc_moe", DUMMY_MLA_MHC_MOE, dict(L=2, D=64, N_STR=4, H=2, D_NOPE=16, D_ROPE=16, D_V=16, D_C=32, H_IDX=2, D_IDX=16, TOP_K=8, E=4, K_TOP=2, H_E=32, N_ENG=64, D_ENG=32, V=64, T=32)),
-        ("dummy_kda_attnres_moe", DUMMY_KDA_ATTNRES_MOE, dict(L=4, D=64, H=2, H_kv=2, H_v=4, Dh=16, D_NOPE=16, D_ROPE=16, D_V=16, D_C=32, E=4, K_top=2, H_e=32, V=64, T=32)),
+        (
+            "dummy_sandwich_swa_ple",
+            DUMMY_SANDWICH_SWA_PLE,
+            dict(L=2, D=64, D_PLE=32, H=4, H_kv=2, Dh=16, F=128, SWA_WIN=8, V=64, T=32),
+        ),
+        (
+            "dummy_hybrid_gdn_moe",
+            DUMMY_HYBRID_GDN_MOE,
+            dict(
+                L=4, D=64, H=4, H_kv=2, H_v=4, Dh=16, H_idx=2, D_idx=16,
+                TOP_K=8, E=4, K_top=2, H_e=32, N_ENG=64, D_ENG=32, V=64, T=32,
+            ),
+        ),
+        (
+            "dummy_mla_mhc_moe",
+            DUMMY_MLA_MHC_MOE,
+            dict(
+                L=2, D=64, N_STR=4, H=2, D_NOPE=16, D_ROPE=16, D_V=16, D_C=32,
+                H_IDX=2, D_IDX=16, TOP_K=8, E=4, K_TOP=2, H_E=32, N_ENG=64, D_ENG=32, V=64, T=32,
+            ),
+        ),
+        (
+            "dummy_kda_attnres_moe",
+            DUMMY_KDA_ATTNRES_MOE,
+            dict(
+                L=4, D=64, H=2, H_kv=2, H_v=4, Dh=16, D_NOPE=16, D_ROPE=16,
+                D_V=16, D_C=32, E=4, K_top=2, H_e=32, V=64, T=32,
+            ),
+        ),
     ]
     for name, src, kw in packed_models:
         m0 = Model.from_source(src, compile_only=True, **kw)
@@ -221,7 +277,10 @@ def test_multi_output_moe_attn_dsa_and_packed_cu_seqlens() -> None:
     bwd_moe_nodes = [nd for nd in hybrid.graph.nodes if nd.op == OpKind.BWD_MOE]
     assert bwd_moe_nodes and all(nd.attrs["n_out_grads"] == 1 and nd.attrs["diff_indices"] == [0, 1, 2, 3, 4] for nd in bwd_moe_nodes)
     aux_nodes = [nd for nd in hybrid.graph.nodes if nd.op == OpKind.MOE_AUX_LOSS and not nd.is_backward]
-    assert len(aux_nodes) == len(moe_nodes) and all(len(nd.outputs) == 2 and nd.outputs[0].shape == () and nd.outputs[1].shape == () for nd in aux_nodes)
+    assert len(aux_nodes) == len(moe_nodes) and all(
+        len(nd.outputs) == 2 and nd.outputs[0].shape == () and nd.outputs[1].shape == ()
+        for nd in aux_nodes
+    )
     bwd_aux_nodes = [nd for nd in hybrid.graph.nodes if nd.op == OpKind.BWD_MOE_AUX_LOSS]
     assert len(bwd_aux_nodes) == len(moe_nodes) and all(nd.attrs["n_out_grads"] == 2 and nd.attrs["diff_indices"] == [0] for nd in bwd_aux_nodes)
     attn_qsa = [nd for nd in hybrid.graph.nodes if nd.op == OpKind.ATTN and not nd.is_backward]

@@ -1,8 +1,8 @@
-// SM121A (Blackwell GB10) Fused Triple-Output Grouped MoE Bwd-dH Kernel
-// (dSwiGLU/dGeGLU + dS contraction swap + dH_row [SR] + dH_col [SR] + A'_col, 0 spills).
+ // SM121A (Blackwell GB10) Fused Triple-Output Grouped MoE Bwd-dH Kernel
+ // (dSwiGLU/dGeGLU + dS contraction swap + dH_row [SR] + dH_col [SR] + A'_col, 0 spills).
 #include "moe/moe_common.cuh"
 
-// Low-register warp-cooperative quantizers for 34 KB sEpi (2-lane/16 dense, 4-lane/32 sparse-4:8)
+ // Low-register warp-cooperative quantizers for 34 KB sEpi (2-lane/16 dense, 4-lane/32 sparse-4:8)
 __device__ __forceinline__ void moe_coop2_quant8_e2m1(
     float f[8], float inv_outer, bool use_sr, uint32_t seed, uint32_t k0, uint32_t k1,
     uint32_t& p_lo, uint32_t& p_hi, uint32_t& sf_u8
@@ -33,7 +33,10 @@ __device__ __forceinline__ void moe_coop4_quant8_sp48(
     float inv_sf;
     sf_u8 = static_cast<uint32_t>(encode_ue4m3(am * inv_outer * (1.0f / 6.0f), inv_sf));
     float sc = inv_outer * inv_sf;
-    k0v *= sc; k1v *= sc; k2v *= sc; k3v *= sc;
+    k0v *= sc;
+    k1v *= sc;
+    k2v *= sc;
+    k3v *= sc;
     if (use_sr) {
         uint32_t r = ptx_hash_rng_u32(seed, k0, k1);
         k0v = ptx_sr_e2m1_f32(k0v, r);
@@ -138,7 +141,7 @@ __device__ __forceinline__ void mt_moe_bwd_dh_impl(
             }
         }
 
-        // === FUSED TRIPLE EPILOGUE: dSwiGLU/dGeGLU + dS + dH_row [SR] + dH_col [SR] + A'_col ===
+         // === FUSED TRIPLE EPILOGUE: dSwiGLU/dGeGLU + dS + dH_row [SR] + dH_col [SR] + A'_col ===
         constexpr uint32_t EPI_RSB = 272u; // 136 * 2B
         int rm0 = (warp_idx >> 1) * 32;
         int warp_n = warp_idx & 1;
@@ -146,7 +149,7 @@ __device__ __forceinline__ void mt_moe_bwd_dh_impl(
         int t_lane = lane_idx & 3;
         uint32_t epi_sbase = smem_base + L::SC_OFF;
 
-        // 1) Two GLU passes (hp=0, 1) of 128 H-cols through sEpi
+         // 1) Two GLU passes (hp=0, 1) of 128 H-cols through sEpi
         ptx_static_for<2>([&](auto HP) {
             constexpr int hp = HP.value;
             {
@@ -186,7 +189,9 @@ __device__ __forceinline__ void mt_moe_bwd_dh_impl(
                             float a0, dg0, du0, a1, dg1, du1;
                             moe_eval_glu_bwd(s_row * da0, g0, u0, is_gelu, a0, dg0, du0);
                             moe_eval_glu_bwd(s_row * da1, g1, u1, is_gelu, a1, dg1, du1);
-                            if (!is_val) { a0 = a1 = dg0 = du0 = dg1 = du1 = 0.0f; }
+                            if (!is_val) {
+                                a0 = a1 = dg0 = du0 = dg1 = du1 = 0.0f;
+                            }
                             ds_part += da0 * a0 + da1 * a1;
                             acc[half * 2][wm][wn] = s_row * a0;
                             acc[half * 2 + 1][wm][wn] = s_row * a1;
@@ -214,7 +219,7 @@ __device__ __forceinline__ void mt_moe_bwd_dh_impl(
                 int N1_pad = I_pad << 1;
                 int num_k_dx = N1_pad >> (DH_SP ? 8 : 7);
 
-                // --- Emit dH_row from sEpi (2-lane/16 dense or 4-lane/32 sparse-4:8, unbiased E2M1 SR) ---
+                 // --- Emit dH_row from sEpi (2-lane/16 dense or 4-lane/32 sparse-4:8, unbiased E2M1 SR) ---
                 if constexpr (!DH_SP) {
                     int r_epi = tidx >> 1;
                     int q2 = tidx & 1;
@@ -225,8 +230,10 @@ __device__ __forceinline__ void mt_moe_bwd_dh_impl(
                         uint32_t u0, u1, u2, u3;
                         ptx_lds_v4_u32(row_sb + static_cast<uint32_t>((b16 * 16 + q2 * 8) * 2), u0, u1, u2, u3);
                         float f[8];
-                        bf16x2_to_f32x2(u0, f[0], f[1]); bf16x2_to_f32x2(u1, f[2], f[3]);
-                        bf16x2_to_f32x2(u2, f[4], f[5]); bf16x2_to_f32x2(u3, f[6], f[7]);
+                        bf16x2_to_f32x2(u0, f[0], f[1]);
+                        bf16x2_to_f32x2(u1, f[2], f[3]);
+                        bf16x2_to_f32x2(u2, f[4], f[5]);
+                        bf16x2_to_f32x2(u3, f[6], f[7]);
                         int h_col = n_tile * 256 + ((b16 >> 2) * 128) + hp * 64 + ((b16 & 3) * 16);
                         uint32_t p_lo, p_hi, sf;
                         moe_coop2_quant8_e2m1(f, inv_sDH, true, sr_seed, static_cast<uint32_t>(r_glob_epi), static_cast<uint32_t>((h_col >> 3) + q2), p_lo, p_hi, sf);
@@ -250,8 +257,10 @@ __device__ __forceinline__ void mt_moe_bwd_dh_impl(
                             uint32_t u0, u1, u2, u3;
                             ptx_lds_v4_u32(row_sb + static_cast<uint32_t>((b32 * 32 + q4 * 8) * 2), u0, u1, u2, u3);
                             float f[8];
-                            bf16x2_to_f32x2(u0, f[0], f[1]); bf16x2_to_f32x2(u1, f[2], f[3]);
-                            bf16x2_to_f32x2(u2, f[4], f[5]); bf16x2_to_f32x2(u3, f[6], f[7]);
+                            bf16x2_to_f32x2(u0, f[0], f[1]);
+                            bf16x2_to_f32x2(u1, f[2], f[3]);
+                            bf16x2_to_f32x2(u2, f[4], f[5]);
+                            bf16x2_to_f32x2(u3, f[6], f[7]);
                             int h_col = n_tile * 256 + ((b32 >> 1) * 128) + hp * 64 + ((b32 & 1) * 32);
                             uint32_t pk_lo, pk_hi, sf, e_u16;
                             moe_coop4_quant8_sp48(f, q4, inv_sDH, true, sr_seed, static_cast<uint32_t>(r_glob_epi), static_cast<uint32_t>((h_col >> 3) + q4), pk_lo, pk_hi, sf, e_u16);
@@ -266,7 +275,7 @@ __device__ __forceinline__ void mt_moe_bwd_dh_impl(
                     }
                 }
 
-                // --- Emit transposed dH_col from sEpi (2-lane/16 dense or 4-lane/32 sparse-4:8, SR) ---
+                 // --- Emit transposed dH_col from sEpi (2-lane/16 dense or 4-lane/32 sparse-4:8, SR) ---
                 int num_n1_128 = N1_pad >> 7;
                 if constexpr (!DH_SP) {
                     int c_epi = tidx >> 1;
@@ -326,7 +335,7 @@ __device__ __forceinline__ void mt_moe_bwd_dh_impl(
             ptx_bar_sync(1, 256);
         });
 
-        // 2) Emit transposed A'_col from acc (now holding s_row * A) via 1 pass of sEpi
+         // 2) Emit transposed A'_col from acc (now holding s_row * A) via 1 pass of sEpi
         ptx_static_for<2>([&](auto WM) {
             constexpr int wm = WM.value;
             ptx_static_for<2>([&](auto HALF) {

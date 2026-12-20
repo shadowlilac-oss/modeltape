@@ -8,6 +8,17 @@ from dataclasses import dataclass
 from modeltape.ir.graph import IRGraph, Node
 from modeltape.ir.ops import OpKind
 
+# Unambiguous GDN / linear-attention-only parameter names and op kinds.
+# Note: `w_g` is deliberately NOT in this set because standard SwiGLU FFNs use
+# `(w_g, w_u, w_d)` while GDN blocks use `w_g` alongside GDN-only ops/params.
+_GDN_ONLY_PARAMS: frozenset[str] = frozenset({
+    "w_qkv", "w_conv", "w_z", "w_beta", "w_onorm", "a_log", "dt_bias",
+})
+
+_GDN_OPS: frozenset[OpKind] = frozenset({
+    OpKind.GDN, OpKind.KDA, OpKind.SSD, OpKind.CAUSAL_CONV1D_SILU, OpKind.RMSNORM_GATED,
+})
+
 _SUBMODULE_FROM_PARAM: dict[str, tuple[str, str]] = {
     # Attention / QSA / Sparse Indexer
     "w_q": ("attn", "q_proj"),
@@ -21,20 +32,22 @@ _SUBMODULE_FROM_PARAM: dict[str, tuple[str, str]] = {
     "w_ik": ("attn", "idx_k_proj"),
     "w_iw": ("attn", "idx_w_proj"),
     "w_n1": ("attn", "pre_norm"),
-    # GDN / KDA / SSD Linear Attention
+    # GDN / KDA / SSD Linear Attention (unambiguous params)
     "w_qkv": ("gdn", "qkv_proj"),
     "w_conv": ("gdn", "causal_conv1d"),
     "w_z": ("gdn", "z_gate_proj"),
-    "w_g": ("gdn", "decay_g_proj"),
     "w_beta": ("gdn", "beta_proj"),
     "w_onorm": ("gdn", "out_rmsnorm"),
     "a_log": ("gdn", "a_log"),
     "dt_bias": ("gdn", "dt_bias"),
-    # Dense FFN / SwiGLU
+    # Dense FFN / SwiGLU (supports both w_gate/w_up/w_down and w_g/w_u/w_d)
     "w_n2": ("ffn", "ffn_norm"),
     "w_gate": ("ffn", "gate_proj"),
     "w_up": ("ffn", "up_proj"),
     "w_down": ("ffn", "down_proj"),
+    "w_g": ("ffn", "gate_proj"),
+    "w_u": ("ffn", "up_proj"),
+    "w_d": ("ffn", "down_proj"),
     # MoE
     "w_rtr": ("moe", "router"),
     "b_rtr": ("moe", "router_bias"),
@@ -60,21 +73,29 @@ _SUBMODULE_FROM_PARAM: dict[str, tuple[str, str]] = {
 @dataclass
 class NodeScopeInfo:
     node_id: int
-    scope_path: str       # e.g. "Llama3/layers.0/attn" or "OuroLooped/core (looped 3×)/iter_0/core.0/attn"
+    scope_path: str       # e.g. "SmolLM2/layers.0/attn" or "OuroLooped/core (looped 3×)/iter_0/core.0/attn"
     block_name: str       # e.g. "layers.0" or "core.0" or "embed"
     submodule: str        # e.g. "attn", "gdn", "ffn", "moe", "head"
-    label: str            # concise display label e.g. "q_proj (GEMM)"
+    label: str            # concise display label e.g. "q_proj + k_proj + v_proj (GEMM_HORIZ)"
     phase: str            # "fwd" | "recompute" | "bwd"
     recompute_group: str | None
 
 
-def _param_block_and_role(pname: str) -> tuple[str | None, str | None, str | None]:
-    """Split 'layers.3.w_q' -> ('layers.3', 'attn', 'q_proj'), or 'w_tok' -> (None, 'embed', 'tok_embed')."""
+def _split_param_name(pname: str) -> tuple[str | None, str]:
     if "." in pname:
         block_prefix, leaf = pname.rsplit(".", 1)
-    else:
-        block_prefix, leaf = None, pname
-    sub, label = _SUBMODULE_FROM_PARAM.get(leaf.lower(), (None, leaf))
+        return block_prefix, leaf.lower()
+    return None, pname.lower()
+
+
+def _param_block_and_role(
+    pname: str, block_has_gdn: set[str] | None = None
+) -> tuple[str | None, str | None, str | None]:
+    """Split 'layers.3.w_q' -> ('layers.3', 'attn', 'q_proj'), respecting GDN vs SwiGLU `w_g`."""
+    block_prefix, leaf = _split_param_name(pname)
+    if leaf == "w_g" and block_has_gdn is not None and block_prefix in block_has_gdn:
+        return block_prefix, "gdn", "decay_g_proj"
+    sub, label = _SUBMODULE_FROM_PARAM.get(leaf, (None, leaf))
     return block_prefix, sub, label
 
 
@@ -94,7 +115,6 @@ def _detect_looped_blocks(
         seen = root_groups.setdefault(root, [])
         if nd.recompute_group not in seen:
             seen.append(nd.recompute_group)
-        # Require dotted leaf (e.g. core.0) so un-dotted helpers like w_inj nest inside core!
         if "." in blk:
             leaf_groups[blk].add(nd.recompute_group)
 
@@ -111,7 +131,7 @@ def _detect_looped_blocks(
             if nd.is_backward:
                 continue
             blk = fwd_blocks.get(nd.id, "")
-            if (blk == root or blk.startswith(root + ".") or nd.recompute_group in grp_to_iter):
+            if blk == root or blk.startswith(root + ".") or nd.recompute_group in grp_to_iter:
                 if nd.recompute_group in grp_to_iter:
                     node_loop_tag[nd.id] = f"iter_{grp_to_iter[nd.recompute_group]}"
     return looped_roots, node_loop_tag
@@ -160,31 +180,58 @@ def _seed_forward_scopes(
     block_has_gdn: set[str] = set()
     block_has_moe: set[str] = set()
 
+    # Pre-scan blocks that unambiguously contain GDN/linear-attention params or MoE params.
     for nd in fwd_nodes:
         for iv in nd.inputs:
             if iv.is_param and iv.param_name:
-                blk, sub, lbl = _param_block_and_role(iv.param_name)
+                blk, leaf = _split_param_name(iv.param_name)
                 if blk:
-                    fwd_block[nd.id] = blk
-                    if sub == "gdn":
+                    if leaf in _GDN_ONLY_PARAMS:
                         block_has_gdn.add(blk)
-                    elif sub == "moe":
+                    elif leaf in ("w_rtr", "w_eg", "w_eu", "w_ed"):
                         block_has_moe.add(blk)
-                elif sub:
-                    fwd_block.setdefault(nd.id, sub)
-                if sub:
-                    fwd_sub[nd.id] = sub
-                if lbl:
-                    fwd_label[nd.id] = lbl
-                break
+
+    for nd in fwd_nodes:
+        if nd.op == OpKind.GEMM_HORIZ:
+            param_labels: list[str] = []
+            for iv in nd.inputs[1:]:
+                if iv.is_param and iv.param_name:
+                    blk, sub, lbl = _param_block_and_role(iv.param_name, block_has_gdn)
+                    if blk and nd.id not in fwd_block:
+                        fwd_block[nd.id] = blk
+                    elif sub and nd.id not in fwd_block:
+                        fwd_block[nd.id] = sub
+                    if sub and nd.id not in fwd_sub:
+                        fwd_sub[nd.id] = sub
+                    if lbl:
+                        param_labels.append(lbl)
+            if param_labels:
+                fwd_label[nd.id] = " + ".join(param_labels)
+        else:
+            for iv in nd.inputs:
+                if iv.is_param and iv.param_name:
+                    blk, sub, lbl = _param_block_and_role(iv.param_name, block_has_gdn)
+                    if blk:
+                        fwd_block[nd.id] = blk
+                    elif sub:
+                        fwd_block.setdefault(nd.id, sub)
+                    if sub:
+                        fwd_sub[nd.id] = sub
+                    if lbl:
+                        fwd_label[nd.id] = lbl
+                    break
 
         # Refine op-driven submodule cues (CE/HIRE_CE always belong to head/mtp even with tied w_tok!)
-        if nd.op in (OpKind.GDN, OpKind.KDA, OpKind.SSD, OpKind.CAUSAL_CONV1D_SILU, OpKind.RMSNORM_GATED):
+        if nd.op in _GDN_OPS:
             fwd_sub[nd.id] = "gdn"
+            if nd.id in fwd_block:
+                block_has_gdn.add(fwd_block[nd.id])
         elif nd.op in (OpKind.ATTN, OpKind.ROPE, OpKind.QK_NORM_ROPE, OpKind.SPARSE_INDEX, OpKind.SPARSE_INDEX_KL):
             fwd_sub[nd.id] = "attn"
         elif nd.op in (OpKind.MOE, OpKind.MOE_AUX_LOSS):
             fwd_sub[nd.id] = "moe"
+            if nd.id in fwd_block:
+                block_has_moe.add(fwd_block[nd.id])
         elif nd.op == OpKind.ENGRAM:
             fwd_block[nd.id] = "engram"
             fwd_sub[nd.id] = "engram"
@@ -209,6 +256,7 @@ def _propagate_forward_scopes(
     val_producer: dict[int, int],
     fwd_block: dict[int, str],
     fwd_sub: dict[int, str],
+    fwd_label: dict[int, str],
     block_has_gdn: set[str],
     block_has_moe: set[str],
 ) -> None:
@@ -246,12 +294,28 @@ def _propagate_forward_scopes(
         last_blk = chosen_blk
         last_rc = nd.recompute_group
 
-    # Normalize: w_o in a GDN block belongs to gdn; w_n2 in a MoE block belongs to moe
+    # Catch any GDN/MoE ops whose block was determined during propagation
+    for nd in fwd_nodes:
+        blk = fwd_block.get(nd.id, "")
+        if not blk:
+            continue
+        if nd.op in _GDN_OPS:
+            block_has_gdn.add(blk)
+        elif nd.op in (OpKind.MOE, OpKind.MOE_AUX_LOSS):
+            block_has_moe.add(blk)
+
+    # Normalize: only blocks that ACTUALLY have GDN ops/params map `w_g` / `attn` -> `gdn`!
     for nd in fwd_nodes:
         blk = fwd_block.get(nd.id, "")
         sub = fwd_sub.get(nd.id, "")
-        if blk in block_has_gdn and sub == "attn":
-            fwd_sub[nd.id] = "gdn"
+        if blk in block_has_gdn:
+            if sub == "attn":
+                fwd_sub[nd.id] = "gdn"
+            for iv in nd.inputs:
+                if iv.is_param and iv.param_name and _split_param_name(iv.param_name)[1] == "w_g":
+                    fwd_sub[nd.id] = "gdn"
+                    fwd_label[nd.id] = "decay_g_proj"
+                    break
         if blk in block_has_moe and sub == "ffn":
             fwd_sub[nd.id] = "moe"
 
@@ -262,6 +326,7 @@ def _resolve_backward_scopes(
     bwd_nodes: list[Node],
     val_producer: dict[int, int],
     looped_roots: dict[str, int],
+    block_has_gdn: set[str],
     scopes: dict[int, NodeScopeInfo],
     fwd_scope_by_val: dict[int, NodeScopeInfo],
 ) -> None:
@@ -282,10 +347,24 @@ def _resolve_backward_scopes(
         matched: NodeScopeInfo | None = None
 
         direct_blk = direct_sub = direct_lbl = None
-        for iv in nd.inputs:
-            if iv.is_param and iv.param_name:
-                direct_blk, direct_sub, direct_lbl = _param_block_and_role(iv.param_name)
-                break
+        if nd.op in (OpKind.GEMM_HORIZ, OpKind.BWD_GEMM_HORIZ):
+            plbls: list[str] = []
+            for iv in nd.inputs[1:]:
+                if iv.is_param and iv.param_name:
+                    b, s, l = _param_block_and_role(iv.param_name, block_has_gdn)
+                    if direct_blk is None and b:
+                        direct_blk = b
+                    if direct_sub is None and s:
+                        direct_sub = s
+                    if l:
+                        plbls.append(l)
+            if plbls:
+                direct_lbl = " + ".join(plbls)
+        else:
+            for iv in nd.inputs:
+                if iv.is_param and iv.param_name:
+                    direct_blk, direct_sub, direct_lbl = _param_block_and_role(iv.param_name, block_has_gdn)
+                    break
 
         if is_recomp:
             if active_recomp_group is None or rc_idx >= len(recomp_group_nodes.get(active_recomp_group, [])):
@@ -314,8 +393,9 @@ def _resolve_backward_scopes(
                     matched = fwd_scope_by_val[iv.id]
                     break
             if matched is None and direct_blk:
-                path = _build_scope_path(model_root, direct_blk, direct_sub or "ops", None, looped_roots)
-                matched = NodeScopeInfo(nd.id, path, direct_blk, direct_sub or "ops", direct_lbl or nd.op.name, "bwd", None)
+                sub_use = "gdn" if (direct_blk in block_has_gdn and direct_sub == "attn") else (direct_sub or "ops")
+                path = _build_scope_path(model_root, direct_blk, sub_use, None, looped_roots)
+                matched = NodeScopeInfo(nd.id, path, direct_blk, sub_use, direct_lbl or nd.op.name, "bwd", None)
 
         if matched is None and nd.op == OpKind.GRAD_ACCUM:
             for iv in nd.inputs:
@@ -328,8 +408,9 @@ def _resolve_backward_scopes(
 
         if matched is None:
             if direct_blk:
-                path = _build_scope_path(model_root, direct_blk, direct_sub or "ops", None, looped_roots)
-                matched = NodeScopeInfo(nd.id, path, direct_blk, direct_sub or "ops", direct_lbl or nd.op.name, phase, None)
+                sub_use = "gdn" if (direct_blk in block_has_gdn and direct_sub == "attn") else (direct_sub or "ops")
+                path = _build_scope_path(model_root, direct_blk, sub_use, None, looped_roots)
+                matched = NodeScopeInfo(nd.id, path, direct_blk, sub_use, direct_lbl or nd.op.name, phase, None)
             elif last_bwd_info is not None:
                 matched = last_bwd_info
             else:
@@ -367,7 +448,7 @@ def infer_node_scopes(graph: IRGraph) -> tuple[dict[int, NodeScopeInfo], dict[st
     val_producer = {ov.id: nd.id for nd in graph.nodes for ov in nd.outputs}
 
     fwd_block, fwd_sub, fwd_label, block_has_gdn, block_has_moe = _seed_forward_scopes(fwd_nodes)
-    _propagate_forward_scopes(fwd_nodes, val_producer, fwd_block, fwd_sub, block_has_gdn, block_has_moe)
+    _propagate_forward_scopes(fwd_nodes, val_producer, fwd_block, fwd_sub, fwd_label, block_has_gdn, block_has_moe)
     looped_roots, node_loop_tag = _detect_looped_blocks(graph, fwd_block)
 
     scopes: dict[int, NodeScopeInfo] = {}
@@ -389,6 +470,6 @@ def infer_node_scopes(graph: IRGraph) -> tuple[dict[int, NodeScopeInfo], dict[st
             fwd_scope_by_val[ov.id] = info
 
     _resolve_backward_scopes(
-        model_root, fwd_nodes, bwd_nodes, val_producer, looped_roots, scopes, fwd_scope_by_val
+        model_root, fwd_nodes, bwd_nodes, val_producer, looped_roots, block_has_gdn, scopes, fwd_scope_by_val
     )
     return scopes, looped_roots

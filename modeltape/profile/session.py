@@ -1,4 +1,4 @@
-"""ProfileSession context manager (live cuEvent + zero-GPU recording) & static graph exporter."""
+"""ProfileSession context manager (live cuEvent + CUPTI PM sampling + zero-GPU) & static exporter."""
 
 from __future__ import annotations
 
@@ -18,8 +18,9 @@ from modeltape.profile.analysis.cost_model import (
 )
 from modeltape.profile.analysis.hw_spec import GB10_GRACE_CORES
 from modeltape.profile.analysis.kpis import compute_step_kpis
-from modeltape.profile.export.payload import assemble_profile_payload, save_profile_json
 from modeltape.profile.analysis.scopes import infer_node_scopes
+from modeltape.profile.cupti_pm import CuptiPmSampler
+from modeltape.profile.export.payload import assemble_profile_payload, save_profile_json
 from modeltape.profile.timer import _CudaEventTimer
 
 
@@ -61,14 +62,44 @@ def _build_step_spans(
     return spans, "static_estimate"
 
 
+def _extract_cu_seqlens_stats(cu_obj: Any, num_docs_hint: int | None = None) -> tuple[int | None, int | None]:
+    """Extract (doc_len_sq_sum, inferred_num_docs) from a cu_seqlens GpuTensor / numpy array / sequence."""
+    try:
+        if hasattr(cu_obj, "to_numpy"):
+            arr = cu_obj.to_numpy()
+        elif hasattr(cu_obj, "tolist"):
+            arr = cu_obj
+        else:
+            arr = list(cu_obj)
+        vals = [int(x) for x in (arr.ravel().tolist() if hasattr(arr, "ravel") else arr)]
+    except Exception:
+        return None, None
+    if len(vals) < 2:
+        return None, None
+    limit = min(len(vals) - 1, int(num_docs_hint)) if (num_docs_hint is not None and num_docs_hint > 0) else (len(vals) - 1)
+    sq_sum = 0
+    valid_docs = 0
+    for i in range(limit):
+        d = vals[i + 1] - vals[i]
+        if d > 0:
+            sq_sum += d * d
+            valid_docs += 1
+        elif vals[i + 1] == vals[i] and valid_docs > 0 and num_docs_hint is None:
+            break
+    if sq_sum <= 0:
+        return None, None
+    return sq_sum, (valid_docs if valid_docs > 0 else None)
+
+
 class ProfileSession:
     """Zero-overhead profiler session attached via `with model.profile(logdir, ...) as prof:`.
 
     - On live CUDA hardware: captures exact per-node hardware `cuEvent` timestamps across
-      `StreamId.COMPUTE`, `StreamId.COMM`, and `StreamId.IO` ONLY on selected `steps`, leaving
-      all other steps on the untouched zero-overhead CUDA Graph replay path.
+      `StreamId.COMPUTE`, `StreamId.COMM`, and `StreamId.IO` PLUS single-pass CUPTI PM Sampling
+      hardware telemetry (L2 util/hit/BW, real C2C/DRAM BW, Tensor pipe, SM clock, TFU) ONLY
+      on selected `steps`, leaving all other steps on the untouched CUDA Graph replay path.
     - Works seamlessly with `compile_only=True` models (no GPU needed) via `record_step(...)`
-      or `model.export_graph_profile(logdir)` for instant Graph + Memory + Roofline inspection.
+      or `model.export_graph_profile(logdir)`.
     """
 
     def __init__(
@@ -82,6 +113,7 @@ class ProfileSession:
         run_name: str | None = None,
         active_precision: str | None = None,
         auto_save: bool = True,
+        enable_cupti: bool = True,
     ) -> None:
         self.model = model
         self.logdir = Path(logdir)
@@ -90,6 +122,7 @@ class ProfileSession:
         self.optimizer = optimizer
         self.active_precision_override = active_precision
         self.auto_save = bool(auto_save)
+        self.enable_cupti = bool(enable_cupti)
 
         ts = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
         self.run_name = re.sub(r"[^A-Za-z0-9._-]", "_", run_name or f"{model.graph.name}_{ts}")
@@ -107,6 +140,7 @@ class ProfileSession:
         self._seq_len = _infer_seq_len(model.graph)
 
         self._timer: _CudaEventTimer | None = None
+        self._pm_sampler: CuptiPmSampler | None = None
         self._cur_step_active = False
         self._cur_step_wall_t0 = 0.0
         self._cur_node_events: list[tuple[int, ctypes.c_void_p, ctypes.c_void_p]] = []
@@ -122,13 +156,22 @@ class ProfileSession:
         return bool(self._recorded_steps)
 
     def attach_gpu(self) -> None:
-        """Attach hardware cuEvent timer and hook onto `model.executor` (idempotent)."""
+        """Attach hardware cuEvent timer, optional CUPTI PM sampler, and hook onto `model.executor`."""
         ex = getattr(self.model, "executor", None)
         if ex is None:
             return
         if self._timer is None:
             self._timer = _CudaEventTimer(ex.drv)
-            self._timer.ensure_pool(len(self.model.graph.nodes) * 2 + 8)
+            extra_chunk_ev = sum(
+                (r.n_chunks - 1) * (r.end_idx - r.start_idx + 1) * 2
+                for r in getattr(self.model.graph, "l2_regions", ())
+            )
+            self._timer.ensure_pool(len(self.model.graph.nodes) * 2 + extra_chunk_ev + 16)
+        if self.enable_cupti and self._pm_sampler is None:
+            dev_idx = int(getattr(ex.drv, "device_id", 0) or 0)
+            sampler = CuptiPmSampler(device_index=dev_idx)
+            sampler.attach()
+            self._pm_sampler = sampler
         ex._profiler = self
 
     def detach_gpu(self) -> None:
@@ -138,7 +181,7 @@ class ProfileSession:
             ex._profiler = None
 
     def close(self, *, save: bool | None = None, only_if_recorded: bool = False) -> Path | None:
-        """Detach hooks, optionally export XProf JSON to `logdir`, and free CUDA timing events."""
+        """Detach hooks, optionally export XProf JSON to `logdir`, and free CUDA / CUPTI resources."""
         self.detach_gpu()
         if self._orig_opt_step is not None and self.optimizer is not None:
             self.optimizer.step = self._orig_opt_step
@@ -149,6 +192,9 @@ class ProfileSession:
             if do_save and (not only_if_recorded or self.has_recorded_steps):
                 saved = self.save()
         finally:
+            if self._pm_sampler is not None:
+                self._pm_sampler.close()
+                self._pm_sampler = None
             if self._timer is not None:
                 self._timer.close()
                 self._timer = None
@@ -183,11 +229,13 @@ class ProfileSession:
     def begin_step(self, primary_stream: ctypes.c_void_p, feed: dict[str, Any] | None = None) -> None:
         self._cur_step_active = True
         self._cur_node_events.clear()
+        if feed:
+            self._capture_feed_meta(feed)
+        if self._pm_sampler is not None and self._pm_sampler.available:
+            self._pm_sampler.start()
         self._cur_step_wall_t0 = time.perf_counter()
         if self._timer is not None:
             self._timer.reset_step(primary_stream)
-        if feed:
-            self._capture_feed_meta(feed)
 
     def before_node(self, node: Node, stream: ctypes.c_void_p) -> None:
         if not self._cur_step_active or self._timer is None:
@@ -209,11 +257,21 @@ class ProfileSession:
                 ex.drv.stream_sync(st)
 
         wall_ms = (time.perf_counter() - self._cur_step_wall_t0) * 1000.0
+        hw_tel: dict[str, Any] | None = None
+        if self._pm_sampler is not None:
+            hw_tel = self._pm_sampler.stop_and_collect() if self._pm_sampler.available else self._pm_sampler.unavailable_snapshot()
+
         node_spans: dict[int, tuple[float, float]] = {}
         if self._timer is not None and self._timer.origin_event is not None:
             origin = self._timer.origin_event
             for nid, sev, eev in self._cur_node_events:
-                node_spans[nid] = (self._timer.elapsed_ms(origin, sev), self._timer.elapsed_ms(sev, eev))
+                s_ms = self._timer.elapsed_ms(origin, sev)
+                d_ms = self._timer.elapsed_ms(sev, eev)
+                if nid in node_spans:
+                    prev_s, prev_d = node_spans[nid]
+                    node_spans[nid] = (min(prev_s, s_ms), prev_d + d_ms)
+                else:
+                    node_spans[nid] = (s_ms, d_ms)
             self._mode = "live_cuevent"
 
         loss_val: float | None = None
@@ -226,7 +284,8 @@ class ProfileSession:
                 loss_val = None
 
         rec = self._finalize_step_record(
-            step_idx=self._step_counter, node_spans=node_spans, wall_ms=wall_ms, loss=loss_val
+            step_idx=self._step_counter, node_spans=node_spans, wall_ms=wall_ms, loss=loss_val,
+            hardware_telemetry=hw_tel,
         )
         self._step_counter += 1
         return rec
@@ -266,6 +325,8 @@ class ProfileSession:
                 dataloader_wait_ms=last["input_pipeline"]["wait_ms"], optimizer_ms=opt_ms_f,
                 optimizer_name=type(self.optimizer).__name__ if self.optimizer is not None else "Optimizer",
                 loss=last["loss"], input_meta=self._collect_input_meta(),
+                doc_len_sq_sum=last.get("doc_len_sq_sum"),
+                hardware_telemetry=last.get("hardware_telemetry"),
             )
             self._last_step_record = None
         else:
@@ -281,6 +342,8 @@ class ProfileSession:
         tokens_loss: int | None = None,
         num_docs: int | None = None,
         max_docs: int | None = None,
+        doc_len_sq_sum: int | None = None,
+        cu_seqlens: Any = None,
         dataloader_wait_ms: float = 0.0,
         optimizer_ms: float = 0.0,
         optimizer_name: str | None = None,
@@ -290,6 +353,7 @@ class ProfileSession:
         ring_slots: int | None = None,
         ring_depth: int | None = None,
         time_scale: float = 1.0,
+        hardware_telemetry: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record a profiled step manually (works with zero GPU, ideal for benchmarks, tests & offline analysis)."""
         s_idx = self._step_counter if step_idx is None else int(step_idx)
@@ -301,9 +365,17 @@ class ProfileSession:
         eff_wall = float(wall_ms) if wall_ms is not None else (
             gpu_end + dataloader_wait_ms + optimizer_ms + max(0.08, gpu_end * 0.015)
         )
+        if doc_len_sq_sum is None and cu_seqlens is not None:
+            sq, inferred_nd = _extract_cu_seqlens_stats(cu_seqlens, num_docs)
+            if sq is not None:
+                doc_len_sq_sum = sq
+            if num_docs is None and inferred_nd is not None:
+                num_docs = inferred_nd
+
         overrides = {
             "tokens_real": tokens_real, "tokens_loss": tokens_loss, "num_docs": num_docs,
-            "max_docs": max_docs, "tokenize_tok_s": tokenize_tok_s, "ring_slots": ring_slots,
+            "max_docs": max_docs, "doc_len_sq_sum": doc_len_sq_sum,
+            "tokenize_tok_s": tokenize_tok_s, "ring_slots": ring_slots,
             "ring_depth": ring_depth, "optimizer_bytes": optimizer_bytes, "optimizer_name": optimizer_name,
         }
         for k, v in overrides.items():
@@ -312,7 +384,10 @@ class ProfileSession:
 
         self._pending_dl_wait_ms = max(0.0, float(dataloader_wait_ms))
         self._pending_opt_ms = max(0.0, float(optimizer_ms))
-        rec = self._finalize_step_record(step_idx=s_idx, node_spans=spans, wall_ms=eff_wall, loss=loss)
+        rec = self._finalize_step_record(
+            step_idx=s_idx, node_spans=spans, wall_ms=eff_wall, loss=loss,
+            hardware_telemetry=hardware_telemetry,
+        )
         self._step_counter = max(self._step_counter + 1, s_idx + 1)
         return rec
 
@@ -323,6 +398,19 @@ class ProfileSession:
         ):
             if hasattr(feed, attr):
                 self._pending_batch_meta[key] = int(getattr(feed, attr))
+        cu_obj = None
+        if isinstance(feed, dict):
+            cu_obj = feed.get("cu_seqlens")
+            if "num_docs" in feed and isinstance(feed["num_docs"], (int, float)):
+                self._pending_batch_meta.setdefault("num_docs", int(feed["num_docs"]))
+        elif hasattr(feed, "cu_seqlens"):
+            cu_obj = getattr(feed, "cu_seqlens")
+        if cu_obj is not None and "doc_len_sq_sum" not in self._pending_batch_meta:
+            sq, inferred_nd = _extract_cu_seqlens_stats(cu_obj, self._pending_batch_meta.get("num_docs"))
+            if sq is not None:
+                self._pending_batch_meta["doc_len_sq_sum"] = sq
+            if inferred_nd is not None and "num_docs" not in self._pending_batch_meta:
+                self._pending_batch_meta["num_docs"] = inferred_nd
 
     def _collect_input_meta(self) -> dict[str, Any]:
         meta: dict[str, Any] = dict(self._pending_batch_meta)
@@ -359,7 +447,13 @@ class ProfileSession:
         return meta
 
     def _finalize_step_record(
-        self, *, step_idx: int, node_spans: dict[int, tuple[float, float]], wall_ms: float, loss: float | None
+        self,
+        *,
+        step_idx: int,
+        node_spans: dict[int, tuple[float, float]],
+        wall_ms: float,
+        loss: float | None,
+        hardware_telemetry: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         in_meta = self._collect_input_meta()
         tokens_total = int(in_meta.get("tokens_total", self._seq_len))
@@ -377,15 +471,18 @@ class ProfileSession:
         else:
             tokens_loss = max(1, tokens_real - 1)
 
+        doc_len_sq = in_meta.get("doc_len_sq_sum")
         rec = compute_step_kpis(
             step_idx=step_idx, graph=self.model.graph, scopes=self._scopes, costs=self._costs,
             node_spans=node_spans, wall_ms=wall_ms, active_precision=self._active_precision,
             peak_tflops=self._peak_tflops, tokens_total=tokens_total, tokens_real=tokens_real,
-            tokens_loss=tokens_loss, num_docs=int(in_meta.get("num_docs", max(1, tokens_total // 1024))),
+            tokens_loss=tokens_loss, num_docs=int(in_meta.get("num_docs", 1)),
             max_docs=int(in_meta.get("max_docs", getattr(self.dataloader, "max_docs", 128))),
             dataloader_wait_ms=self._pending_dl_wait_ms, optimizer_ms=self._pending_opt_ms,
             optimizer_name=str(in_meta.get("optimizer_name") or (type(self.optimizer).__name__ if self.optimizer is not None else "QSOAP")),
             loss=loss, input_meta=in_meta,
+            doc_len_sq_sum=int(doc_len_sq) if doc_len_sq is not None else None,
+            hardware_telemetry=hardware_telemetry,
         )
         self._recorded_steps.append(rec)
         self._last_step_record = rec
@@ -433,7 +530,7 @@ def export_graph_profile(
     """Zero-GPU static profile exporter: writes full IRGraph, MemoryPlan, Roofline & Op Profile to `logdir`."""
     prof = ProfileSession(
         model, logdir, run_name=run_name or f"{model.graph.name}_static",
-        active_precision=active_precision, auto_save=False,
+        active_precision=active_precision, auto_save=False, enable_cupti=False,
     )
     seq_len = _infer_seq_len(model.graph)
     n_steps = max(1, int(num_steps))

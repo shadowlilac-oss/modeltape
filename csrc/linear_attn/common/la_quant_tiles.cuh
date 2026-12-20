@@ -1,5 +1,5 @@
 #pragma once
-// Shared SM121A BF16 vec8 I/O, MXFP8/NVFP4 SMEM tile quantization, and state checkpoint I/O.
+ // Shared SM121A BF16 vec8 I/O, MXFP8/NVFP4 SMEM tile quantization, and state checkpoint I/O.
 
 #include "linear_attn/common/la_types.cuh"
 
@@ -14,36 +14,56 @@ __device__ __forceinline__ uint8_t quant_smem_bf16_row32_to_e4m3(
     if (c < valid_cols) {
         const uint32_t* p0 = reinterpret_cast<const uint32_t*>(s_src + swz_idx<COLS>(r, c));
         const uint32_t* p1 = reinterpret_cast<const uint32_t*>(s_src + swz_idx<COLS>(r, c + 8));
-        w0[0] = p0[0]; w0[1] = p0[1]; w0[2] = p0[2]; w0[3] = p0[3];
-        w1[0] = p1[0]; w1[1] = p1[1]; w1[2] = p1[2]; w1[3] = p1[3];
+        w0[0] = p0[0];
+        w0[1] = p0[1];
+        w0[2] = p0[2];
+        w0[3] = p0[3];
+        w1[0] = p1[0];
+        w1[1] = p1[1];
+        w1[2] = p1[2];
+        w1[3] = p1[3];
     }
     if (c + 16 < valid_cols) {
         const uint32_t* p2 = reinterpret_cast<const uint32_t*>(s_src + swz_idx<COLS>(r, c + 16));
         const uint32_t* p3 = reinterpret_cast<const uint32_t*>(s_src + swz_idx<COLS>(r, c + 24));
-        w2[0] = p2[0]; w2[1] = p2[1]; w2[2] = p2[2]; w2[3] = p2[3];
-        w3[0] = p3[0]; w3[1] = p3[1]; w3[2] = p3[2]; w3[3] = p3[3];
+        w2[0] = p2[0];
+        w2[1] = p2[1];
+        w2[2] = p2[2];
+        w2[3] = p2[3];
+        w3[0] = p3[0];
+        w3[1] = p3[1];
+        w3[2] = p3[2];
+        w3[3] = p3[3];
     }
     float amax = 0.0f;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         float a, b;
-        bf16x2_to_f32x2(w0[i], a, b); amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(b)));
-        bf16x2_to_f32x2(w1[i], a, b); amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(b)));
-        bf16x2_to_f32x2(w2[i], a, b); amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(b)));
-        bf16x2_to_f32x2(w3[i], a, b); amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(b)));
+        bf16x2_to_f32x2(w0[i], a, b);
+        amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(b)));
+        bf16x2_to_f32x2(w1[i], a, b);
+        amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(b)));
+        bf16x2_to_f32x2(w2[i], a, b);
+        amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(b)));
+        bf16x2_to_f32x2(w3[i], a, b);
+        amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(b)));
     }
     float inv_sf;
     uint8_t sc = encode_ue8m0_rp(amax * (1.0f / 448.0f), inv_sf);
     auto pack4 = [&](const uint32_t wa[4], const uint32_t wb[4]) -> u32x4 {
         u32x4 pk;
         float a, b, c_, d_;
-        bf16x2_to_f32x2(wa[0], a, b); bf16x2_to_f32x2(wa[1], c_, d_);
+        bf16x2_to_f32x2(wa[0], a, b);
+        bf16x2_to_f32x2(wa[1], c_, d_);
         pk.x0 = (uint32_t)quant_f32x2_to_e4m3x2(a*inv_sf, b*inv_sf) | ((uint32_t)quant_f32x2_to_e4m3x2(c_*inv_sf, d_*inv_sf) << 16);
-        bf16x2_to_f32x2(wa[2], a, b); bf16x2_to_f32x2(wa[3], c_, d_);
+        bf16x2_to_f32x2(wa[2], a, b);
+        bf16x2_to_f32x2(wa[3], c_, d_);
         pk.x1 = (uint32_t)quant_f32x2_to_e4m3x2(a*inv_sf, b*inv_sf) | ((uint32_t)quant_f32x2_to_e4m3x2(c_*inv_sf, d_*inv_sf) << 16);
-        bf16x2_to_f32x2(wb[0], a, b); bf16x2_to_f32x2(wb[1], c_, d_);
+        bf16x2_to_f32x2(wb[0], a, b);
+        bf16x2_to_f32x2(wb[1], c_, d_);
         pk.x2 = (uint32_t)quant_f32x2_to_e4m3x2(a*inv_sf, b*inv_sf) | ((uint32_t)quant_f32x2_to_e4m3x2(c_*inv_sf, d_*inv_sf) << 16);
-        bf16x2_to_f32x2(wb[2], a, b); bf16x2_to_f32x2(wb[3], c_, d_);
+        bf16x2_to_f32x2(wb[2], a, b);
+        bf16x2_to_f32x2(wb[3], c_, d_);
         pk.x3 = (uint32_t)quant_f32x2_to_e4m3x2(a*inv_sf, b*inv_sf) | ((uint32_t)quant_f32x2_to_e4m3x2(c_*inv_sf, d_*inv_sf) << 16);
         return pk;
     };
@@ -59,14 +79,22 @@ __device__ __forceinline__ void dequant_e4m3_16_to_smem(
     uint32_t* p0 = reinterpret_cast<uint32_t*>(s_dst + swz_idx<COLS>(r, c));
     uint32_t* p1 = reinterpret_cast<uint32_t*>(s_dst + swz_idx<COLS>(r, c + 8));
     float a, b;
-    dequant_e4m3x2_to_f32x2((uint16_t)(pack.x0 & 0xffffu), sc, a, b); p0[0] = f32x2_to_bf16x2(a, b);
-    dequant_e4m3x2_to_f32x2((uint16_t)(pack.x0 >> 16),     sc, a, b); p0[1] = f32x2_to_bf16x2(a, b);
-    dequant_e4m3x2_to_f32x2((uint16_t)(pack.x1 & 0xffffu), sc, a, b); p0[2] = f32x2_to_bf16x2(a, b);
-    dequant_e4m3x2_to_f32x2((uint16_t)(pack.x1 >> 16),     sc, a, b); p0[3] = f32x2_to_bf16x2(a, b);
-    dequant_e4m3x2_to_f32x2((uint16_t)(pack.x2 & 0xffffu), sc, a, b); p1[0] = f32x2_to_bf16x2(a, b);
-    dequant_e4m3x2_to_f32x2((uint16_t)(pack.x2 >> 16),     sc, a, b); p1[1] = f32x2_to_bf16x2(a, b);
-    dequant_e4m3x2_to_f32x2((uint16_t)(pack.x3 & 0xffffu), sc, a, b); p1[2] = f32x2_to_bf16x2(a, b);
-    dequant_e4m3x2_to_f32x2((uint16_t)(pack.x3 >> 16),     sc, a, b); p1[3] = f32x2_to_bf16x2(a, b);
+    dequant_e4m3x2_to_f32x2((uint16_t)(pack.x0 & 0xffffu), sc, a, b);
+    p0[0] = f32x2_to_bf16x2(a, b);
+    dequant_e4m3x2_to_f32x2((uint16_t)(pack.x0 >> 16),     sc, a, b);
+    p0[1] = f32x2_to_bf16x2(a, b);
+    dequant_e4m3x2_to_f32x2((uint16_t)(pack.x1 & 0xffffu), sc, a, b);
+    p0[2] = f32x2_to_bf16x2(a, b);
+    dequant_e4m3x2_to_f32x2((uint16_t)(pack.x1 >> 16),     sc, a, b);
+    p0[3] = f32x2_to_bf16x2(a, b);
+    dequant_e4m3x2_to_f32x2((uint16_t)(pack.x2 & 0xffffu), sc, a, b);
+    p1[0] = f32x2_to_bf16x2(a, b);
+    dequant_e4m3x2_to_f32x2((uint16_t)(pack.x2 >> 16),     sc, a, b);
+    p1[1] = f32x2_to_bf16x2(a, b);
+    dequant_e4m3x2_to_f32x2((uint16_t)(pack.x3 & 0xffffu), sc, a, b);
+    p1[2] = f32x2_to_bf16x2(a, b);
+    dequant_e4m3x2_to_f32x2((uint16_t)(pack.x3 >> 16),     sc, a, b);
+    p1[3] = f32x2_to_bf16x2(a, b);
 }
 
 template <int ROWS, int COLS>
@@ -104,25 +132,37 @@ __device__ __forceinline__ void quant_bf16_smem_to_nvfp4(
         if (c < valid_cols) {
             const uint32_t* p0 = reinterpret_cast<const uint32_t*>(s_src + swz_idx<COLS>(r, c));
             const uint32_t* p1 = reinterpret_cast<const uint32_t*>(s_src + swz_idx<COLS>(r, c + 8));
-            w0[0] = p0[0]; w0[1] = p0[1]; w0[2] = p0[2]; w0[3] = p0[3];
-            w1[0] = p1[0]; w1[1] = p1[1]; w1[2] = p1[2]; w1[3] = p1[3];
+            w0[0] = p0[0];
+            w0[1] = p0[1];
+            w0[2] = p0[2];
+            w0[3] = p0[3];
+            w1[0] = p1[0];
+            w1[1] = p1[1];
+            w1[2] = p1[2];
+            w1[3] = p1[3];
         }
         float amax = 0.0f;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             float a, b_;
-            bf16x2_to_f32x2(w0[i], a, b_); amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(b_)));
-            bf16x2_to_f32x2(w1[i], a, b_); amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(b_)));
+            bf16x2_to_f32x2(w0[i], a, b_);
+            amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(b_)));
+            bf16x2_to_f32x2(w1[i], a, b_);
+            amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(b_)));
         }
         float inv_sf;
         uint8_t sc = encode_ue4m3(amax * (1.0f / 6.0f), inv_sf);
         s_dst_sc[r * N_BLK16 + b] = sc;
         auto pack8 = [&](const uint32_t wa[4]) -> uint32_t {
             float a, b_;
-            bf16x2_to_f32x2(wa[0], a, b_); uint32_t q0 = quant_f32x2_to_e2m1x2(a*inv_sf, b_*inv_sf);
-            bf16x2_to_f32x2(wa[1], a, b_); uint32_t q1 = quant_f32x2_to_e2m1x2(a*inv_sf, b_*inv_sf);
-            bf16x2_to_f32x2(wa[2], a, b_); uint32_t q2 = quant_f32x2_to_e2m1x2(a*inv_sf, b_*inv_sf);
-            bf16x2_to_f32x2(wa[3], a, b_); uint32_t q3 = quant_f32x2_to_e2m1x2(a*inv_sf, b_*inv_sf);
+            bf16x2_to_f32x2(wa[0], a, b_);
+            uint32_t q0 = quant_f32x2_to_e2m1x2(a*inv_sf, b_*inv_sf);
+            bf16x2_to_f32x2(wa[1], a, b_);
+            uint32_t q1 = quant_f32x2_to_e2m1x2(a*inv_sf, b_*inv_sf);
+            bf16x2_to_f32x2(wa[2], a, b_);
+            uint32_t q2 = quant_f32x2_to_e2m1x2(a*inv_sf, b_*inv_sf);
+            bf16x2_to_f32x2(wa[3], a, b_);
+            uint32_t q3 = quant_f32x2_to_e2m1x2(a*inv_sf, b_*inv_sf);
             return q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
         };
         uint2 out8 = make_uint2(pack8(w0), pack8(w1));
@@ -130,7 +170,7 @@ __device__ __forceinline__ void quant_bf16_smem_to_nvfp4(
     }
 }
 
-// Safe 8-BF16 load/store helpers (128-bit fast path + ultra-lean #pragma unroll 1 tail)
+ // Safe 8-BF16 load/store helpers (128-bit fast path + ultra-lean #pragma unroll 1 tail)
 __device__ __forceinline__ u32x4 load_bf16_vec8(const __nv_bfloat16* row_ptr, int c, int D) {
     if (((D & 7) == 0) && (((uintptr_t)row_ptr & 15u) == 0u)) {
         return ld_global_128_ef(row_ptr + c);
@@ -156,7 +196,10 @@ __device__ __forceinline__ void load_bf16_vec8_to_smem(
     if (((D & 7) == 0) && (((uintptr_t)row_ptr & 15u) == 0u)) {
         u32x4 pack = ld_global_128_ef(row_ptr + c);
         uint32_t* dp = reinterpret_cast<uint32_t*>(dst_smem);
-        dp[0] = pack.x0; dp[1] = pack.x1; dp[2] = pack.x2; dp[3] = pack.x3;
+        dp[0] = pack.x0;
+        dp[1] = pack.x1;
+        dp[2] = pack.x2;
+        dp[3] = pack.x3;
     } else {
         #pragma unroll 1
         for (int i = 0; i < 8; ++i) {
@@ -265,9 +308,15 @@ __device__ __forceinline__ void load_state_ckpt(
                 uint32_t* dp = reinterpret_cast<uint32_t*>(s_S + swz_idx<BV>(k, vc));
                 if (k < D_k && v_off + vc < D_v) {
                     u32x4 pack = ld_global_128_ef(src_bf + (int64_t)k * D_v + v_off + vc);
-                    dp[0] = pack.x0; dp[1] = pack.x1; dp[2] = pack.x2; dp[3] = pack.x3;
+                    dp[0] = pack.x0;
+                    dp[1] = pack.x1;
+                    dp[2] = pack.x2;
+                    dp[3] = pack.x3;
                 } else {
-                    dp[0] = 0; dp[1] = 0; dp[2] = 0; dp[3] = 0;
+                    dp[0] = 0;
+                    dp[1] = 0;
+                    dp[2] = 0;
+                    dp[3] = 0;
                 }
             }
         } else {
@@ -280,7 +329,10 @@ __device__ __forceinline__ void load_state_ckpt(
                     load_bf16_vec8_to_smem(dst_s, src_bf + (int64_t)k * D_v, v_off + vc, D_v);
                 } else {
                     uint32_t* dp = reinterpret_cast<uint32_t*>(dst_s);
-                    dp[0] = 0; dp[1] = 0; dp[2] = 0; dp[3] = 0;
+                    dp[0] = 0;
+                    dp[1] = 0;
+                    dp[2] = 0;
+                    dp[3] = 0;
                 }
             }
         }
@@ -300,8 +352,14 @@ __device__ __forceinline__ void load_state_ckpt(
             } else {
                 uint32_t* p0 = reinterpret_cast<uint32_t*>(s_S + swz_idx<BV>(k, vc));
                 uint32_t* p1 = reinterpret_cast<uint32_t*>(s_S + swz_idx<BV>(k, vc + 8));
-                p0[0]=0; p0[1]=0; p0[2]=0; p0[3]=0;
-                p1[0]=0; p1[1]=0; p1[2]=0; p1[3]=0;
+                p0[0]=0;
+                p0[1]=0;
+                p0[2]=0;
+                p0[3]=0;
+                p1[0]=0;
+                p1[1]=0;
+                p1[2]=0;
+                p1[3]=0;
             }
         }
     }

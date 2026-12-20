@@ -1,5 +1,5 @@
 #pragma once
-// Shared SM121A Q/K L2Norm & rstd tile loaders and chunk gate/beta cumsum loaders.
+ // Shared SM121A Q/K L2Norm & rstd tile loaders and chunk gate/beta cumsum loaders.
 
 #include "linear_attn/common/la_quant_tiles.cuh"
 
@@ -37,10 +37,14 @@ __device__ __forceinline__ void load_qk_l2norm_smem(
                         regs[i] = p;
                         if (do_l2norm) {
                             float f0, f1;
-                            bf16x2_to_f32x2(p.x0, f0, f1); sq = __fmaf_rn(f0, f0, __fmaf_rn(f1, f1, sq));
-                            bf16x2_to_f32x2(p.x1, f0, f1); sq = __fmaf_rn(f0, f0, __fmaf_rn(f1, f1, sq));
-                            bf16x2_to_f32x2(p.x2, f0, f1); sq = __fmaf_rn(f0, f0, __fmaf_rn(f1, f1, sq));
-                            bf16x2_to_f32x2(p.x3, f0, f1); sq = __fmaf_rn(f0, f0, __fmaf_rn(f1, f1, sq));
+                            bf16x2_to_f32x2(p.x0, f0, f1);
+                            sq = __fmaf_rn(f0, f0, __fmaf_rn(f1, f1, sq));
+                            bf16x2_to_f32x2(p.x1, f0, f1);
+                            sq = __fmaf_rn(f0, f0, __fmaf_rn(f1, f1, sq));
+                            bf16x2_to_f32x2(p.x2, f0, f1);
+                            sq = __fmaf_rn(f0, f0, __fmaf_rn(f1, f1, sq));
+                            bf16x2_to_f32x2(p.x3, f0, f1);
+                            sq = __fmaf_rn(f0, f0, __fmaf_rn(f1, f1, sq));
                         }
                     } else {
                         regs[i] = {0, 0, 0, 0};
@@ -55,10 +59,14 @@ __device__ __forceinline__ void load_qk_l2norm_smem(
                         regs[i] = p;
                         if (do_l2norm) {
                             float f0, f1;
-                            bf16x2_to_f32x2(p.x0, f0, f1); sq = __fmaf_rn(f0, f0, __fmaf_rn(f1, f1, sq));
-                            bf16x2_to_f32x2(p.x1, f0, f1); sq = __fmaf_rn(f0, f0, __fmaf_rn(f1, f1, sq));
-                            bf16x2_to_f32x2(p.x2, f0, f1); sq = __fmaf_rn(f0, f0, __fmaf_rn(f1, f1, sq));
-                            bf16x2_to_f32x2(p.x3, f0, f1); sq = __fmaf_rn(f0, f0, __fmaf_rn(f1, f1, sq));
+                            bf16x2_to_f32x2(p.x0, f0, f1);
+                            sq = __fmaf_rn(f0, f0, __fmaf_rn(f1, f1, sq));
+                            bf16x2_to_f32x2(p.x1, f0, f1);
+                            sq = __fmaf_rn(f0, f0, __fmaf_rn(f1, f1, sq));
+                            bf16x2_to_f32x2(p.x2, f0, f1);
+                            sq = __fmaf_rn(f0, f0, __fmaf_rn(f1, f1, sq));
+                            bf16x2_to_f32x2(p.x3, f0, f1);
+                            sq = __fmaf_rn(f0, f0, __fmaf_rn(f1, f1, sq));
                         }
                     } else {
                         regs[i] = {0, 0, 0, 0};
@@ -84,12 +92,19 @@ __device__ __forceinline__ void load_qk_l2norm_smem(
             uint32_t* dp = reinterpret_cast<uint32_t*>(s_dst + swz_idx<DK_MAX>(r, c));
             if (r < c_len && sc != 1.0f && c < D_k) {
                 float a, b;
-                bf16x2_to_f32x2(regs[i].x0, a, b); dp[0] = f32x2_to_bf16x2(a * sc, b * sc);
-                bf16x2_to_f32x2(regs[i].x1, a, b); dp[1] = f32x2_to_bf16x2(a * sc, b * sc);
-                bf16x2_to_f32x2(regs[i].x2, a, b); dp[2] = f32x2_to_bf16x2(a * sc, b * sc);
-                bf16x2_to_f32x2(regs[i].x3, a, b); dp[3] = f32x2_to_bf16x2(a * sc, b * sc);
+                bf16x2_to_f32x2(regs[i].x0, a, b);
+                dp[0] = f32x2_to_bf16x2(a * sc, b * sc);
+                bf16x2_to_f32x2(regs[i].x1, a, b);
+                dp[1] = f32x2_to_bf16x2(a * sc, b * sc);
+                bf16x2_to_f32x2(regs[i].x2, a, b);
+                dp[2] = f32x2_to_bf16x2(a * sc, b * sc);
+                bf16x2_to_f32x2(regs[i].x3, a, b);
+                dp[3] = f32x2_to_bf16x2(a * sc, b * sc);
             } else {
-                dp[0] = regs[i].x0; dp[1] = regs[i].x1; dp[2] = regs[i].x2; dp[3] = regs[i].x3;
+                dp[0] = regs[i].x0;
+                dp[1] = regs[i].x1;
+                dp[2] = regs[i].x2;
+                dp[3] = regs[i].x3;
             }
         }
     }
@@ -120,13 +135,20 @@ __device__ __forceinline__ void load_qk_rstd_smem(
                 else if (g_fuse_mode == 2) sc *= fast_ex2_f32(s_G_scalar[last_r] - s_G_scalar[r]);
                 if (sc != 1.0f) {
                     float a, b;
-                    bf16x2_to_f32x2(dp[0], a, b); dp[0] = f32x2_to_bf16x2(a * sc, b * sc);
-                    bf16x2_to_f32x2(dp[1], a, b); dp[1] = f32x2_to_bf16x2(a * sc, b * sc);
-                    bf16x2_to_f32x2(dp[2], a, b); dp[2] = f32x2_to_bf16x2(a * sc, b * sc);
-                    bf16x2_to_f32x2(dp[3], a, b); dp[3] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(dp[0], a, b);
+                    dp[0] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(dp[1], a, b);
+                    dp[1] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(dp[2], a, b);
+                    dp[2] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(dp[3], a, b);
+                    dp[3] = f32x2_to_bf16x2(a * sc, b * sc);
                 }
             } else {
-                dp[0] = 0; dp[1] = 0; dp[2] = 0; dp[3] = 0;
+                dp[0] = 0;
+                dp[1] = 0;
+                dp[2] = 0;
+                dp[3] = 0;
             }
         }
         return;
@@ -143,15 +165,25 @@ __device__ __forceinline__ void load_qk_rstd_smem(
                 else if (g_fuse_mode == 2) sc *= fast_ex2_f32(s_G_scalar[last_r] - s_G_scalar[r]);
                 if (sc != 1.0f) {
                     float a, b;
-                    bf16x2_to_f32x2(p.x0, a, b); dp[0] = f32x2_to_bf16x2(a * sc, b * sc);
-                    bf16x2_to_f32x2(p.x1, a, b); dp[1] = f32x2_to_bf16x2(a * sc, b * sc);
-                    bf16x2_to_f32x2(p.x2, a, b); dp[2] = f32x2_to_bf16x2(a * sc, b * sc);
-                    bf16x2_to_f32x2(p.x3, a, b); dp[3] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(p.x0, a, b);
+                    dp[0] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(p.x1, a, b);
+                    dp[1] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(p.x2, a, b);
+                    dp[2] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(p.x3, a, b);
+                    dp[3] = f32x2_to_bf16x2(a * sc, b * sc);
                 } else {
-                    dp[0] = p.x0; dp[1] = p.x1; dp[2] = p.x2; dp[3] = p.x3;
+                    dp[0] = p.x0;
+                    dp[1] = p.x1;
+                    dp[2] = p.x2;
+                    dp[3] = p.x3;
                 }
             } else {
-                dp[0] = 0; dp[1] = 0; dp[2] = 0; dp[3] = 0;
+                dp[0] = 0;
+                dp[1] = 0;
+                dp[2] = 0;
+                dp[3] = 0;
             }
         }
     } else {
@@ -168,13 +200,20 @@ __device__ __forceinline__ void load_qk_rstd_smem(
                 else if (g_fuse_mode == 2) sc *= fast_ex2_f32(s_G_scalar[last_r] - s_G_scalar[r]);
                 if (sc != 1.0f) {
                     float a, b;
-                    bf16x2_to_f32x2(dp[0], a, b); dp[0] = f32x2_to_bf16x2(a * sc, b * sc);
-                    bf16x2_to_f32x2(dp[1], a, b); dp[1] = f32x2_to_bf16x2(a * sc, b * sc);
-                    bf16x2_to_f32x2(dp[2], a, b); dp[2] = f32x2_to_bf16x2(a * sc, b * sc);
-                    bf16x2_to_f32x2(dp[3], a, b); dp[3] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(dp[0], a, b);
+                    dp[0] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(dp[1], a, b);
+                    dp[1] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(dp[2], a, b);
+                    dp[2] = f32x2_to_bf16x2(a * sc, b * sc);
+                    bf16x2_to_f32x2(dp[3], a, b);
+                    dp[3] = f32x2_to_bf16x2(a * sc, b * sc);
                 }
             } else {
-                dp[0] = 0; dp[1] = 0; dp[2] = 0; dp[3] = 0;
+                dp[0] = 0;
+                dp[1] = 0;
+                dp[2] = 0;
+                dp[3] = 0;
             }
         }
     }
@@ -257,8 +296,10 @@ __device__ __forceinline__ void load_gate_beta_chunk(
                     const float* gf = reinterpret_cast<const float*>(g_in);
                     if (((D_k & 3) == 0) && (((uintptr_t)gf & 15u) == 0u)) {
                         u32x4 gp = ld_global_128_ef(gf + g_off);
-                        g0 = __uint_as_float(gp.x0); g1 = __uint_as_float(gp.x1);
-                        g2 = __uint_as_float(gp.x2); g3 = __uint_as_float(gp.x3);
+                        g0 = __uint_as_float(gp.x0);
+                        g1 = __uint_as_float(gp.x1);
+                        g2 = __uint_as_float(gp.x2);
+                        g3 = __uint_as_float(gp.x3);
                     } else {
                         g0 = gf[g_off];
                         g1 = (c + 1 < D_k) ? gf[g_off + 1] : 0.0f;
@@ -271,8 +312,10 @@ __device__ __forceinline__ void load_gate_beta_chunk(
                     if (dt_bias != nullptr) {
                         if (((D_k & 3) == 0) && (((uintptr_t)dt_bias & 15u) == 0u)) {
                             u32x4 bp = ld_global_128_ef(dt_bias + (int64_t)h_v * D_k + c);
-                            b0 = __uint_as_float(bp.x0); b1 = __uint_as_float(bp.x1);
-                            b2 = __uint_as_float(bp.x2); b3 = __uint_as_float(bp.x3);
+                            b0 = __uint_as_float(bp.x0);
+                            b1 = __uint_as_float(bp.x1);
+                            b2 = __uint_as_float(bp.x2);
+                            b3 = __uint_as_float(bp.x3);
                         } else {
                             b0 = dt_bias[(int64_t)h_v * D_k + c];
                             b1 = (c + 1 < D_k) ? dt_bias[(int64_t)h_v * D_k + c + 1] : 0.0f;
@@ -285,10 +328,16 @@ __device__ __forceinline__ void load_gate_beta_chunk(
                     g2 = a * safe_softplus_f32(g2 + b2);
                     g3 = a * safe_softplus_f32(g3 + b3);
                 }
-                g0 *= LOG2E_F; g1 *= LOG2E_F; g2 *= LOG2E_F; g3 *= LOG2E_F;
+                g0 *= LOG2E_F;
+                g1 *= LOG2E_F;
+                g2 *= LOG2E_F;
+                g3 *= LOG2E_F;
             }
             float* dp = s_G + kda_g_idx<DK_MAX>(r, c);
-            dp[0] = g0; dp[1] = g1; dp[2] = g2; dp[3] = g3;
+            dp[0] = g0;
+            dp[1] = g1;
+            dp[2] = g2;
+            dp[3] = g3;
         }
         __syncthreads();
         for (int d = tid; d < DK_MAX; d += blockDim.x) {

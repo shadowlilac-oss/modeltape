@@ -100,14 +100,16 @@ function layoutScopeChildren(scopeId, ctx) {
 
     visibleNodesForScope(scope, ctx).forEach((nd) => {
       const out0 = nd.outputs?.[0];
-      const shapeTxt = out0 ? `${out0.dtype}[${out0.shape.join(',')}]` : nd.op;
+      const shapeTxt = out0 ? `${out0.elided ? 'elided→qcache ' : ''}${out0.dtype}[${out0.shape.join(',')}]` : nd.op;
+      const topFusion = nd.fusions?.[0]?.tag || '';
+      const extraW = topFusion ? Math.min(96, topFusion.length * 6.2 + 18) : 0;
       items.push({
         id: nd.uid,
         type: 'op',
         label: nd.label,
         sub: shapeTxt,
-        w: Math.max(176, Math.min(248, Math.max(nd.label.length, shapeTxt.length) * 6.8 + 44)),
-        h: 48,
+        w: Math.max(186, Math.min(296, Math.max(nd.label.length * 6.6 + extraW + 24, shapeTxt.length * 6.5 + 48))),
+        h: topFusion ? 54 : 48,
         data: nd,
       });
     });
@@ -244,10 +246,16 @@ export function computeAbsoluteLayout(ctx) {
         nbytes: e.nbytes || 0,
         count: 1,
         is_backward: e.is_backward,
+        edge_kind: e.edge_kind || 'dram',
+        transport: e.transport || e.dtype || '',
       });
     } else {
       const ex = edgeMap.get(key);
       ex.count += 1;
+      if (e.edge_kind === 'qcache' || e.edge_kind === 'inplace') {
+        ex.edge_kind = e.edge_kind;
+        ex.transport = e.transport || ex.transport;
+      }
       if ((e.nbytes || 0) > ex.nbytes) {
         ex.nbytes = e.nbytes;
         ex.label = e.label;

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from modeltape.ir.graph import IRGraph, Node, Value, numel
 from modeltape.ir.ops import VIEW_OPS, OpKind
-from modeltape.ir.passes.quant_share import _resolve_gemm_prec
+from modeltape.ir.passes.quant_share import (
+    _replace_val_in_graph as _replace_val,
+    _resolve_gemm_prec,
+)
 
 
 def _bwd_gemm_supports_accum(nd: Node, diff_idx: int) -> bool:
@@ -20,21 +23,6 @@ def _bwd_gemm_supports_accum(nd: Node, diff_idx: int) -> bool:
     if diff_idx == 0 and prec == "nvfp4_adaptive" and bool(nd.attrs.get("adaptive_bwd", False)):
         return False
     return True
-
-
-def _replace_val(graph: IRGraph, old_id: int, new_val: Value, skip_id: int) -> None:
-    for nd in graph.nodes:
-        if nd.id == skip_id:
-            continue
-        if any(v.id == old_id for v in nd.inputs):
-            nd.inputs = tuple(new_val if v.id == old_id else v for v in nd.inputs)
-    graph.outputs = [new_val if v.id == old_id else v for v in graph.outputs]
-    for k, v in list(graph.param_grads.items()):
-        if v.id == old_id:
-            graph.param_grads[k] = new_val
-    for k, v in list(graph.input_grads.items()):
-        if v.id == old_id:
-            graph.input_grads[k] = new_val
 
 
 def fuse_bwd_gemm_accum(graph: IRGraph) -> IRGraph:
@@ -93,7 +81,7 @@ def fuse_bwd_gemm_accum(graph: IRGraph) -> IRGraph:
             else:
                 prev_val, prev_prod, g_val, gnd = b, pb, a, pa
 
-            if prev_prod.op in VIEW_OPS or gnd.op not in (OpKind.BWD_GEMM, OpKind.BWD_DCA_MIX):
+            if prev_prod.op in VIEW_OPS or gnd.op not in (OpKind.BWD_GEMM, OpKind.BWD_DCA_MIX, OpKind.BWD_EMBED):
                 continue
             diff_indices = [int(k) for k in gnd.attrs.get("diff_indices", ())]
             out_idx = next((i for i, o in enumerate(gnd.outputs) if o.id == g_val.id), -1)
@@ -112,6 +100,22 @@ def fuse_bwd_gemm_accum(graph: IRGraph) -> IRGraph:
                 in_idx = len(gnd.inputs)
                 gnd.inputs = gnd.inputs + (prev_val,)
                 gnd.attrs[attr_key] = in_idx
+            elif gnd.op == OpKind.BWD_EMBED:
+                n_dy = int(gnd.attrs.get("n_out_grads", 1))
+                if diff_idx != 1 or "_embed_accum_in_idx" in gnd.attrs or len(gnd.inputs) <= n_dy + 1:
+                    continue
+                tok_v, w_v = gnd.inputs[n_dy], gnd.inputs[n_dy + 1]
+                T_em = numel(tok_v.shape)
+                V_em = w_v.shape[0] if w_v.shape else 0
+                if not (0 < T_em < V_em):
+                    continue
+                in_idx = len(gnd.inputs)
+                gnd.inputs = gnd.inputs + (prev_val,)
+                gnd.attrs["_embed_accum_in_idx"] = in_idx
+                # Track companion BWD_EMBED on prev_prod so sparse-zeroing (e.g. HiRE CE) can zero its prev rows too!
+                comps = list(prev_prod.attrs.get("_embed_accum_companions", ()))
+                comps.append((gnd.id, T_em))
+                prev_prod.attrs["_embed_accum_companions"] = comps
             else:
                 # BWD_DCA_MIX: fold GRAD_ACCUM into dH[k] (0 <= diff_idx < K) via bit-0 accum flag
                 n_in = int(gnd.attrs.get("n_fwd_ins", 0))

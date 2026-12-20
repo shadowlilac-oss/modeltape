@@ -3,6 +3,7 @@
 // and Hardware Cluster Launch Control (CLC / UGETNEXTWORKID.SELFCAST) primitives.
 
 #include <stdint.h>
+#include "common/ptx/cluster/cluster_clc.cuh"
 
 struct __align__(64) PtxTensorMap {
     uint64_t opaque[16];
@@ -55,6 +56,70 @@ __device__ __forceinline__ void ptx_tma_store_2d_hint(
     );
 }
 
+// Hardware 2D TMA Atomic Reduce-Add (UTMAREDG.2D.ADD): requires typed TensorMap (e.g. BF16/F32).
+__device__ __forceinline__ void ptx_tma_reduce_2d_add_hint(
+    const void* tmap_ptr, int32_t c0, int32_t c1, uint32_t smem_src, uint64_t l2_policy
+) {
+    asm volatile(
+        "cp.reduce.async.bulk.tensor.2d.global.shared::cta.add.tile.bulk_group.L2::cache_hint "
+        "[%0, {%1, %2}], [%3], %4;\n"
+        :: "l"(tmap_ptr), "r"(c0), "r"(c1), "r"(smem_src), "l"(l2_policy)
+        : "memory"
+    );
+}
+
+// Hardware 2D TMA 4-Row Gather (UTMALDG.2D.GATHER4, SM121A native with .shared::cta).
+__device__ __forceinline__ void ptx_tma_gather4_2d_hint(
+    uint32_t smem_dst, const void* tmap_ptr,
+    int32_t col, int32_t r0, int32_t r1, int32_t r2, int32_t r3,
+    uint32_t mbar_s, uint64_t l2_policy
+) {
+    asm volatile(
+        "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes.L2::cache_hint "
+        "[%0], [%1, {%2, %3, %4, %5, %6}], [%7], %8;\n"
+        :: "r"(smem_dst), "l"(tmap_ptr), "r"(col), "r"(r0), "r"(r1), "r"(r2), "r"(r3), "r"(mbar_s), "l"(l2_policy)
+        : "memory"
+    );
+}
+
+// ----------------------------------------------------------------------------
+// 3D TMA Tensor Load/Store/Reduce (UTMALDG.3D / UTMASTG.3D / UTMAREDG.3D.ADD)
+// ----------------------------------------------------------------------------
+
+__device__ __forceinline__ void ptx_tma_load_3d_hint(
+    uint32_t smem_dst, const void* tmap_ptr, int32_t c0, int32_t c1, int32_t c2,
+    uint32_t mbar_s, uint64_t l2_policy
+) {
+    asm volatile(
+        "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+        "[%0], [%1, {%2, %3, %4}], [%5], %6;\n"
+        :: "r"(smem_dst), "l"(tmap_ptr), "r"(c0), "r"(c1), "r"(c2), "r"(mbar_s), "l"(l2_policy)
+        : "memory"
+    );
+}
+
+__device__ __forceinline__ void ptx_tma_store_3d_hint(
+    const void* tmap_ptr, int32_t c0, int32_t c1, int32_t c2, uint32_t smem_src, uint64_t l2_policy
+) {
+    asm volatile(
+        "cp.async.bulk.tensor.3d.global.shared::cta.tile.bulk_group.L2::cache_hint "
+        "[%0, {%1, %2, %3}], [%4], %5;\n"
+        :: "l"(tmap_ptr), "r"(c0), "r"(c1), "r"(c2), "r"(smem_src), "l"(l2_policy)
+        : "memory"
+    );
+}
+
+__device__ __forceinline__ void ptx_tma_reduce_3d_add_hint(
+    const void* tmap_ptr, int32_t c0, int32_t c1, int32_t c2, uint32_t smem_src, uint64_t l2_policy
+) {
+    asm volatile(
+        "cp.reduce.async.bulk.tensor.3d.global.shared::cta.add.tile.bulk_group.L2::cache_hint "
+        "[%0, {%1, %2, %3}], [%4], %5;\n"
+        :: "l"(tmap_ptr), "r"(c0), "r"(c1), "r"(c2), "r"(smem_src), "l"(l2_policy)
+        : "memory"
+    );
+}
+
 __device__ __forceinline__ void ptx_tma_bulk_commit() {
     asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
 }
@@ -62,6 +127,11 @@ __device__ __forceinline__ void ptx_tma_bulk_commit() {
 template <int N_WAIT>
 __device__ __forceinline__ void ptx_tma_bulk_wait_read() {
     asm volatile("cp.async.bulk.wait_group.read %0;\n" :: "n"(N_WAIT) : "memory");
+}
+
+template <int N_WAIT>
+__device__ __forceinline__ void ptx_tma_bulk_wait_async() {
+    asm volatile("cp.async.bulk.wait_group.sync_restrict::proxy::async %0;\n" :: "n"(N_WAIT) : "memory");
 }
 
 __device__ __forceinline__ void ptx_cp_async_bulk_g2s_oob_hint(

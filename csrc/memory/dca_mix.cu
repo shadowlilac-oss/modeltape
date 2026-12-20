@@ -1,10 +1,10 @@
-// SM121A (Blackwell GB10) DeepCrossAttention (DCA / GRN-v3, arXiv:2502.06785).
-// Persistent single-pass 256-bit LDG/STG.256 multi-head depth mixing (reads each H_k ONCE across M heads!):
-//   z_{t,m,k}   = <w_m, H_k[t]>
-//   a_{t,m,k,d} = b_{m,k[,d]} + ReLU(z_{t,m,k})   (scalar b: [M, K] or per-channel b: [M, K, D])
-//   Y_m[t, d]   = sum_{k=0..K-1} a_{t,m,k,d} * H_k[t, d]
-// Persistent SMEM-reduced backward with bit-0 in-place dH accumulation + 100%-coalesced float4
-// transposed L2-resident dB_part reduction for per-channel b. Strict 0B register spills across all 6 kernels.
+ // SM121A (Blackwell GB10) DeepCrossAttention (DCA / GRN-v3, arXiv:2502.06785).
+ // Persistent single-pass 256-bit LDG/STG.256 multi-head depth mixing (reads each H_k ONCE across M heads!):
+ //   z_{t,m,k}   = <w_m, H_k[t]>
+ //   a_{t,m,k,d} = b_{m,k[,d]} + ReLU(z_{t,m,k})   (scalar b: [M, K] or per-channel b: [M, K, D])
+ //   Y_m[t, d]   = sum_{k=0..K-1} a_{t,m,k,d} * H_k[t, d]
+ // Persistent SMEM-reduced backward with bit-0 in-place dH accumulation + 100%-coalesced float4
+ // transposed L2-resident dB_part reduction for per-channel b. Strict 0B register spills across all 6 kernels.
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include "common/ptx/ptx_math.cuh"
@@ -12,17 +12,17 @@
 #include "common/ptx/ptx_quant.cuh"
 #include "common/reduce.cuh"
 
-// ----------------------------------------------------------------------------
-// 1. Persistent Single-Pass Multi-Head Forward Fast Path (M in {1, 3}, D <= 4096, D % 16 == 0)
-//    Grid = (min(T, 192), 1, 1), Block = (256, 1, 1) -> loads W into SMEM ONCE per CTA!
-// ----------------------------------------------------------------------------
+ // ----------------------------------------------------------------------------
+ // 1. Persistent Single-Pass Multi-Head Forward Fast Path (M in {1, 3}, D <= 4096, D % 16 == 0)
+ //    Grid = (min(T, 192), 1, 1), Block = (256, 1, 1) -> loads W into SMEM ONCE per CTA!
+ // ----------------------------------------------------------------------------
 template <int M_FAST>
 __device__ __forceinline__ void dca_mix_fwd_fast_impl(
-    const uint64_t* __restrict__ H_ptrs,   // [K] const __nv_bfloat16*
-    const uint64_t* __restrict__ W_ptrs,   // [M_FAST] const __nv_bfloat16* (each [D])
-    const uint64_t* __restrict__ B_ptrs,   // [M_FAST] const __nv_bfloat16* (each [K] or [K, D])
-    const uint64_t* __restrict__ Y_ptrs,   // [M_FAST] __nv_bfloat16* (each [T, D])
-    float* __restrict__ z_out,             // [T, M_FAST, K] f32 (nullable)
+    const uint64_t* __restrict__ H_ptrs, // [K] const __nv_bfloat16*
+    const uint64_t* __restrict__ W_ptrs, // [M_FAST] const __nv_bfloat16* (each [D])
+    const uint64_t* __restrict__ B_ptrs, // [M_FAST] const __nv_bfloat16* (each [K] or [K, D])
+    const uint64_t* __restrict__ Y_ptrs, // [M_FAST] __nv_bfloat16* (each [T, D])
+    float* __restrict__ z_out, // [T, M_FAST, K] f32 (nullable)
     int T, int K, int D, int b_per_channel
 ) {
     int tid = threadIdx.x;
@@ -31,7 +31,7 @@ __device__ __forceinline__ void dca_mix_fwd_fast_impl(
     int n_blk = D >> 4;
     int d0 = tid * 16;
 
-    // Cache w[m][d0..d0+15] ONCE per persistent CTA (0 bank conflicts, amortized over T/gridDim.x tokens).
+     // Cache w[m][d0..d0+15] ONCE per persistent CTA (0 bank conflicts, amortized over T/gridDim.x tokens).
     __shared__ __align__(16) uint32_t s_w[M_FAST][256 * 8];
     __shared__ float s_dot[M_FAST][8];
     __shared__ float s_a[M_FAST];
@@ -42,8 +42,14 @@ __device__ __forceinline__ void dca_mix_fwd_fast_impl(
             const __nv_bfloat16* wm = reinterpret_cast<const __nv_bfloat16*>(W_ptrs[m]);
             u32x8 wp = ld_global_256_safe(wm + d0);
             uint32_t* dst = &s_w[m][tid * 8];
-            dst[0] = wp.x0; dst[1] = wp.x1; dst[2] = wp.x2; dst[3] = wp.x3;
-            dst[4] = wp.x4; dst[5] = wp.x5; dst[6] = wp.x6; dst[7] = wp.x7;
+            dst[0] = wp.x0;
+            dst[1] = wp.x1;
+            dst[2] = wp.x2;
+            dst[3] = wp.x3;
+            dst[4] = wp.x4;
+            dst[5] = wp.x5;
+            dst[6] = wp.x6;
+            dst[7] = wp.x7;
         }
     }
     __syncthreads();
@@ -152,10 +158,10 @@ extern "C" __global__ void mt_dca_mix_fwd_m3(
     dca_mix_fwd_fast_impl<3>(H_ptrs, W_ptrs, B_ptrs, Y_ptrs, z_out, T, K, D, b_per_channel);
 }
 
-// ----------------------------------------------------------------------------
-// 2. General Forward Path (Arbitrary M, K, D including D > 4096 or odd D)
-//    Grid = (T, M, 1), Block = (256, 1, 1), smem_bytes = K * sizeof(float)
-// ----------------------------------------------------------------------------
+ // ----------------------------------------------------------------------------
+ // 2. General Forward Path (Arbitrary M, K, D including D > 4096 or odd D)
+ //    Grid = (T, M, 1), Block = (256, 1, 1), smem_bytes = K * sizeof(float)
+ // ----------------------------------------------------------------------------
 extern "C" __global__ void mt_dca_mix_fwd_general(
     const uint64_t* __restrict__ H_ptrs,
     const uint64_t* __restrict__ W_ptrs,
@@ -231,24 +237,24 @@ extern "C" __global__ void mt_dca_mix_fwd_general(
     }
 }
 
-// ----------------------------------------------------------------------------
-// 3. Single-Pass Persistent Multi-Head Backward Fast Path (M in {1, 3}, D <= 4096, D % 16 == 0)
-//    b_per_channel=0: Grid=(min(T,128),1,1), smem = M*(D+K)*4
-//    b_per_channel=1:
-//      - If dB_part == nullptr: s_db lives in SMEM (smem = M*(D + K*D)*4 <= 48KB, 0 global dB traffic!)
-//      - Else: 100%-coalesced float4 transposed L2-resident dB_part4[cta, m, k, q=0..3, tid=0..n_blk-1]
-// ----------------------------------------------------------------------------
+ // ----------------------------------------------------------------------------
+ // 3. Single-Pass Persistent Multi-Head Backward Fast Path (M in {1, 3}, D <= 4096, D % 16 == 0)
+ //    b_per_channel=0: Grid=(min(T,128),1,1), smem = M*(D+K)*4
+ //    b_per_channel=1:
+ //      - If dB_part == nullptr: s_db lives in SMEM (smem = M*(D + K*D)*4 <= 48KB, 0 global dB traffic!)
+ //      - Else: 100%-coalesced float4 transposed L2-resident dB_part4[cta, m, k, q=0..3, tid=0..n_blk-1]
+ // ----------------------------------------------------------------------------
 template <int M_FAST>
 __device__ __forceinline__ void dca_mix_bwd_fast_impl(
-    const uint64_t* __restrict__ dY_ptrs,  // [M_FAST] const __nv_bfloat16* (each [T, D])
-    const uint64_t* __restrict__ H_ptrs,   // [K] const __nv_bfloat16* (each [T, D])
-    const uint64_t* __restrict__ W_ptrs,   // [M_FAST] const __nv_bfloat16* (each [D])
-    const uint64_t* __restrict__ B_ptrs,   // [M_FAST] const __nv_bfloat16* (each [K] or [K, D])
-    const float* __restrict__ z_in,        // [T, M_FAST, K] f32
-    const uint64_t* __restrict__ dH_ptrs,  // [K] __nv_bfloat16* (bit-0=1 => accumulate in-place)
-    float* __restrict__ dW_f32,            // [M_FAST, D] f32 (zeroed)
-    float* __restrict__ dB_f32,            // [M_FAST, K] or [M_FAST, K, D] f32 (zeroed)
-    float* __restrict__ dB_part,           // [gridDim.x, M_FAST, K, 4, n_blk] float4 (nullable)
+    const uint64_t* __restrict__ dY_ptrs, // [M_FAST] const __nv_bfloat16* (each [T, D])
+    const uint64_t* __restrict__ H_ptrs, // [K] const __nv_bfloat16* (each [T, D])
+    const uint64_t* __restrict__ W_ptrs, // [M_FAST] const __nv_bfloat16* (each [D])
+    const uint64_t* __restrict__ B_ptrs, // [M_FAST] const __nv_bfloat16* (each [K] or [K, D])
+    const float* __restrict__ z_in, // [T, M_FAST, K] f32
+    const uint64_t* __restrict__ dH_ptrs, // [K] __nv_bfloat16* (bit-0=1 => accumulate in-place)
+    float* __restrict__ dW_f32, // [M_FAST, D] f32 (zeroed)
+    float* __restrict__ dB_f32, // [M_FAST, K] or [M_FAST, K, D] f32 (zeroed)
+    float* __restrict__ dB_part, // [gridDim.x, M_FAST, K, 4, n_blk] float4 (nullable)
     int T, int K, int D, int b_per_channel
 ) {
     extern __shared__ float s_dyn[];
@@ -320,7 +326,10 @@ __device__ __forceinline__ void dca_mix_bwd_fast_impl(
                             float p3 = y3 * hv[4 * q + 3];
                             gm += (p0 + p1) + (p2 + p3);
                             float4 cur = db_mk4[static_cast<int64_t>(q) * n_blk + tid];
-                            cur.x += p0; cur.y += p1; cur.z += p2; cur.w += p3;
+                            cur.x += p0;
+                            cur.y += p1;
+                            cur.z += p2;
+                            cur.w += p3;
                             db_mk4[static_cast<int64_t>(q) * n_blk + tid] = cur;
                         }
                     } else if (use_smem_db_ch) {
@@ -477,10 +486,10 @@ extern "C" __global__ void mt_dca_mix_bwd_m3(
     dca_mix_bwd_fast_impl<3>(dY_ptrs, H_ptrs, W_ptrs, B_ptrs, z_in, dH_ptrs, dW_f32, dB_f32, dB_part, T, K, D, b_per_channel);
 }
 
-// ----------------------------------------------------------------------------
-// 4. General Backward Path (Arbitrary M, K, D including D > 4096 or odd D)
-//    Grid = (T, 1, 1), Block = (256, 1, 1), smem_bytes = 2 * M * sizeof(float)
-// ----------------------------------------------------------------------------
+ // ----------------------------------------------------------------------------
+ // 4. General Backward Path (Arbitrary M, K, D including D > 4096 or odd D)
+ //    Grid = (T, 1, 1), Block = (256, 1, 1), smem_bytes = 2 * M * sizeof(float)
+ // ----------------------------------------------------------------------------
 extern "C" __global__ void mt_dca_mix_bwd_general(
     const uint64_t* __restrict__ dY_ptrs,
     const uint64_t* __restrict__ H_ptrs,

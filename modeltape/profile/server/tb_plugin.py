@@ -14,6 +14,7 @@ from modeltape.profile.server.store import (
     PROFILE_FILENAME,
     ProfileStore,
     build_overview_response,
+    build_precision_hw_response,
     build_trace_response,
 )
 
@@ -42,7 +43,7 @@ PLUGIN_VERSION = "0.1.0"
 STATIC_DIR = Path(__file__).resolve().parents[1] / "static"
 
 API_ENDPOINTS: tuple[str, ...] = (
-    "version", "runs", "run", "overview", "op_profile",
+    "version", "runs", "run", "overview", "precision_hw", "op_profile",
     "roofline", "trace", "memory", "graph", "input_pipeline",
 )
 
@@ -194,6 +195,7 @@ class ModelTapeXProfPlugin(_TBPluginBase):
         handlers: dict[str, Callable[[], Any]] = {
             "run": lambda: data,
             "overview": lambda: build_overview_response(data, step_param),
+            "precision_hw": lambda: build_precision_hw_response(data, step_param),
             "op_profile": lambda: data.get("op_profile", {}),
             "roofline": lambda: data.get("roofline", {}),
             "trace": lambda: build_trace_response(data, step_param),

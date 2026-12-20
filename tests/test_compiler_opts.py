@@ -67,13 +67,24 @@ model Qwen3OptTest<L=2, V=256, D=512, H=4, H_kv=2, Dh=128, F=1024, T=256>:
 
 def test_strict_zero_spills() -> None:
     modules = [
+        "core/l2_ops.cu",
         "gemm/gemm_blockscaled.cu",
         "gemm/gemm_bf16.cu",
         "gemm/fused/gemm_horiz.cu",
-        "gemm/quant_weight_dual.cu",
-        "elementwise/rmsnorm_gemm_quant.cu",
-        "elementwise/gated_act_gemm_quant.cu",
-        "elementwise/qk_norm_rope_pack.cu",
+        "gemm/fused/gemm_horiz_gated.cu",
+        "gemm/fused/gemm_bwd_horiz_dx.cu",
+        "gemm/fused/gemm_bwd_horiz_dw.cu",
+        "gemm/quant/quant_weight_dual.cu",
+        "elementwise/norms/rmsnorm_gemm_quant.cu",
+        "elementwise/gated_act/gated_act_gemm_quant_fwd.cu",
+        "elementwise/gated_act/gated_act_gemm_quant_bwd.cu",
+        "elementwise/rope/qk_norm_rope_pack.cu",
+        "elementwise/norms/res_rmsnorm_bwd_quant.cu",
+        "elementwise/rope/rope_bwd_quant.cu",
+        "attention/nvfp4/d128/fwd.cu",
+        "attention/nvfp4/d128/bwd_dq.cu",
+        "attention/nvfp4/d128/bwd_dkv.cu",
+        "loss_ce/hire_stage2.cu",
         "optim/q_soap_fused_batch.cu",
         "optim/q_soap_gram_128.cu",
     ]
@@ -104,13 +115,22 @@ def test_e2e_fusions_and_qk_pack_parity() -> None:
         quant_share._plan_qk_rope_attn_pack = orig_qk_plan
         m_f = Model.from_source(src, cudagraph=True, strict_spills=True, seed=123, **cfg)
         n_horiz = sum(1 for nd in m_f.graph.nodes if nd.op == OpKind.GEMM_HORIZ)
-        n_normq = sum(1 for nd in m_f.graph.nodes if "_fused_norm_gemm_q" in nd.attrs)
+        n_bwd_horiz = sum(1 for nd in m_f.graph.nodes if nd.op == OpKind.BWD_GEMM_HORIZ)
+        n_normq = sum(
+            1 for nd in m_f.graph.nodes
+            if ("_fused_norm_gemm_q" in nd.attrs or "_fused_norm_dual_gemm_q" in nd.attrs)
+        )
         n_qk = sum(1 for nd in m_f.graph.nodes if "_fused_attn_qk_pack" in nd.attrs)
+        n_aoq = sum(1 for nd in m_f.graph.nodes if "_fused_attn_o_q" in nd.attrs)
         n_acc = sum(1 for nd in m_f.graph.nodes if ("_dx_accum_in_idx" in nd.attrs or "_dw_accum_in_idx" in nd.attrs))
         assert n_horiz >= cfg["L"] * 2, f"{label}: expected GEMM_HORIZ, got {n_horiz}"
+        assert n_bwd_horiz >= cfg["L"] * 2, f"{label}: expected BWD_GEMM_HORIZ, got {n_bwd_horiz}"
         assert n_normq >= cfg["L"] * 2, f"{label}: expected norm->gemm quant, got {n_normq}"
         assert n_qk >= cfg["L"], f"{label}: expected QK->ATTN pack, got {n_qk}"
-        assert n_acc >= cfg["L"], f"{label}: expected BWD_GEMM accum_c, got {n_acc}"
+        assert n_aoq >= cfg["L"], f"{label}: expected ATTN->o_proj quant, got {n_aoq}"
+        assert (n_acc + n_bwd_horiz) >= cfg["L"] * 2, (
+            f"{label}: expected BWD_GEMM accum_c or BWD_GEMM_HORIZ, got acc={n_acc} bwd_horiz={n_bwd_horiz}"
+        )
 
         quant_share._plan_qk_rope_attn_pack = lambda *a, **kw: None
         m_r = Model.from_source(src, cudagraph=False, strict_spills=True, seed=123, **cfg)
@@ -119,8 +139,10 @@ def test_e2e_fusions_and_qk_pack_parity() -> None:
         l_f1 = float(m_f.fwd_bwd(tokens=toks, targets=tgts, pos=pos).to_numpy().item())
         l_f2 = float(m_f.fwd_bwd(tokens=toks, targets=tgts, pos=pos).to_numpy().item())
         l_r1 = float(m_r.fwd_bwd(tokens=toks, targets=tgts, pos=pos).to_numpy().item())
+        l_r2 = float(m_r.fwd_bwd(tokens=toks, targets=tgts, pos=pos).to_numpy().item())
         assert abs(l_f1 - l_r1) == 0.0, f"{label}: loss diff {l_f1} vs {l_r1}"
         assert abs(l_f2 - l_f1) == 0.0, f"{label}: CUDA Graph replay diff {l_f2} vs {l_f1}"
+        assert abs(l_f2 - l_r2) == 0.0, f"{label}: step-2 loss diff {l_f2} vs {l_r2}"
 
         max_gd = max(
             float(np.max(np.abs(pf.grad.to_numpy() - pr.grad.to_numpy())))

@@ -52,7 +52,7 @@ def prepare_ce(ctx: ExecContext, node: Node) -> None:
             ctx.alloc_aux(out_id, "shifted_targets", (T,), "i32")
 
         if plan is not None:
-            prepare_hire_fwd(ctx, plan, T, D, V, out_id)
+            prepare_hire_fwd(ctx, plan, T, D, V, out_id, stream=ctx.streams.get(node.stream))
         elif ce_lowbit_precision(node) is not None:
             prepare_lowbit_fwd(ctx, node, T, D, V, out_id, ls)
         else:
@@ -67,7 +67,10 @@ def prepare_ce(ctx: ExecContext, node: Node) -> None:
         plan = hire_plan(T, D, V, op, node.attrs)
         ctx.get_csrc_fn(CE_GEMM_SRC, "mt_ce_gemm_nn_bf16")
         if plan is not None:
-            prepare_hire_bwd(ctx, plan, D)
+            prepare_hire_bwd(
+                ctx, plan, T, D, stream=ctx.streams.get(node.stream),
+                node_id=node.id, sparse_zero=bool(node.attrs.get("_sparse_zero_dw", False)),
+            )
         elif ce_lowbit_precision(node) is not None:
             prepare_lowbit_bwd(ctx, node, T, D, V)
         else:

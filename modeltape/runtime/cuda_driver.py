@@ -4,17 +4,43 @@ from __future__ import annotations
 
 import ctypes
 import platform
-from dataclasses import dataclass
 from typing import Any
 
-CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
-CU_STREAM_NON_BLOCKING = 1
-CU_EVENT_DISABLE_TIMING = 2
-CU_STREAM_CAPTURE_MODE_THREAD_LOCAL = 1
-
-
-class CudaDriverError(RuntimeError):
-    pass
+from modeltape.runtime.driver.abi import (
+    CU_ACCESS_PROPERTY_NORMAL,
+    CU_ACCESS_PROPERTY_PERSISTING,
+    CU_ACCESS_PROPERTY_STREAMING,
+    CU_DEV_RESOURCE_TYPE_SM,
+    CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE,
+    CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE,
+    CU_EVENT_DISABLE_TIMING,
+    CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+    CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+    CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
+    CU_GREEN_CTX_DEFAULT_STREAM,
+    CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+    CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+    CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+    CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+    CU_LIMIT_PERSISTING_L2_CACHE_SIZE,
+    CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+    CU_STREAM_NON_BLOCKING,
+    CudaDriverError,
+    CUaccessPolicyWindow,
+    CUclusterDim,
+    CUdevResource,
+    CUdevSmResource,
+    CUlaunchAttribute,
+    CUlaunchAttributeValue,
+    CUlaunchConfig,
+    bind_driver_signatures,
+    c_f32,
+    c_i32,
+    c_i64,
+    c_ptr,
+    c_u32,
+)
+from modeltape.runtime.driver.launch import build_launch_config, create_green_ctx_split_raw
 
 
 class CudaDriver:
@@ -25,7 +51,7 @@ class CudaDriver:
     def __init__(self, device_ordinal: int = 0) -> None:
         lib_name = "nvcuda.dll" if platform.system() == "Windows" else "libcuda.so.1"
         self.lib = ctypes.CDLL(lib_name)
-        self._bind_signatures()
+        bind_driver_signatures(self.lib)
         self._check(self.lib.cuInit(0), "cuInit")
         dev = ctypes.c_int(0)
         self._check(self.lib.cuDeviceGet(ctypes.byref(dev), device_ordinal), "cuDeviceGet")
@@ -36,56 +62,17 @@ class CudaDriver:
         self._check(self.lib.cuCtxSetCurrent(self.ctx), "cuCtxSetCurrent")
         self._modules: dict[str, ctypes.c_void_p] = {}
         self._funcs: dict[tuple[str, str], ctypes.c_void_p] = {}
+        self._fn_max_smem: dict[int, int] = {}
+        self._fn_static_smem: dict[int, int] = {}
+        self._fn_carveout: dict[int, int] = {}
+        self._has_launch_ex = hasattr(self.lib, "cuLaunchKernelEx")
+        self._has_green_ctx = hasattr(self.lib, "cuGreenCtxCreate")
 
     @classmethod
     def get(cls, device_ordinal: int = 0) -> CudaDriver:
         if cls._instance is None:
             cls._instance = cls(device_ordinal)
         return cls._instance
-
-    def _bind_signatures(self) -> None:
-        c = ctypes
-        L = self.lib
-        L.cuInit.argtypes = [c.c_uint]
-        L.cuDeviceGet.argtypes = [c.POINTER(c.c_int), c.c_int]
-        L.cuDevicePrimaryCtxRetain.argtypes = [c.POINTER(c.c_void_p), c.c_int]
-        L.cuCtxSetCurrent.argtypes = [c.c_void_p]
-        L.cuCtxSynchronize.argtypes = []
-        L.cuGetErrorString.argtypes = [c.c_int, c.POINTER(c.c_char_p)]
-
-        L.cuMemAlloc_v2.argtypes = [c.POINTER(c.c_uint64), c.c_size_t]
-        L.cuMemFree_v2.argtypes = [c.c_uint64]
-        L.cuMemcpyHtoD_v2.argtypes = [c.c_uint64, c.c_void_p, c.c_size_t]
-        L.cuMemcpyDtoH_v2.argtypes = [c.c_void_p, c.c_uint64, c.c_size_t]
-        L.cuMemcpyDtoDAsync_v2.argtypes = [c.c_uint64, c.c_uint64, c.c_size_t, c.c_void_p]
-        L.cuMemsetD8Async.argtypes = [c.c_uint64, c.c_uint8, c.c_size_t, c.c_void_p]
-
-        L.cuStreamCreate.argtypes = [c.POINTER(c.c_void_p), c.c_uint]
-        L.cuStreamDestroy_v2.argtypes = [c.c_void_p]
-        L.cuStreamSynchronize.argtypes = [c.c_void_p]
-        L.cuStreamWaitEvent.argtypes = [c.c_void_p, c.c_void_p, c.c_uint]
-
-        L.cuEventCreate.argtypes = [c.POINTER(c.c_void_p), c.c_uint]
-        L.cuEventDestroy_v2.argtypes = [c.c_void_p]
-        L.cuEventRecord.argtypes = [c.c_void_p, c.c_void_p]
-
-        L.cuModuleLoadData.argtypes = [c.POINTER(c.c_void_p), c.c_void_p]
-        L.cuModuleGetFunction.argtypes = [c.POINTER(c.c_void_p), c.c_void_p, c.c_char_p]
-        L.cuFuncSetAttribute.argtypes = [c.c_void_p, c.c_int, c.c_int]
-        L.cuLaunchKernel.argtypes = [
-            c.c_void_p,
-            c.c_uint, c.c_uint, c.c_uint,
-            c.c_uint, c.c_uint, c.c_uint,
-            c.c_uint, c.c_void_p,
-            c.POINTER(c.c_void_p), c.c_void_p,
-        ]
-
-        L.cuStreamBeginCapture_v2.argtypes = [c.c_void_p, c.c_int]
-        L.cuStreamEndCapture.argtypes = [c.c_void_p, c.POINTER(c.c_void_p)]
-        L.cuGraphInstantiateWithFlags.argtypes = [c.POINTER(c.c_void_p), c.c_void_p, c.c_uint64]
-        L.cuGraphLaunch.argtypes = [c.c_void_p, c.c_void_p]
-        L.cuGraphExecDestroy.argtypes = [c.c_void_p]
-        L.cuGraphDestroy.argtypes = [c.c_void_p]
 
     def _check(self, err: int, name: str) -> None:
         if err != 0:
@@ -199,12 +186,84 @@ class CudaDriver:
         self._funcs[k] = fn
         return fn
 
+    def get_func_attribute(self, fn: ctypes.c_void_p, attr: int) -> int:
+        val = ctypes.c_int(0)
+        rc = self.lib.cuFuncGetAttribute(ctypes.byref(val), int(attr), fn)
+        return int(val.value) if rc == 0 else -1
+
+    def get_static_smem(self, fn: ctypes.c_void_p) -> int:
+        key = int(fn.value or 0)
+        v = self._fn_static_smem.get(key)
+        if v is None:
+            v = self.get_func_attribute(fn, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)
+            self._fn_static_smem[key] = v
+        return v
+
     def set_max_dynamic_smem(self, fn: ctypes.c_void_p, smem_bytes: int) -> None:
-        if smem_bytes > 48 * 1024:
-            self._check(
-                self.lib.cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_bytes),
-                f"cuFuncSetAttribute(MAX_DYNAMIC_SMEM={smem_bytes})",
-            )
+        if smem_bytes > 32 * 1024:
+            key = int(fn.value or 0)
+            if self._fn_max_smem.get(key, 0) < smem_bytes:
+                self._check(
+                    self.lib.cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_bytes),
+                    f"cuFuncSetAttribute(MAX_DYNAMIC_SMEM={smem_bytes})",
+                )
+                self._fn_max_smem[key] = smem_bytes
+
+    def set_preferred_smem_carveout(self, fn: ctypes.c_void_p, pct: int) -> None:
+        """Hint L1/SMEM split (0 = max L1 128 KB on GB10 for 0-SMEM kernels; 100 = max SMEM)."""
+        key = int(fn.value or 0)
+        if self._fn_carveout.get(key) == pct:
+            return
+        rc = self.lib.cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, int(pct))
+        if rc == 0:
+            self._fn_carveout[key] = pct
+
+    def set_persisting_l2_cache_size(self, nbytes: int) -> None:
+        """Reserve up to 18 MB of GB10's 24 MB L2 cache for CU_ACCESS_PROPERTY_PERSISTING windows."""
+        want = max(0, int(nbytes))
+        max_p = self.max_persisting_l2_bytes
+        if max_p > 0:
+            want = min(want, max_p)
+        if getattr(self, "_persisting_l2_bytes", -1) == want:
+            return
+        self._check(
+            self.lib.cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, want),
+            f"cuCtxSetLimit(PERSISTING_L2={want})",
+        )
+        self._persisting_l2_bytes = want
+
+    @property
+    def max_persisting_l2_bytes(self) -> int:
+        v = getattr(self, "_max_persisting_l2_bytes", None)
+        if v is None:
+            v = self.get_device_attribute(CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE)
+            self._max_persisting_l2_bytes = max(0, int(v))
+        return self._max_persisting_l2_bytes
+
+    @property
+    def max_access_policy_window_bytes(self) -> int:
+        v = getattr(self, "_max_apw_bytes", None)
+        if v is None:
+            v = self.get_device_attribute(CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE)
+            self._max_apw_bytes = max(0, int(v))
+        return self._max_apw_bytes
+
+    def get_device_attribute(self, attr: int) -> int:
+        val = ctypes.c_int(0)
+        rc = self.lib.cuDeviceGetAttribute(ctypes.byref(val), int(attr), self.device)
+        return int(val.value) if rc == 0 else 0
+
+    def create_green_ctx_split(
+        self, sm_count: int
+    ) -> tuple[ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]:
+        """Partition GB10's SMs into (gctx_a, stream_a, gctx_b, stream_b) with sm_count vs remainder SMs."""
+        if not self._has_green_ctx:
+            raise CudaDriverError("Green Contexts require CUDA 12.4+ driver")
+        return create_green_ctx_split_raw(self.lib, self._check, self.device, sm_count)
+
+    def destroy_green_ctx(self, gctx: ctypes.c_void_p) -> None:
+        if gctx and self._has_green_ctx:
+            self._check(self.lib.cuGreenCtxDestroy(gctx), "cuGreenCtxDestroy")
 
     def launch(
         self,
@@ -214,21 +273,62 @@ class CudaDriver:
         args: list[Any],
         stream: ctypes.c_void_p,
         smem_bytes: int = 0,
+        *,
+        pdl: bool = False,
+        cluster_dim: tuple[int, int, int] | None = None,
+        l2_window: tuple[int, int, float] | None = None,
+        carveout: int | None = None,
     ) -> None:
         if grid[0] <= 0 or grid[1] <= 0 or grid[2] <= 0:
             return
-        if smem_bytes > 48 * 1024:
+        if smem_bytes > 32 * 1024:
             self.set_max_dynamic_smem(fn, smem_bytes)
+        launch_carveout: int | None = None
+        if carveout is not None:
+            launch_carveout = int(carveout)
+        elif smem_bytes == 0 and self.get_static_smem(fn) == 0:
+            # Give truly 0-SMEM (0 dynamic + 0 static) kernels the full unified 128 KB L1 cache on GB10.
+            launch_carveout = 0
+        if not self._has_launch_ex:
+            if launch_carveout is not None:
+                self.set_preferred_smem_carveout(fn, launch_carveout)
+            elif self._fn_carveout.get(int(fn.value or 0)) == 0:
+                self.set_preferred_smem_carveout(fn, -1)
         arr = (ctypes.c_void_p * len(args))(*(ctypes.addressof(a) for a in args))
-        self._check(
-            self.lib.cuLaunchKernel(
-                fn,
-                grid[0], grid[1], grid[2],
-                block[0], block[1], block[2],
-                smem_bytes, stream, arr, None,
-            ),
-            "cuLaunchKernel",
+        if (not pdl) and (cluster_dim is None) and (l2_window is None) and (launch_carveout is None):
+            self._check(
+                self.lib.cuLaunchKernel(
+                    fn,
+                    grid[0], grid[1], grid[2],
+                    block[0], block[1], block[2],
+                    smem_bytes, stream, arr, None,
+                ),
+                "cuLaunchKernel",
+            )
+            return
+        if not self._has_launch_ex:
+            self._check(
+                self.lib.cuLaunchKernel(
+                    fn,
+                    grid[0], grid[1], grid[2],
+                    block[0], block[1], block[2],
+                    smem_bytes, stream, arr, None,
+                ),
+                "cuLaunchKernel",
+            )
+            return
+        cfg, _attrs_keepalive = build_launch_config(
+            grid,
+            block,
+            smem_bytes,
+            stream,
+            pdl=pdl,
+            cluster_dim=cluster_dim,
+            l2_window=l2_window,
+            max_apw_bytes=self.max_access_policy_window_bytes,
+            launch_carveout=launch_carveout,
         )
+        self._check(self.lib.cuLaunchKernelEx(ctypes.byref(cfg), fn, arr, None), "cuLaunchKernelEx")
 
     # --- CUDA Graphs ---
     def begin_capture(self, stream: ctypes.c_void_p) -> None:
@@ -259,22 +359,37 @@ class CudaDriver:
             self._check(self.lib.cuGraphExecDestroy(graph_exec), "cuGraphExecDestroy")
 
 
-# Convenience ctypes scalar constructors for kernel args
-def c_ptr(addr: int) -> ctypes.c_uint64:
-    return ctypes.c_uint64(addr)
-
-
-def c_i32(v: int) -> ctypes.c_int32:
-    return ctypes.c_int32(int(v))
-
-
-def c_u32(v: int) -> ctypes.c_uint32:
-    return ctypes.c_uint32(int(v) & 0xFFFFFFFF)
-
-
-def c_i64(v: int) -> ctypes.c_int64:
-    return ctypes.c_int64(int(v))
-
-
-def c_f32(v: float) -> ctypes.c_float:
-    return ctypes.c_float(float(v))
+__all__ = [
+    "CU_ACCESS_PROPERTY_NORMAL",
+    "CU_ACCESS_PROPERTY_PERSISTING",
+    "CU_ACCESS_PROPERTY_STREAMING",
+    "CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE",
+    "CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE",
+    "CU_DEV_RESOURCE_TYPE_SM",
+    "CU_EVENT_DISABLE_TIMING",
+    "CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES",
+    "CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT",
+    "CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES",
+    "CU_GREEN_CTX_DEFAULT_STREAM",
+    "CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW",
+    "CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION",
+    "CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT",
+    "CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION",
+    "CU_LIMIT_PERSISTING_L2_CACHE_SIZE",
+    "CU_STREAM_CAPTURE_MODE_THREAD_LOCAL",
+    "CU_STREAM_NON_BLOCKING",
+    "CUaccessPolicyWindow",
+    "CUclusterDim",
+    "CUdevResource",
+    "CUdevSmResource",
+    "CUlaunchAttribute",
+    "CUlaunchAttributeValue",
+    "CUlaunchConfig",
+    "CudaDriver",
+    "CudaDriverError",
+    "c_f32",
+    "c_i32",
+    "c_i64",
+    "c_ptr",
+    "c_u32",
+]

@@ -8,8 +8,11 @@ import math
 from modeltape.ir.graph import Node
 from modeltape.ir.ops import OpKind
 from modeltape.ops._ctx import ExecContext, cdiv
+from modeltape.ops.gemm.l2_plan import _choose_tile_m, _plan_l2_and_splitk
+from modeltape.ops.gemm.launch import _launch_online_blockscaled, launch_gemm_bf16_hmma
+from modeltape.ops.gemm.quant import _get_workspace, alloc_dual_dy_buffers, quantize_dual_dy_bwd
 from modeltape.ops.loss_ce.exact import launch_ce_gemm
-from modeltape.runtime.cuda_driver import c_f32, c_i32, c_ptr
+from modeltape.runtime.cuda_driver import c_f32, c_i32, c_i64, c_ptr
 from modeltape.runtime.tensor import GpuTensor
 
 _HIRE_SCREEN_SRC = "loss_ce/hire_screen.cu"
@@ -57,9 +60,73 @@ def hire_plan(T: int, D: int, V: int, op: OpKind, attrs: dict) -> dict | None:
     }
 
 
-def prepare_hire_fwd(ctx: ExecContext, plan: dict, T: int, D: int, V: int, out_id: int) -> None:
+def _hire_nt_gemm(
+    ctx: ExecContext, a_ptr: int, b_ptr: int, c_ptr_addr: int,
+    M: int, N: int, K: int, stream: ctypes.c_void_p,
+) -> None:
+    """Persistent TMA BF16 HMMA NT GEMM (~95-102 TF) for exact logits; falls back for tiny shapes."""
+    if min(M, N, K) >= 128:
+        launch_gemm_bf16_hmma(ctx, a_ptr, b_ptr, c_ptr_addr, M, N, K, 0, stream, accum_c=False)
+    else:
+        launch_ce_gemm(ctx, "nt", a_ptr, b_ptr, c_ptr_addr, 0, 0, 1.0, 0.0, M, N, K, K, K, N, stream)
+
+
+def _hire_bwd_mxfp8_pair(
+    ctx: ExecContext,
+    dz_ptr: int,
+    w_sub_ptr: int,
+    x_ptr: int,
+    dx_ptr: int,
+    dw_sub_ptr: int,
+    tt: int,
+    u_fixed: int,
+    D: int,
+    accum_dw: bool,
+    skip_w_quant: bool,
+    seed_base: int,
+    stream: ctypes.c_void_p,
+) -> None:
+    """Stage-2 HiRE Bwd dX (NN) & dW_sub (TN) via 250 TF MXFP8 QMMA.SF.16832 + single-read dual-dY quant."""
+    if dx_ptr and dw_sub_ptr:
+        tm_dx = _choose_tile_m(tt, D)
+        tm_dw = _choose_tile_m(u_fixed, D)
+        seed_dx = (seed_base * 2654435761 + 9973) & 0x7FFFFFFF
+        seed_dw = (seed_base * 2654435761 + 2 * 9973) & 0x7FFFFFFF
+        quantize_dual_dy_bwd(
+            ctx, 2, 2, dz_ptr, tt, u_fixed, tm_dx, tm_dw, seed_dx, seed_dw, True, stream, prefix="hire_dy_",
+        )
+        _launch_online_blockscaled(
+            ctx, 2, dz_ptr, w_sub_ptr, dx_ptr, tt, D, u_fixed, 1, stream,
+            use_sr_a=True, sr_seed=seed_dx, a_ws_prefix="hire_dy_dx_", b_ws_prefix="hire_wsub_",
+            skip_a=True, skip_b=skip_w_quant, accum_c=False,
+        )
+        _launch_online_blockscaled(
+            ctx, 2, dz_ptr, x_ptr, dw_sub_ptr, u_fixed, D, tt, 2, stream,
+            use_sr_a=True, sr_seed=seed_dw, a_ws_prefix="hire_dy_dw_", b_ws_prefix="hire_x_",
+            skip_a=True, skip_b=False, accum_c=accum_dw,
+        )
+    elif dx_ptr:
+        _launch_online_blockscaled(
+            ctx, 2, dz_ptr, w_sub_ptr, dx_ptr, tt, D, u_fixed, 1, stream,
+            use_sr_a=True, sr_seed=(seed_base & 0x7FFFFFFF), b_ws_prefix="hire_wsub_",
+            skip_b=skip_w_quant, accum_c=False,
+        )
+    elif dw_sub_ptr:
+        _launch_online_blockscaled(
+            ctx, 2, dz_ptr, x_ptr, dw_sub_ptr, u_fixed, D, tt, 2, stream,
+            use_sr_a=True, sr_seed=(seed_base & 0x7FFFFFFF), b_ws_prefix="hire_x_",
+            accum_c=accum_dw,
+        )
+
+
+def prepare_hire_fwd(
+    ctx: ExecContext, plan: dict, T: int, D: int, V: int, out_id: int,
+    stream: ctypes.c_void_p | None = None,
+) -> None:
     ctx.get_csrc_fn(_HIRE_SCREEN_SRC, "mt_hire_sp4_screen_colmass")
     ctx.get_csrc_fn(_HIRE_STAGE2_SRC, "mt_hire_stage2_ce_fwdbwd_tile")
+    if min(T, D) >= 128:
+        ctx.get_csrc_fn("gemm/gemm_bf16.cu", "mt_gemm_nt_bf16_128_tma")
     n_sup, u_fixed, d_pad = plan["n_sup"], plan["u_fixed"], plan["d_pad"]
     n_pilot, t_sub = plan["n_pilot"], plan["t_sub"]
 
@@ -93,13 +160,49 @@ def prepare_hire_fwd(ctx: ExecContext, plan: dict, T: int, D: int, V: int, out_i
     ctx.alloc_scratch(-1, f"hire_lossbuf_{T}", (T,), "f32")
 
 
-def prepare_hire_bwd(ctx: ExecContext, plan: dict, D: int) -> None:
+def prepare_hire_bwd(
+    ctx: ExecContext, plan: dict, T: int, D: int,
+    stream: ctypes.c_void_p | None = None,
+    node_id: int = -1,
+    sparse_zero: bool = False,
+) -> None:
     ctx.get_csrc_fn(_HIRE_STAGE2_SRC, "mt_hire_scatter_add_rows_bf16")
+    ctx.get_csrc_fn(_HIRE_STAGE2_SRC, "mt_hire_scale_bf16_inplace")
     u_fixed, t_sub = plan["u_fixed"], plan["t_sub"]
+    if sparse_zero and node_id >= 0:
+        max_prev = plan["n_sup"] * u_fixed
+        ctx.alloc_scratch(node_id, "hire_prev_u_idx", (max(1, max_prev),), "i32")
+        ctx.alloc_scratch(node_id, "hire_prev_cnt", (1,), "i32")
+        ctx.get_csrc_fn(_HIRE_STAGE2_SRC, "mt_hire_zero_rows_bf16")
+        ctx.get_csrc_fn(_HIRE_STAGE2_SRC, "mt_hire_copy_prev_idx")
     ctx.alloc_scratch(-1, f"hire_dwsub_{u_fixed}_{D}", (u_fixed, D), "bf16")
     if not plan["save_dz"]:
         ctx.alloc_scratch(-1, f"hire_wsub_{u_fixed}_{D}", (u_fixed, D), "bf16")
         ctx.alloc_scratch(-1, f"hire_tile_{t_sub}_{u_fixed}", (t_sub, u_fixed), "bf16")
+
+    # Pre-warm MXFP8 QMMA.SF.16832 + TMA BF16 kernels and grow-once workspaces (0 JIT / 0 allocs during CG capture!)
+    tt_max = T if plan["save_dz"] else t_sub
+    if min(tt_max, u_fixed, D) >= 128:
+        ctx.get_rng_state()
+        ctx.get_csrc_fn("gemm/gemm_bf16.cu", "mt_gemm_nt_bf16_128_tma")
+        ctx.get_csrc_fn("gemm/quant/quant_dual_bwd.cu", "mt_quant_dual_dy_mxfp8d_mxfp8d")
+        ctx.get_csrc_fn("gemm/quant/quant_mxfp8.cu", "mt_quant_mxfp8_col_d32")
+        ctx.get_csrc_fn("gemm/gemm_blockscaled.cu", "mt_gemm_mxfp8_d_128_stg")
+        tm_dx = _choose_tile_m(tt_max, D)
+        tm_dw = _choose_tile_m(u_fixed, D)
+        alloc_dual_dy_buffers(ctx, stream, 2, 2, tt_max, u_fixed, tm_dx, tm_dw, "hire_dy_")
+        # Pre-allocate w_sub col-wise MXFP8 cache & x col-wise MXFP8 cache + optional parallel Split-K buffer
+        d_pad = cdiv(D, 128) * 128
+        u_kp = cdiv(u_fixed, 64) * 64
+        t_kp = cdiv(tt_max, 64) * 64
+        _get_workspace(ctx, stream, "hire_wsub_bq", d_pad * u_kp)
+        _get_workspace(ctx, stream, "hire_wsub_sfb", (d_pad // 128) * (u_kp // 64) * 128 * 4)
+        _get_workspace(ctx, stream, "hire_x_bq", d_pad * t_kp)
+        _get_workspace(ctx, stream, "hire_x_sfb", (d_pad // 128) * (t_kp // 64) * 128 * 4)
+        for mm, nn, kp, tm in ((tt_max, D, u_kp, tm_dx), (u_fixed, D, t_kp, tm_dw)):
+            _, _, _, sk, par_sk = _plan_l2_and_splitk(mm, nn, kp, tm, 128, kp // 64, 1.03125, 1.03125, allow_parallel_sk=True)
+            if par_sk and sk > 1:
+                _get_workspace(ctx, stream, "sk_part", sk * mm * nn * 4)
 
 
 def _launch_hire_stage1_screen(
@@ -112,9 +215,15 @@ def _launch_hire_stage1_screen(
     k_mass, d_pad, n_pilot = plan["k_mass"], plan["d_pad"], plan["n_pilot"]
     half_bits, half_mask = plan["half_bits"], plan["half_mask"]
 
-    a_sp = ctx.get_scratch(-1, f"hire_asp_{V}_{d_pad}")
-    sfa = ctx.get_scratch(-1, f"hire_sfa_{V}_{d_pad}")
-    e_meta = ctx.get_scratch(-1, f"hire_emeta_{V}_{d_pad}")
+    from modeltape.ops.gemm.weight_cache import get_hire_weight_cache
+
+    cached_w = get_hire_weight_cache(w, d_pad)
+    if cached_w is not None:
+        a_sp, sfa, e_meta = cached_w
+    else:
+        a_sp = ctx.get_scratch(-1, f"hire_asp_{V}_{d_pad}")
+        sfa = ctx.get_scratch(-1, f"hire_sfa_{V}_{d_pad}")
+        e_meta = ctx.get_scratch(-1, f"hire_emeta_{V}_{d_pad}")
     b_q = ctx.get_scratch(-1, f"hire_bq_{T}_{d_pad}")
     sfb = ctx.get_scratch(-1, f"hire_sfb_{T}_{d_pad}")
     pilot_idx = ctx.get_scratch(-1, f"hire_pidx_{n_pilot}")
@@ -142,22 +251,20 @@ def _launch_hire_stage1_screen(
     log_pilot_scale = math.log(float(V) / float(n_pilot))
     for t0 in range(0, T, 4096):
         tt = min(T, t0 + 4096) - t0
-        launch_ce_gemm(
-            ctx, "nt", x.ptr + t0 * D * 2, w_pilot.ptr, pilot_logits.ptr,
-            0, 0, 1.0, 0.0, tt, n_pilot, D, D, D, n_pilot, stream,
-        )
+        _hire_nt_gemm(ctx, x.ptr + t0 * D * 2, w_pilot.ptr, pilot_logits.ptr, tt, n_pilot, D, stream)
         drv.launch(
             fn_plse, (tt, 1, 1), (128, 1, 1),
             [c_ptr(pilot_logits.ptr), c_ptr(lse_est.ptr + t0 * 4), c_i32(tt), c_i32(n_pilot), c_f32(softcap), c_f32(log_pilot_scale)],
             stream,
         )
 
-    fn_q48 = ctx.get_csrc_fn(_HIRE_SCREEN_SRC, "mt_hire_quant_prune_48_nvfp4")
-    drv.launch(
-        fn_q48, (cdiv(V * (d_pad // 64), 256), 1, 1), (256, 1, 1),
-        [c_ptr(w.ptr), c_ptr(a_sp.ptr), c_ptr(sfa.ptr), c_ptr(e_meta.ptr), c_i32(V), c_i32(D), c_i32(d_pad)],
-        stream,
-    )
+    if cached_w is None:
+        fn_q48 = ctx.get_csrc_fn(_HIRE_SCREEN_SRC, "mt_hire_quant_prune_48_nvfp4")
+        drv.launch(
+            fn_q48, (cdiv(V * (d_pad // 64), 256), 1, 1), (256, 1, 1),
+            [c_ptr(w.ptr), c_ptr(a_sp.ptr), c_ptr(sfa.ptr), c_ptr(e_meta.ptr), c_i32(V), c_i32(D), c_i32(d_pad)],
+            stream,
+        )
     fn_qd32 = ctx.get_csrc_fn(_HIRE_SCREEN_SRC, "mt_hire_quant_dense_nvfp4_blk32")
     drv.launch(
         fn_qd32, (cdiv(T * (d_pad // 32), 256), 1, 1), (256, 1, 1),
@@ -268,26 +375,25 @@ def _launch_hire_stage2_supertiles(
         )
 
         if save_dz and dz_sub is not None:
-            launch_ce_gemm(ctx, "nt", x.ptr, w_sub.ptr, dz_sub.ptr, 0, 0, 1.0, 0.0, T, u_fixed, D, D, D, u_fixed, stream)
+            _hire_nt_gemm(ctx, x.ptr, w_sub.ptr, dz_sub.ptr, T, u_fixed, D, stream)
             drv.launch(
                 fn_s2, (T, 1, 1), (tpb_s2, 1, 1),
                 [c_ptr(dz_sub.ptr), c_ptr(y_loc_ptr), c_ptr(meta_ns_ptr), c_ptr(meta_tl_ptr),
-                 c_ptr(loss_buf.ptr), c_i32(T), c_i32(u_fixed), c_i32(V), c_f32(softcap), c_f32(z_loss), c_f32(ls), c_i32(1)],
+                 c_ptr(loss_buf.ptr), c_i32(T), c_i32(u_fixed), c_i32(V), c_f32(softcap), c_f32(z_loss), c_f32(ls), c_i32(1),
+                 c_ptr(0), c_ptr(0)],
                 stream,
             )
         else:
             assert tile_s2 is not None
             for t0 in range(s0, s1, t_sub):
                 tt = min(s1, t0 + t_sub) - t0
-                launch_ce_gemm(
-                    ctx, "nt", x.ptr + t0 * D * 2, w_sub.ptr, tile_s2.ptr,
-                    0, 0, 1.0, 0.0, tt, u_fixed, D, D, D, u_fixed, stream,
-                )
+                _hire_nt_gemm(ctx, x.ptr + t0 * D * 2, w_sub.ptr, tile_s2.ptr, tt, u_fixed, D, stream)
                 drv.launch(
                     fn_s2, (tt, 1, 1), (tpb_s2, 1, 1),
                     [c_ptr(tile_s2.ptr), c_ptr(y_loc_all.ptr + t0 * 4), c_ptr(meta_ns_ptr), c_ptr(meta_tl_ptr),
                      c_ptr(loss_buf.ptr + t0 * 4), c_i32(tt), c_i32(u_fixed), c_i32(V),
-                     c_f32(softcap), c_f32(z_loss), c_f32(ls), c_i32(0)],
+                     c_f32(softcap), c_f32(z_loss), c_f32(ls), c_i32(0),
+                     c_ptr(0), c_ptr(0)],
                     stream,
                 )
 
@@ -335,11 +441,63 @@ def launch_hire_bwd(
     g_units_u = u_fixed * (D // 16) if (D % 16 == 0) else u_fixed * D
 
     if dw is not None:
-        drv.memset_async(dw.ptr, 0, dw.nbytes, stream)
+        if bool(node.attrs.get("_sparse_zero_dw", False)) and (node.id, "hire_prev_u_idx") in ctx.scratch:
+            prev_idx = ctx.get_scratch(node.id, "hire_prev_u_idx")
+            prev_cnt = ctx.get_scratch(node.id, "hire_prev_cnt")
+            max_prev = n_sup * u_fixed
+            z_units = max_prev * (D // 16) if (D % 16 == 0) else max_prev * D
+            fn_z = ctx.get_csrc_fn(_HIRE_STAGE2_SRC, "mt_hire_zero_rows_bf16")
+            drv.launch(
+                fn_z, (cdiv(z_units, 256), 1, 1), (256, 1, 1),
+                [c_ptr(dw.ptr), c_ptr(prev_idx.ptr), c_ptr(prev_cnt.ptr), c_i32(max_prev), c_i32(D), c_i32(V)],
+                stream,
+            )
+            for comp_id, comp_T in node.attrs.get("_sparse_zero_embed_companions", ()):
+                c_u2v = ctx.scratch.get((int(comp_id), "u2v"))
+                c_nu = ctx.scratch.get((int(comp_id), "n_uniq"))
+                if c_u2v is not None and c_nu is not None:
+                    fn_ez = ctx.get_csrc_fn("core/embed_slice.cu", "mt_embed_bwd_zero_prev_rows_bf16")
+                    drv.launch(
+                        fn_ez, (max(1, int(comp_T)), 1, 1), (256, 1, 1),
+                        [c_ptr(dw.ptr), c_ptr(c_u2v.ptr), c_ptr(c_nu.ptr), c_i64(int(comp_T)), c_i32(D), c_i32(V)],
+                        stream,
+                    )
+            fn_cp = ctx.get_csrc_fn(_HIRE_STAGE2_SRC, "mt_hire_copy_prev_idx")
+            drv.launch(
+                fn_cp, (cdiv(max_prev, 256), 1, 1), (256, 1, 1),
+                [c_ptr(u_idx_all.ptr), c_ptr(prev_idx.ptr), c_ptr(prev_cnt.ptr), c_i32(max_prev)],
+                stream,
+            )
+        else:
+            drv.memset_async(dw.ptr, 0, dw.nbytes, stream)
 
     if save_dz:
         w_sub = ctx.get_aux(fwd_out_id, "w_sub")
         dz_sub = ctx.get_aux(fwd_out_id, "dz_sub")
+        if min(T, u_fixed, D) >= 128:
+            _hire_bwd_mxfp8_pair(
+                ctx, dz_sub.ptr, w_sub.ptr, x.ptr,
+                dx.ptr if dx is not None else 0,
+                dw_sub.ptr if dw is not None else 0,
+                T, u_fixed, D, accum_dw=False, skip_w_quant=False,
+                seed_base=int(node.id) + 1, stream=stream,
+            )
+            if dx is not None:
+                fn_sc = ctx.get_csrc_fn(_HIRE_STAGE2_SRC, "mt_hire_scale_bf16_inplace")
+                n_el = T * D
+                n_blk = cdiv(max(1, n_el >> 4), 256)
+                drv.launch(
+                    fn_sc, (min(n_blk, _SM121A_NUM_SMS * 8), 1, 1), (256, 1, 1),
+                    [c_ptr(dx.ptr), c_ptr(d_loss.ptr), c_ptr(inv_valid.ptr), c_i64(n_el)], stream,
+                )
+            if dw is not None:
+                drv.launch(
+                    fn_scatter, (cdiv(g_units_u, 256), 1, 1), (256, 1, 1),
+                    [c_ptr(dw_sub.ptr), c_ptr(u_idx_all.ptr), c_ptr(dw.ptr), c_i32(u_fixed), c_i32(D), c_i32(0),
+                     c_ptr(d_loss.ptr), c_ptr(inv_valid.ptr)],
+                    stream,
+                )
+            return
         if dx is not None:
             launch_ce_gemm(
                 ctx, "nn", dz_sub.ptr, w_sub.ptr, dx.ptr,
@@ -352,7 +510,8 @@ def launch_hire_bwd(
             )
             drv.launch(
                 fn_scatter, (cdiv(g_units_u, 256), 1, 1), (256, 1, 1),
-                [c_ptr(dw_sub.ptr), c_ptr(u_idx_all.ptr), c_ptr(dw.ptr), c_i32(u_fixed), c_i32(D), c_i32(0)], stream,
+                [c_ptr(dw_sub.ptr), c_ptr(u_idx_all.ptr), c_ptr(dw.ptr), c_i32(u_fixed), c_i32(D), c_i32(0),
+                 c_ptr(0), c_ptr(0)], stream,
             )
         return
 
@@ -371,32 +530,47 @@ def launch_hire_bwd(
             fn_gather, (cdiv(g_units_u, 256), 1, 1), (256, 1, 1),
             [c_ptr(w.ptr), c_ptr(u_idx_ptr), c_ptr(w_sub.ptr), c_i32(u_fixed), c_i32(D)], stream,
         )
+        w_q_ready = False
+        sub_idx = 0
         for t0 in range(s0, s1, t_sub):
             tt = min(s1, t0 + t_sub) - t0
-            beta_dw = 0.0 if t0 == s0 else 1.0
-            launch_ce_gemm(
-                ctx, "nt", x.ptr + t0 * D * 2, w_sub.ptr, tile_s2.ptr,
-                0, 0, 1.0, 0.0, tt, u_fixed, D, D, D, u_fixed, stream,
-            )
+            accum_dw = (t0 > s0)
+            use_mxfp8 = (min(tt, u_fixed, D) >= 128)
+            _hire_nt_gemm(ctx, x.ptr + t0 * D * 2, w_sub.ptr, tile_s2.ptr, tt, u_fixed, D, stream)
             drv.launch(
                 fn_s2, (tt, 1, 1), (tpb_s2, 1, 1),
                 [c_ptr(tile_s2.ptr), c_ptr(y_loc_all.ptr + t0 * 4), c_ptr(meta_ns_ptr), c_ptr(meta_tl_ptr),
-                 c_ptr(0), c_i32(tt), c_i32(u_fixed), c_i32(V), c_f32(softcap), c_f32(z_loss), c_f32(ls), c_i32(1)],
+                 c_ptr(0), c_i32(tt), c_i32(u_fixed), c_i32(V), c_f32(softcap), c_f32(z_loss), c_f32(ls), c_i32(1),
+                 c_ptr(d_loss.ptr if use_mxfp8 else 0), c_ptr(inv_valid.ptr if use_mxfp8 else 0)],
                 stream,
             )
-            if dx is not None:
-                launch_ce_gemm(
-                    ctx, "nn", tile_s2.ptr, w_sub.ptr, dx.ptr + t0 * D * 2,
-                    d_loss.ptr, inv_valid.ptr, 1.0, 0.0, tt, D, u_fixed, u_fixed, D, D, stream,
+            if use_mxfp8:
+                _hire_bwd_mxfp8_pair(
+                    ctx, tile_s2.ptr, w_sub.ptr, x.ptr + t0 * D * 2,
+                    (dx.ptr + t0 * D * 2) if dx is not None else 0,
+                    dw_sub.ptr if dw is not None else 0,
+                    tt, u_fixed, D, accum_dw=accum_dw, skip_w_quant=w_q_ready,
+                    seed_base=(int(node.id) * 131 + sup * 31 + sub_idx), stream=stream,
                 )
-            if dw is not None:
-                launch_ce_gemm(
-                    ctx, "tn", tile_s2.ptr, x.ptr + t0 * D * 2, dw_sub.ptr,
-                    d_loss.ptr, inv_valid.ptr, 1.0, beta_dw, u_fixed, D, tt, u_fixed, D, D, stream,
-                )
+                if dx is not None:
+                    w_q_ready = True
+            else:
+                beta_dw = 1.0 if accum_dw else 0.0
+                if dx is not None:
+                    launch_ce_gemm(
+                        ctx, "nn", tile_s2.ptr, w_sub.ptr, dx.ptr + t0 * D * 2,
+                        d_loss.ptr, inv_valid.ptr, 1.0, 0.0, tt, D, u_fixed, u_fixed, D, D, stream,
+                    )
+                if dw is not None:
+                    launch_ce_gemm(
+                        ctx, "tn", tile_s2.ptr, x.ptr + t0 * D * 2, dw_sub.ptr,
+                        d_loss.ptr, inv_valid.ptr, 1.0, beta_dw, u_fixed, D, tt, u_fixed, D, D, stream,
+                    )
+            sub_idx += 1
         if dw is not None:
             drv.launch(
                 fn_scatter, (cdiv(g_units_u, 256), 1, 1), (256, 1, 1),
-                [c_ptr(dw_sub.ptr), c_ptr(u_idx_ptr), c_ptr(dw.ptr), c_i32(u_fixed), c_i32(D), c_i32(1 if sup > 0 else 0)],
+                [c_ptr(dw_sub.ptr), c_ptr(u_idx_ptr), c_ptr(dw.ptr), c_i32(u_fixed), c_i32(D), c_i32(1 if sup > 0 else 0),
+                 c_ptr(0), c_ptr(0)],
                 stream,
             )

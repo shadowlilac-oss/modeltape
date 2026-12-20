@@ -1,12 +1,12 @@
-// SM121A (Blackwell GB10) Online Adaptive 1.25-Pass NVFP4 Quantizer & Pass-2 Tile Selector.
-// Splits each 8-element group into Top-2 pairs (A_top2, SFA_top2, E_top2) and Bottom-2 complement
-// pairs (A_bot2, SFA_bot2) WITHOUT storing E_bot2 (computed in 3 SASS ops via SWAR complement).
-// Accumulates per-(m_tile, k_tile) residual energy and builds deterministic Top-p or unbiased
-// power-of-2 Russian-Roulette Pass-2 tile scales (100% CUDA-Graph safe, 0 spills).
+ // SM121A (Blackwell GB10) Online Adaptive 1.25-Pass NVFP4 Quantizer & Pass-2 Tile Selector.
+ // Splits each 8-element group into Top-2 pairs (A_top2, SFA_top2, E_top2) and Bottom-2 complement
+ // pairs (A_bot2, SFA_bot2) WITHOUT storing E_bot2 (computed in 3 SASS ops via SWAR complement).
+ // Accumulates per-(m_tile, k_tile) residual energy and builds deterministic Top-p or unbiased
+ // power-of-2 Russian-Roulette Pass-2 tile scales (100% CUDA-Graph safe, 0 spills).
 #include "gemm/gemm_common.cuh"
 
-// Single-pass 256-bit LDG Row-wise BF16 -> Dual Top-2 / Bot-2 NVFP4 + Per-Tile Energy.
-// Grid: (cdiv(R_pad * (K_pad / 16), 256),), Block: (256,)
+ // Single-pass 256-bit LDG Row-wise BF16 -> Dual Top-2 / Bot-2 NVFP4 + Per-Tile Energy.
+ // Grid: (cdiv(R_pad * (K_pad / 16), 256),), Block: (256,)
 template <bool USE_SR>
 __device__ __forceinline__ void mt_quant_nvfp4_adaptive_row_impl(
     const __nv_bfloat16* __restrict__ src,
@@ -19,7 +19,7 @@ __device__ __forceinline__ void mt_quant_nvfp4_adaptive_row_impl(
     float* __restrict__ tile_e_tot,
     const float* __restrict__ scale_pair,
     int R, int K, int R_pad, int K_pad, int tile_rows,
-    uint32_t sr_seed
+    uint32_t sr_seed, const int32_t* __restrict__ rng_state
 ) {
     int blks16_per_row = K_pad >> 4;
     int64_t tid = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
@@ -31,6 +31,7 @@ __device__ __forceinline__ void mt_quant_nvfp4_adaptive_row_impl(
     bool row_val = (row < R);
     const __nv_bfloat16* rptr = src + static_cast<int64_t>(row) * K;
     float inv_outer = scale_pair ? scale_pair[1] : 1.0f;
+    uint32_t step_t = (USE_SR && rng_state != nullptr) ? static_cast<uint32_t>(rng_state[0]) : 0u;
 
     float f[16];
     gemm_load_16_bf16_pred(rptr, b16 * 16, K, row_val, f);
@@ -41,7 +42,7 @@ __device__ __forceinline__ void mt_quant_nvfp4_adaptive_row_impl(
     uint32_t nib1 = ptx_split_48_pairs_l2(&f[8], &top[4], &bot[4], et1, eb1);
     uint32_t e8 = nib0 | (nib1 << 4);
 
-    // Block-32 amax across adjacent thread pair (b16 ^ 1) for both Top-2 and Bot-2
+     // Block-32 amax across adjacent thread pair (b16 ^ 1) for both Top-2 and Bot-2
     float am_top = 0.0f, am_bot = 0.0f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -52,8 +53,12 @@ __device__ __forceinline__ void mt_quant_nvfp4_adaptive_row_impl(
     am_bot = pair_reduce_max(am_bot);
 
     float inv_sft, inv_sfb;
-    uint8_t sf_t = encode_ue4m3(am_top * inv_outer * (1.0f / 6.0f), inv_sft);
-    uint8_t sf_b = encode_ue4m3(am_bot * inv_outer * (1.0f / 6.0f), inv_sfb);
+    uint8_t sf_t = USE_SR
+        ? encode_ue4m3_ceil(am_top * inv_outer * (1.0f / 6.0f), inv_sft)
+        : encode_ue4m3(am_top * inv_outer * (1.0f / 6.0f), inv_sft);
+    uint8_t sf_b = USE_SR
+        ? encode_ue4m3_ceil(am_bot * inv_outer * (1.0f / 6.0f), inv_sfb)
+        : encode_ue4m3(am_bot * inv_outer * (1.0f / 6.0f), inv_sfb);
     float sc_t = inv_outer * inv_sft;
     float sc_b = inv_outer * inv_sfb;
 
@@ -64,12 +69,13 @@ __device__ __forceinline__ void mt_quant_nvfp4_adaptive_row_impl(
         qb[i] = bot[i] * sc_b;
     }
     if constexpr (USE_SR) {
+        uint32_t w = step_t * 0x9e3779b9u;
         uint32_t r0 = ptx_hash_rng_u32(sr_seed, static_cast<uint32_t>(row), static_cast<uint32_t>(b16));
         uint32_t r1 = ptx_hash_rng_u32(sr_seed ^ 0x5bf03635u, static_cast<uint32_t>(row), static_cast<uint32_t>(b16));
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            qt[i] = ptx_sr_e2m1_f32(qt[i], r0 + static_cast<uint32_t>(i) * 0x9e3779b9u);
-            qb[i] = ptx_sr_e2m1_f32(qb[i], r1 + static_cast<uint32_t>(i) * 0x9e3779b9u);
+            qt[i] = ptx_sr_e2m1_f32(qt[i], ptx_hash_rng_u32(r0, static_cast<uint32_t>(i), static_cast<uint32_t>(b16)) + w);
+            qb[i] = ptx_sr_e2m1_f32(qb[i], ptx_hash_rng_u32(r1, static_cast<uint32_t>(i), static_cast<uint32_t>(b16)) + w);
         }
     }
 
@@ -85,7 +91,7 @@ __device__ __forceinline__ void mt_quant_nvfp4_adaptive_row_impl(
     int k_tile = b16 >> 4;
     int64_t tile_idx = static_cast<int64_t>(row_tile) * num_kt + k_tile;
 
-    // Pack 4 consecutive e8 bytes into one u32 for E_top2 (zero E_bot2 written!)
+     // Pack 4 consecutive e8 bytes into one u32 for E_top2 (zero E_bot2 written!)
     uint32_t e1 = __shfl_xor_sync(0xffffffffu, e8, 1);
     uint32_t e01 = e8 | (e1 << 8);
     uint32_t e23 = __shfl_xor_sync(0xffffffffu, e01, 2);
@@ -94,7 +100,7 @@ __device__ __forceinline__ void mt_quant_nvfp4_adaptive_row_impl(
         out_e_top[(tile_idx * tile_rows + row_in_t) * 4 + qtr_k] = e01 | (e23 << 16);
     }
 
-    // Pack 4 consecutive UE4M3 block-32 scales into one u32 for both SFA_top2 and SFA_bot2
+     // Pack 4 consecutive UE4M3 block-32 scales into one u32 for both SFA_top2 and SFA_bot2
     uint32_t st0 = static_cast<uint32_t>(sf_t);
     uint32_t st1 = __shfl_xor_sync(0xffffffffu, st0, 2);
     uint32_t st01 = st0 | (st1 << 8);
@@ -112,7 +118,7 @@ __device__ __forceinline__ void mt_quant_nvfp4_adaptive_row_impl(
         *reinterpret_cast<uint32_t*>(out_sf_bot + sf_off) = sb01 | (sb23 << 16);
     }
 
-    // Sub-warp 16-lane reduction over one k_tile (16 threads = 256 logical K elems) -> 1 REDG per row/kt!
+     // Sub-warp 16-lane reduction over one k_tile (16 threads = 256 logical K elems) -> 1 REDG per row/kt!
     float eb = eb0 + eb1;
     float et = (et0 + et1) + eb;
     #pragma unroll
@@ -133,26 +139,26 @@ extern "C" __global__ void mt_quant_nvfp4_adaptive_row(
     float* tile_e_bot, float* tile_e_tot,
     const float* sp,
     int R, int K, int R_pad, int K_pad, int tile_rows,
-    uint32_t seed, int use_sr
+    uint32_t seed, int use_sr, const int32_t* rng_state
 ) {
     if (use_sr) {
         mt_quant_nvfp4_adaptive_row_impl<true>(
             src, fp4_top, sf_top, e_top, fp4_bot, sf_bot, tile_e_bot, tile_e_tot,
-            sp, R, K, R_pad, K_pad, tile_rows, seed
+            sp, R, K, R_pad, K_pad, tile_rows, seed, rng_state
         );
     } else {
         mt_quant_nvfp4_adaptive_row_impl<false>(
             src, fp4_top, sf_top, e_top, fp4_bot, sf_bot, tile_e_bot, tile_e_tot,
-            sp, R, K, R_pad, K_pad, tile_rows, seed
+            sp, R, K, R_pad, K_pad, tile_rows, seed, rng_state
         );
     }
 }
 
-// Single-CTA Pass-2 Tile Scale Builder:
-//   is_rr == 0: Deterministic Top-`pass2_frac` highest residual-ratio tiles get 1.0f, others 0.0f.
-//   is_rr == 1: Unbiased importance-sampled power-of-2 Russian Roulette (scale in {0, 1, 2, 4, 8, 16}),
-//               with exact E[scale * A_bot2] == A_bot2!
-// Grid: (1,), Block: (256,)
+ // Single-CTA Pass-2 Tile Scale Builder:
+ //   is_rr == 0: Deterministic Top-`pass2_frac` highest residual-ratio tiles get 1.0f, others 0.0f.
+ //   is_rr == 1: Unbiased importance-sampled power-of-2 Russian Roulette (scale in {0, 1, 2, 4, 8, 16}),
+ //               with exact E[scale * A_bot2] == A_bot2!
+ // Grid: (1,), Block: (256,)
 extern "C" __global__ void mt_adaptive_build_pass2_scales(
     const float* __restrict__ tile_e_bot,
     const float* __restrict__ tile_e_tot,
@@ -175,7 +181,7 @@ extern "C" __global__ void mt_adaptive_build_pass2_scales(
     }
 
     if (is_rr) {
-        // Compute mean sqrt(e_bot) across all tiles
+         // Compute mean sqrt(e_bot) across all tiles
         float sum_nb = 0.0f;
         for (int i = tid; i < num_tiles; i += 256) {
             sum_nb += sqrtf(fmaxf(tile_e_bot[i], 0.0f)) + 1e-6f;
@@ -189,13 +195,25 @@ extern "C" __global__ void mt_adaptive_build_pass2_scales(
         for (int i = tid; i < num_tiles; i += 256) {
             float nb = sqrtf(fmaxf(tile_e_bot[i], 0.0f)) + 1e-6f;
             float p_raw = pass2_frac * (nb * inv_mean);
-            // Snap probability to exact power of 2 in {1/16, 1/8, 1/4, 1/2, 1.0} for exact VIADD.U8x4 shift
+             // Snap probability to exact power of 2 in {1/16, 1/8, 1/4, 1/2, 1.0} for exact VIADD.U8x4 shift
             float p_pow2 = 1.0f;
             float inv_p = 1.0f;
-            if (p_raw < 0.09375f)      { p_pow2 = 0.0625f; inv_p = 16.0f; }
-            else if (p_raw < 0.1875f)  { p_pow2 = 0.125f;  inv_p = 8.0f;  }
-            else if (p_raw < 0.375f)   { p_pow2 = 0.25f;   inv_p = 4.0f;  }
-            else if (p_raw < 0.75f)    { p_pow2 = 0.5f;    inv_p = 2.0f;  }
+            if (p_raw < 0.09375f) {
+                p_pow2 = 0.0625f;
+                inv_p = 16.0f;
+            }
+            else if (p_raw < 0.1875f) {
+                p_pow2 = 0.125f;
+                inv_p = 8.0f;
+            }
+            else if (p_raw < 0.375f) {
+                p_pow2 = 0.25f;
+                inv_p = 4.0f;
+            }
+            else if (p_raw < 0.75f) {
+                p_pow2 = 0.5f;
+                inv_p = 2.0f;
+            }
             uint32_t h = ptx_hash_rng_u32(rr_seed, static_cast<uint32_t>(i), 0x9e3779b9u);
             float u = static_cast<float>(h & 0x00ffffffu) * (1.0f / 16777216.0f);
             pass2_scale[i] = (u < p_pow2) ? inv_p : 0.0f;
@@ -203,7 +221,7 @@ extern "C" __global__ void mt_adaptive_build_pass2_scales(
         return;
     }
 
-    // Deterministic Top-K via 256-bin histogram over ratio r in [0, 1] (zero sort, exact quantile!)
+     // Deterministic Top-K via 256-bin histogram over ratio r in [0, 1] (zero sort, exact quantile!)
     __shared__ uint32_t s_hist[256];
     __shared__ int s_thr_bin;
     __shared__ int s_rem_tie;

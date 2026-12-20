@@ -185,15 +185,16 @@ def make_bwd_kernel_name(
     dy_dtype: str,
     diff_indices: Sequence[int],
     in_kinds: Sequence[str],
-    fwd_ins: Sequence[Value],
+    in_dtypes: Sequence[str],
     sub_ops: Sequence[SubOp],
+    extra_tag: str = "",
 ) -> str:
     """Deterministic SHA-256 kernel symbol for a FUSED_ELEMWISE_BWD backward subgraph."""
     bs = dropout_base_salt(sub_ops)
     sig_str = (
-        "v4_bwd_"
-        + f"{has_rn}_{dy_dtype}_{list(diff_indices)}_"
-        + "_".join(f"{k}:{v.dtype}" for k, v in zip(in_kinds, fwd_ins))
+        "v5_bwd_"
+        + f"{has_rn}_{dy_dtype}_{list(diff_indices)}_{extra_tag}_"
+        + "_".join(f"{k}:{dt}" for k, dt in zip(in_kinds, in_dtypes))
         + "_"
         + "_".join(f"{s.op.name}{s.in_slots}{_sig_attrs(s, bs)}" for s in sub_ops)
     )

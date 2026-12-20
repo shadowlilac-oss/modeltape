@@ -1,5 +1,5 @@
-// SM121A (Blackwell GB10) HiRE Stage-2: On-GPU Lock-Free Active-Set Builder, Gather/Scatter & 1-Pass Stage-2 CE.
-// Zero duplicated PTX: reuses csrc/common/{ptx_mem,ptx_math,ptx_quant,reduce}.cuh + hire_feistel.cuh. Strict 0-spill.
+ // SM121A (Blackwell GB10) HiRE Stage-2: On-GPU Lock-Free Active-Set Builder, Gather/Scatter & 1-Pass Stage-2 CE.
+ // Zero duplicated PTX: reuses csrc/common/{ptx_mem,ptx_math,ptx_quant,reduce}.cuh + hire_feistel.cuh. Strict 0-spill.
 #include <cuda_bf16.h>
 #include <math.h>
 #include <stdint.h>
@@ -9,9 +9,9 @@
 #include "common/reduce.cuh"
 #include "loss_ce/hire_feistel.cuh"
 
-// ============================================================================
-// ON-GPU LOCK-FREE ACTIVE-SET BUILDER (100% CUDA-GRAPH SAFE, ZERO CPU SYNCS)
-// ============================================================================
+ // ============================================================================
+ // ON-GPU LOCK-FREE ACTIVE-SET BUILDER (100% CUDA-GRAPH SAFE, ZERO CPU SYNCS)
+ // ============================================================================
 
 extern "C" __global__ void mt_hire_topk_hist(
     const float* __restrict__ col_mass,
@@ -158,9 +158,9 @@ extern "C" __global__ void mt_hire_fill_random_tail(
     }
 }
 
-// ============================================================================
-// 256-BIT STREAMING GATHER / SCATTER-ADD & 1-PASS STAGE-2 CE FWD+BWD
-// ============================================================================
+ // ============================================================================
+ // 256-BIT STREAMING GATHER / SCATTER-ADD & 1-PASS STAGE-2 CE FWD+BWD
+ // ============================================================================
 
 extern "C" __global__ void mt_hire_gather_rows_bf16(
     const __nv_bfloat16* __restrict__ src,
@@ -187,12 +187,58 @@ extern "C" __global__ void mt_hire_gather_rows_bf16(
     }
 }
 
+extern "C" __global__ void mt_hire_zero_rows_bf16(
+    __nv_bfloat16* __restrict__ dw_out,
+    const int32_t* __restrict__ prev_idx,
+    const int32_t* __restrict__ prev_cnt,
+    int max_rows, int D, int V
+) {
+    int n_rows = *prev_cnt;
+    if (n_rows <= 0) return;
+    if (n_rows > max_rows) n_rows = max_rows;
+    if ((D & 15) == 0) {
+        int n_blk16 = D >> 4;
+        int64_t bi = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+        if (bi >= (int64_t)n_rows * n_blk16) return;
+        int u = (int)(bi / n_blk16);
+        int b = (int)(bi - (int64_t)u * n_blk16);
+        int v = prev_idx[u];
+        if (v < 0 || v >= V) return;
+        __nv_bfloat16* dp = dw_out + (int64_t)v * D + (b << 4);
+        u32x8 z = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        if ((((uintptr_t)dp) & 31u) == 0u) st_global_256_na_ef(dp, z);
+        else st_global_256_safe(dp, z);
+    } else {
+        int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= (int64_t)n_rows * D) return;
+        int u = (int)(idx / D);
+        int c = (int)(idx - (int64_t)u * D);
+        int v = prev_idx[u];
+        if (v >= 0 && v < V) dw_out[(int64_t)v * D + c] = __float2bfloat16(0.0f);
+    }
+}
+
+extern "C" __global__ void mt_hire_copy_prev_idx(
+    const int32_t* __restrict__ u_idx_all,
+    int32_t* __restrict__ prev_idx,
+    int32_t* __restrict__ prev_cnt,
+    int n_tot
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx == 0) prev_cnt[0] = n_tot;
+    if (idx < n_tot) prev_idx[idx] = u_idx_all[idx];
+}
+
 extern "C" __global__ void mt_hire_scatter_add_rows_bf16(
     const __nv_bfloat16* __restrict__ src,
     const int32_t* __restrict__ row_idx,
     __nv_bfloat16* __restrict__ dst,
-    int U, int D, int accumulate
+    int U, int D, int accumulate,
+    const float* __restrict__ d_loss_ptr,
+    const float* __restrict__ inv_valid_ptr
 ) {
+    float g_sc = (d_loss_ptr != nullptr && inv_valid_ptr != nullptr) ? (d_loss_ptr[0] * inv_valid_ptr[0]) : 1.0f;
+    bool has_sc = (d_loss_ptr != nullptr && inv_valid_ptr != nullptr);
     if ((D & 15) == 0) {
         int n_blk16 = D >> 4;
         int64_t bi = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -202,15 +248,24 @@ extern "C" __global__ void mt_hire_scatter_add_rows_bf16(
         int v = row_idx[u];
         const __nv_bfloat16* sp = src + (int64_t)u * D + (b << 4);
         __nv_bfloat16* dp = dst + (int64_t)v * D + (b << 4);
-        if (!accumulate) {
+        if (!accumulate && !has_sc) {
             st_global_256_safe(dp, ld_global_256_safe(sp));
         } else {
-            float s[16], d[16];
+            float s[16];
             ptx_load_bf16x16(sp, s);
-            ptx_load_bf16x16(dp, d);
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) d[i] += s[i];
-            ptx_store_bf16x16(dp, d);
+            if (has_sc) {
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) s[i] *= g_sc;
+            }
+            if (!accumulate) {
+                ptx_store_bf16x16(dp, s);
+            } else {
+                float d[16];
+                ptx_load_bf16x16(dp, d);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) d[i] += s[i];
+                ptx_store_bf16x16(dp, d);
+            }
         }
     } else {
         int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -218,12 +273,36 @@ extern "C" __global__ void mt_hire_scatter_add_rows_bf16(
         int u = (int)(idx / D);
         int c = (int)(idx - (int64_t)u * D);
         int64_t dpos = (int64_t)row_idx[u] * D + c;
-        if (!accumulate) dst[dpos] = src[idx];
-        else dst[dpos] = __float2bfloat16(__bfloat162float(dst[dpos]) + __bfloat162float(src[idx]));
+        float sv = __bfloat162float(src[idx]) * (has_sc ? g_sc : 1.0f);
+        if (!accumulate) dst[dpos] = __float2bfloat16(sv);
+        else dst[dpos] = __float2bfloat16(__bfloat162float(dst[dpos]) + sv);
     }
 }
 
-// Kernel H5: 1-Pass Stage-2 Unbiased Horvitz-Thompson CE Fwd+Bwd In-Place
+extern "C" __global__ void mt_hire_scale_bf16_inplace(
+    __nv_bfloat16* __restrict__ data,
+    const float* __restrict__ d_loss_ptr,
+    const float* __restrict__ inv_valid_ptr,
+    int64_t n_elems
+) {
+    float g_sc = d_loss_ptr[0] * inv_valid_ptr[0];
+    int64_t n16 = n_elems >> 4;
+    int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t bi = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; bi < n16; bi += stride) {
+        __nv_bfloat16* p = data + (bi << 4);
+        float v[16];
+        ptx_load_bf16x16(p, v);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) v[i] *= g_sc;
+        ptx_store_bf16x16(p, v);
+    }
+    int64_t rem0 = n16 << 4;
+    for (int64_t i = rem0 + static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n_elems; i += stride) {
+        data[i] = __float2bfloat16(__bfloat162float(data[i]) * g_sc);
+    }
+}
+
+ // Kernel H5: 1-Pass Stage-2 Unbiased Horvitz-Thompson CE Fwd+Bwd In-Place
 extern "C" __global__ void mt_hire_stage2_ce_fwdbwd_tile(
     __nv_bfloat16* __restrict__ logits_tile,
     const int32_t* __restrict__ y_loc_tile,
@@ -231,7 +310,9 @@ extern "C" __global__ void mt_hire_stage2_ce_fwdbwd_tile(
     const float* __restrict__ meta_tail,
     float* __restrict__ loss_out,
     int T_tile, int U, int V_total,
-    float softcap, float z_loss_w, float label_smoothing, int do_bwd
+    float softcap, float z_loss_w, float label_smoothing, int do_bwd,
+    const float* __restrict__ d_loss_ptr,
+    const float* __restrict__ inv_valid_ptr
 ) {
     int t = blockIdx.x;
     if (t >= T_tile) return;
@@ -326,10 +407,15 @@ extern "C" __global__ void mt_hire_stage2_ce_fwdbwd_tile(
         float nm = fmaxf(loc_m, om);
         float s1 = (loc_d > 0.0f) ? (loc_d * fast_ex2_f32((loc_m - nm) * LOG2E_F)) : 0.0f;
         float s2 = (od > 0.0f)    ? (od    * fast_ex2_f32((om    - nm) * LOG2E_F)) : 0.0f;
-        loc_m = nm; loc_d = s1 + s2;
+        loc_m = nm;
+        loc_d = s1 + s2;
     }
     float wz = has_ls ? warp_reduce_sum(loc_sz) : 0.0f;
-    if (lane == 0) { s_wm[wid] = loc_m; s_wd[wid] = loc_d; s_wz[wid] = wz; }
+    if (lane == 0) {
+        s_wm[wid] = loc_m;
+        s_wd[wid] = loc_d;
+        s_wz[wid] = wz;
+    }
     __syncthreads();
 
     __shared__ float s_lse_t;
@@ -362,6 +448,7 @@ extern "C" __global__ void mt_hire_stage2_ce_fwdbwd_tile(
     float p_mult = 1.0f + 2.0f * z_loss_w * lse;
     float ls_bias = label_smoothing / (float)V_total;
     float y_sub = 1.0f - label_smoothing;
+    float g_sc = (d_loss_ptr != nullptr && inv_valid_ptr != nullptr) ? (d_loss_ptr[0] * inv_valid_ptr[0]) : 1.0f;
 
     if (aligned32) {
         for (int b = tid; b < n_blk16; b += bdim) {
@@ -383,33 +470,41 @@ extern "C" __global__ void mt_hire_stage2_ce_fwdbwd_tile(
                 float lb = is_tail ? (ls_bias * tail_w_lin) : ls_bias;
                 float gz = __fmaf_rn(p, p_mult, -lb);
                 if (j == y_loc) gz -= y_sub;
-                v[i] = gz * dcap;
+                v[i] = gz * dcap * g_sc;
             }
             ptx_store_bf16x16(row + j0, v);
         }
     } else {
         for (int j = tid; j < rem_start; j += bdim) {
             float raw = __bfloat162float(row[j]), z = raw, dcap = 1.0f;
-            if (has_cap) { float th = fast_tanh_f32(raw * inv_cap); z = softcap * th; dcap = 1.0f - th * th; }
+            if (has_cap) {
+                float th = fast_tanh_f32(raw * inv_cap);
+                z = softcap * th;
+                dcap = 1.0f - th * th;
+            }
             bool is_tail = (j >= n_S);
             float zw = is_tail ? (z + tail_log_w) : z;
             float p = fast_ex2_f32((zw - lse) * LOG2E_F);
             float lb = is_tail ? (ls_bias * tail_w_lin) : ls_bias;
             float gz = __fmaf_rn(p, p_mult, -lb);
             if (j == y_loc) gz -= y_sub;
-            row[j] = __float2bfloat16(gz * dcap);
+            row[j] = __float2bfloat16(gz * dcap * g_sc);
         }
     }
     for (int j = rem_start + tid; j < U; j += bdim) {
         float raw = __bfloat162float(row[j]), z = raw, dcap = 1.0f;
-        if (has_cap) { float th = fast_tanh_f32(raw * inv_cap); z = softcap * th; dcap = 1.0f - th * th; }
+        if (has_cap) {
+            float th = fast_tanh_f32(raw * inv_cap);
+            z = softcap * th;
+            dcap = 1.0f - th * th;
+        }
         bool is_tail = (j >= n_S);
         float zw = is_tail ? (z + tail_log_w) : z;
         float p = fast_ex2_f32((zw - lse) * LOG2E_F);
         float lb = is_tail ? (ls_bias * tail_w_lin) : ls_bias;
         float gz = __fmaf_rn(p, p_mult, -lb);
         if (j == y_loc) gz -= y_sub;
-        row[j] = __float2bfloat16(gz * dcap);
+        row[j] = __float2bfloat16(gz * dcap * g_sc);
     }
 }
 

@@ -1,25 +1,25 @@
-// SM121A (Blackwell GB10) 256-bit Global L2 Norm, NaN/Inf Detection & Fused Clip-Scale Kernels:
-//   - Bit-exact NaN (bit0) / Inf (bit1) flags via SHFL.BFLY block OR reduction
-//   - Dual-accumulator FP32 L2 norm-sq with 64KB chunk streaming (231+ GB/s on GB10 LPDDR5X)
-//   - Device-side conditional clip-scale reading (norm_sq, nf_flags) directly from GPU L2
-// Strictly 0 register spills, zero duplicated PTX, zero magic shape hardcoding.
+ // SM121A (Blackwell GB10) 256-bit Global L2 Norm, NaN/Inf Detection & Fused Clip-Scale Kernels:
+ //   - Bit-exact NaN (bit0) / Inf (bit1) flags via SHFL.BFLY block OR reduction
+ //   - Dual-accumulator FP32 L2 norm-sq with 64KB chunk streaming (231+ GB/s on GB10 LPDDR5X)
+ //   - Device-side conditional clip-scale reading (norm_sq, nf_flags) directly from GPU L2
+ // Strictly 0 register spills, zero duplicated PTX, zero magic shape hardcoding.
 
 #include "train_common.cuh"
 
-// ============================================================================
-// Bit-Exact NaN/Inf Flags & Warp/Block OR Reduction (SHFL.BFLY)
-// ============================================================================
+ // ============================================================================
+ // Bit-Exact NaN/Inf Flags & Warp/Block OR Reduction (SHFL.BFLY)
+ // ============================================================================
 
 __device__ __forceinline__ uint32_t tu_nf_f32_bits(uint32_t u) {
     uint32_t mag = u & 0x7FFFFFFFu;
     if (mag < 0x7F800000u) return 0u;
-    return (mag == 0x7F800000u) ? 2u : 1u;  // bit0 = NaN, bit1 = Inf
+    return (mag == 0x7F800000u) ? 2u : 1u; // bit0 = NaN, bit1 = Inf
 }
 
 __device__ __forceinline__ uint32_t tu_nf_bf16_bits(uint16_t h) {
     uint32_t mag = static_cast<uint32_t>(h) & 0x7FFFu;
     if (mag < 0x7F80u) return 0u;
-    return (mag == 0x7F80u) ? 2u : 1u;  // bit0 = NaN, bit1 = Inf
+    return (mag == 0x7F80u) ? 2u : 1u; // bit0 = NaN, bit1 = Inf
 }
 
 __device__ __forceinline__ uint32_t tu_nf_bf16x2(uint32_t pk) {
@@ -49,9 +49,9 @@ __device__ __forceinline__ uint32_t tu_block_reduce_or_u32_256(uint32_t v) {
     return s_nf[0];
 }
 
-// ============================================================================
-// Dual-Accumulator 256-bit Norm-Sq Helpers
-// ============================================================================
+ // ============================================================================
+ // Dual-Accumulator 256-bit Norm-Sq Helpers
+ // ============================================================================
 
 __device__ __forceinline__ void tu_norm_bf16_vec16_aligned(
     const __nv_bfloat16* __restrict__ p, float& acc0, float& acc1, uint32_t& nf
@@ -66,14 +66,30 @@ __device__ __forceinline__ void tu_norm_bf16_vec16_aligned(
             | tu_nf_bf16x2(v.x4) | tu_nf_bf16x2(v.x5) | tu_nf_bf16x2(v.x6) | tu_nf_bf16x2(v.x7);
     }
     float a, b;
-    bf16x2_to_f32x2(v.x0, a, b); acc0 = fmaf(a, a, acc0); acc1 = fmaf(b, b, acc1);
-    bf16x2_to_f32x2(v.x1, a, b); acc0 = fmaf(a, a, acc0); acc1 = fmaf(b, b, acc1);
-    bf16x2_to_f32x2(v.x2, a, b); acc0 = fmaf(a, a, acc0); acc1 = fmaf(b, b, acc1);
-    bf16x2_to_f32x2(v.x3, a, b); acc0 = fmaf(a, a, acc0); acc1 = fmaf(b, b, acc1);
-    bf16x2_to_f32x2(v.x4, a, b); acc0 = fmaf(a, a, acc0); acc1 = fmaf(b, b, acc1);
-    bf16x2_to_f32x2(v.x5, a, b); acc0 = fmaf(a, a, acc0); acc1 = fmaf(b, b, acc1);
-    bf16x2_to_f32x2(v.x6, a, b); acc0 = fmaf(a, a, acc0); acc1 = fmaf(b, b, acc1);
-    bf16x2_to_f32x2(v.x7, a, b); acc0 = fmaf(a, a, acc0); acc1 = fmaf(b, b, acc1);
+    bf16x2_to_f32x2(v.x0, a, b);
+    acc0 = fmaf(a, a, acc0);
+    acc1 = fmaf(b, b, acc1);
+    bf16x2_to_f32x2(v.x1, a, b);
+    acc0 = fmaf(a, a, acc0);
+    acc1 = fmaf(b, b, acc1);
+    bf16x2_to_f32x2(v.x2, a, b);
+    acc0 = fmaf(a, a, acc0);
+    acc1 = fmaf(b, b, acc1);
+    bf16x2_to_f32x2(v.x3, a, b);
+    acc0 = fmaf(a, a, acc0);
+    acc1 = fmaf(b, b, acc1);
+    bf16x2_to_f32x2(v.x4, a, b);
+    acc0 = fmaf(a, a, acc0);
+    acc1 = fmaf(b, b, acc1);
+    bf16x2_to_f32x2(v.x5, a, b);
+    acc0 = fmaf(a, a, acc0);
+    acc1 = fmaf(b, b, acc1);
+    bf16x2_to_f32x2(v.x6, a, b);
+    acc0 = fmaf(a, a, acc0);
+    acc1 = fmaf(b, b, acc1);
+    bf16x2_to_f32x2(v.x7, a, b);
+    acc0 = fmaf(a, a, acc0);
+    acc1 = fmaf(b, b, acc1);
 }
 
 __device__ __forceinline__ void tu_norm_f32_vec8_aligned(
@@ -92,10 +108,14 @@ __device__ __forceinline__ void tu_norm_f32_vec8_aligned(
     float f2 = __uint_as_float(v.x2), f3 = __uint_as_float(v.x3);
     float f4 = __uint_as_float(v.x4), f5 = __uint_as_float(v.x5);
     float f6 = __uint_as_float(v.x6), f7 = __uint_as_float(v.x7);
-    acc0 = fmaf(f0, f0, acc0); acc1 = fmaf(f1, f1, acc1);
-    acc0 = fmaf(f2, f2, acc0); acc1 = fmaf(f3, f3, acc1);
-    acc0 = fmaf(f4, f4, acc0); acc1 = fmaf(f5, f5, acc1);
-    acc0 = fmaf(f6, f6, acc0); acc1 = fmaf(f7, f7, acc1);
+    acc0 = fmaf(f0, f0, acc0);
+    acc1 = fmaf(f1, f1, acc1);
+    acc0 = fmaf(f2, f2, acc0);
+    acc1 = fmaf(f3, f3, acc1);
+    acc0 = fmaf(f4, f4, acc0);
+    acc1 = fmaf(f5, f5, acc1);
+    acc0 = fmaf(f6, f6, acc0);
+    acc1 = fmaf(f7, f7, acc1);
 }
 
 __device__ __forceinline__ void tu_norm_bf16_step(
@@ -149,9 +169,9 @@ __device__ __forceinline__ bool tu_resolve_clip_scale(
     return true;
 }
 
-// ============================================================================
-// Single-Tensor Norm-Sq & Clip-Scale Entry Points
-// ============================================================================
+ // ============================================================================
+ // Single-Tensor Norm-Sq & Clip-Scale Entry Points
+ // ============================================================================
 
 extern "C" __global__ void mt_train_grad_norm_sq_bf16(
     const __nv_bfloat16* __restrict__ g, float* __restrict__ out_norm_sq, uint32_t* __restrict__ out_nf, int64_t N
@@ -219,9 +239,9 @@ extern "C" __global__ void mt_train_grad_clip_scale_f32(
     }
 }
 
-// ============================================================================
-// Single-Launch Multi-Tensor Persistent Norm-Sq & Clip-Scale Entry Points
-// ============================================================================
+ // ============================================================================
+ // Single-Launch Multi-Tensor Persistent Norm-Sq & Clip-Scale Entry Points
+ // ============================================================================
 
 extern "C" __global__ void mt_multi_grad_norm_sq(
     const MtTrainTensorDesc* __restrict__ descs,

@@ -7,8 +7,8 @@ from modeltape.ops._ctx import cdiv
 SM121_NUM_SMS = 48
 _L2_CAP_BYTES = 23 * 1024 * 1024
 _L2_EFF_BYTES = 20 * 1024 * 1024
-_L2_PIN_BYTES = 14 * 1024 * 1024
-_L2_PIN_BUDGET = 18.5 * 1024 * 1024
+_L2_PIN_BYTES = 16 * 1024 * 1024
+_L2_PIN_BUDGET = 19.5 * 1024 * 1024
 _L2_STRIP_CAP = 12 * 1024 * 1024
 _MAX_PARALLEL_SK_BYTES = 128 * 1024 * 1024
 
@@ -20,7 +20,7 @@ def _choose_tile_m(M: int, N: int) -> int:
 def _bs_smem_bytes(mode: int, tile_m: int, use_tma_epi: bool) -> int:
     is_sparse, is_mxfp8 = mode in (1, 3), mode in (2, 3)
     b_kb = 128 if is_sparse else 64
-    sf_b = 4 if is_mxfp8 else 8
+    sf_b = 0 if mode == 6 else (4 if is_mxfp8 else 8)
     e_b = 16 if is_sparse else 0
     stages = (2 if tile_m == 256 else 3) if is_sparse else (3 if tile_m == 256 else 4)
     sc_b = 16384 if use_tma_epi else 8192
@@ -56,11 +56,13 @@ def _plan_l2_single_pass(
 
     if total_a <= _L2_PIN_BYTES and total_b > total_a:
         grp_n = max(1, min(num_n, 8, int((_L2_PIN_BUDGET - total_a) // max(1.0, bytes_per_n))))
-        pol = 1 if total_b > max(40 * 1024 * 1024, 3.0 * total_a) else 3
+        # Never mark B evict_first when num_m > 1: each active strip of B is reused num_m times!
+        pol = 1 if num_m <= 1 else 3
         return grp_n, 1, pol, total_a + total_b
     if total_b <= _L2_PIN_BYTES and total_a >= total_b:
         grp_m = max(1, min(num_m, 8, int((_L2_PIN_BUDGET - total_b) // max(1.0, bytes_per_m))))
-        pol = 2 if total_a > max(40 * 1024 * 1024, 3.0 * total_b) else 3
+        # Never mark A evict_first when num_n > 1: each active strip of A is reused num_n times!
+        pol = 2 if num_n <= 1 else 3
         return grp_m, 0, pol, total_a + total_b
 
     grp_m = max(1, min(num_m, 8, int(_L2_STRIP_CAP // max(1.0, bytes_per_m))))
@@ -114,11 +116,11 @@ def _plan_l2_and_splitk(
     wave_eff1 = total_tiles / float(cdiv(total_tiles, SM121_NUM_SMS) * SM121_NUM_SMS)
     best_time = max((flops / peak_flops) / wave_eff1, base_dram / bw_bps)
 
-    # 1. Parallel FP32 Split-K: wins when SMs are genuinely starved (total_tiles < 48) and C fits in L2
-    if allow_parallel_sk and total_tiles < SM121_NUM_SMS and num_k_tiles >= 16:
+    # 1. Parallel FP32 Split-K: wins when SMs are starved OR wave-quantized (wave_eff < 0.85) and C fits in budget
+    if allow_parallel_sk and (total_tiles < SM121_NUM_SMS or wave_eff1 < 0.85) and num_k_tiles >= 16:
         c_f32_bytes = M * N * 4
         for s in (2, 3, 4, 6, 8):
-            if num_k_tiles < s * 4 or (s * c_f32_bytes) > 8 * 1024 * 1024:
+            if num_k_tiles < s * 4 or (s * c_f32_bytes) > 24 * 1024 * 1024:
                 continue
             g_s, sw_s, pol_s, slice_dram = _plan_l2_single_pass(
                 num_m, num_n, total_a / s, total_b / s, bpm / s, bpn / s

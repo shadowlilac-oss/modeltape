@@ -1,5 +1,5 @@
 #pragma once
-// Shared ragged document cursor & K=4 pair helpers for CausalConv1d+SiLU kernels.
+ // Shared ragged document cursor & K=4 pair helpers for CausalConv1d+SiLU kernels.
 
 #include <cuda_bf16.h>
 #include <stdint.h>
@@ -40,19 +40,27 @@ __device__ __forceinline__ uint32_t conv_step_pair_k4(
 ) {
     float a0, a1, xv0, xv1, wv0, wv1;
     bf16x2_to_f32x2(bx, a0, a1);
-    bf16x2_to_f32x2(x0, xv0, xv1); bf16x2_to_f32x2(w0, wv0, wv1);
-    a0 = __fmaf_rn(xv0, wv0, a0); a1 = __fmaf_rn(xv1, wv1, a1);
+    bf16x2_to_f32x2(x0, xv0, xv1);
+    bf16x2_to_f32x2(w0, wv0, wv1);
+    a0 = __fmaf_rn(xv0, wv0, a0);
+    a1 = __fmaf_rn(xv1, wv1, a1);
     if (m1) {
-        bf16x2_to_f32x2(x1, xv0, xv1); bf16x2_to_f32x2(w1, wv0, wv1);
-        a0 = __fmaf_rn(xv0, wv0, a0); a1 = __fmaf_rn(xv1, wv1, a1);
+        bf16x2_to_f32x2(x1, xv0, xv1);
+        bf16x2_to_f32x2(w1, wv0, wv1);
+        a0 = __fmaf_rn(xv0, wv0, a0);
+        a1 = __fmaf_rn(xv1, wv1, a1);
     }
     if (m2) {
-        bf16x2_to_f32x2(x2, xv0, xv1); bf16x2_to_f32x2(w2, wv0, wv1);
-        a0 = __fmaf_rn(xv0, wv0, a0); a1 = __fmaf_rn(xv1, wv1, a1);
+        bf16x2_to_f32x2(x2, xv0, xv1);
+        bf16x2_to_f32x2(w2, wv0, wv1);
+        a0 = __fmaf_rn(xv0, wv0, a0);
+        a1 = __fmaf_rn(xv1, wv1, a1);
     }
     if (m3) {
-        bf16x2_to_f32x2(x3, xv0, xv1); bf16x2_to_f32x2(w3, wv0, wv1);
-        a0 = __fmaf_rn(xv0, wv0, a0); a1 = __fmaf_rn(xv1, wv1, a1);
+        bf16x2_to_f32x2(x3, xv0, xv1);
+        bf16x2_to_f32x2(w3, wv0, wv1);
+        a0 = __fmaf_rn(xv0, wv0, a0);
+        a1 = __fmaf_rn(xv1, wv1, a1);
     }
     if (apply_silu) {
         a0 = fast_silu_f32(a0);

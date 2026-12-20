@@ -67,7 +67,7 @@ extern "C" __global__ void mt_laprop_adamw_step(
     float* __restrict__ v_f32,                   // [N]
     int64_t N,
     float lr, float beta1, float beta2, float eps, float wd,
-    float bc1, float bc2, float eco_alpha, int mom_mode, uint32_t rng_seed
+    float bc1, float bc2, float eco_alpha, int mom_mode, uint32_t coord_seed, uint32_t step_t
 ) {
     int64_t blk = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int64_t base = blk * 16;
@@ -132,6 +132,6 @@ extern "C" __global__ void mt_laprop_adamw_step(
                 m[i] -= corr;
             }
         }
-        store_mom_blk16(mom_mode, m_data, m_scale, blk, m, rng_seed);
+        store_mom_blk16(mom_mode, m_data, m_scale, blk, m, coord_seed, step_t);
     }
 }

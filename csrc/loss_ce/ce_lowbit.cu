@@ -1,17 +1,17 @@
-// SM121A (Blackwell GB10) Low-Bit Exact Chunked Cross-Entropy Support Kernels
-// (NVFP4 / MXFP8 / Hybrid L2-tiled exact CE):
-//   1. `mt_ce_tile_bwd_boost_inplace`: 256-bit fused dZ = boost * (softmax(Z) - onehot) with
-//      softcap / z_loss / label_smoothing / ignore_index so NVFP4 E2M1 preserves small probabilities!
-//   2. `mt_ce_axpy_scaled_bf16`: 256-bit streaming dst = (d_loss * inv_valid * scale) * src + beta * dst
-//      (100% GPU-resident, zero CPU sync, CUDA-Graph safe!).
+ // SM121A (Blackwell GB10) Low-Bit Exact Chunked Cross-Entropy Support Kernels
+ // (NVFP4 / MXFP8 / Hybrid L2-tiled exact CE):
+ //   1. `mt_ce_tile_bwd_boost_inplace`: 256-bit fused dZ = boost * (softmax(Z) - onehot) with
+ //      softcap / z_loss / label_smoothing / ignore_index so NVFP4 E2M1 preserves small probabilities!
+ //   2. `mt_ce_axpy_scaled_bf16`: 256-bit streaming dst = (d_loss * inv_valid * scale) * src + beta * dst
+ //      (100% GPU-resident, zero CPU sync, CUDA-Graph safe!).
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include "common/ptx/ptx_math.cuh"
 #include "common/ptx/ptx_mem.cuh"
 #include "common/ptx/ptx_quant.cuh"
 
-// In-place boosted backward gradient over a [T_tile, V_tile] logits tile.
-// Grid: (T_tile,), Block: (128,)
+ // In-place boosted backward gradient over a [T_tile, V_tile] logits tile.
+ // Grid: (T_tile,), Block: (128,)
 extern "C" __global__ void mt_ce_tile_bwd_boost_inplace(
     __nv_bfloat16* __restrict__ logits_tile,
     const int32_t* __restrict__ targets_tile,
@@ -71,7 +71,11 @@ extern "C" __global__ void mt_ce_tile_bwd_boost_inplace(
     } else {
         for (int j = tid; j < rem_start; j += bdim) {
             float raw = __bfloat162float(row[j]), z = raw, dcap = 1.0f;
-            if (has_cap) { float th = fast_tanh_f32(raw * inv_cap); z = softcap * th; dcap = 1.0f - th * th; }
+            if (has_cap) {
+                float th = fast_tanh_f32(raw * inv_cap);
+                z = softcap * th;
+                dcap = 1.0f - th * th;
+            }
             float p = fast_ex2_f32((z - lse) * LOG2E_F);
             float gz = __fmaf_rn(p, p_mult, -ls_bias);
             if (j == y_local) gz -= y_sub;
@@ -80,7 +84,11 @@ extern "C" __global__ void mt_ce_tile_bwd_boost_inplace(
     }
     for (int j = rem_start + tid; j < V_tile; j += bdim) {
         float raw = __bfloat162float(row[j]), z = raw, dcap = 1.0f;
-        if (has_cap) { float th = fast_tanh_f32(raw * inv_cap); z = softcap * th; dcap = 1.0f - th * th; }
+        if (has_cap) {
+            float th = fast_tanh_f32(raw * inv_cap);
+            z = softcap * th;
+            dcap = 1.0f - th * th;
+        }
         float p = fast_ex2_f32((z - lse) * LOG2E_F);
         float gz = __fmaf_rn(p, p_mult, -ls_bias);
         if (j == y_local) gz -= y_sub;
@@ -88,8 +96,8 @@ extern "C" __global__ void mt_ce_tile_bwd_boost_inplace(
     }
 }
 
-// 256-bit streaming GPU-scaled AXPY: dst[i] = (d_loss[0] * inv_valid[0] * scale_const) * src[i] + beta * dst[i].
-// Grid: (cdiv((N >> 4) + 1, 256),), Block: (256,)
+ // 256-bit streaming GPU-scaled AXPY: dst[i] = (d_loss[0] * inv_valid[0] * scale_const) * src[i] + beta * dst[i].
+ // Grid: (cdiv((N >> 4) + 1, 256),), Block: (256,)
 extern "C" __global__ void mt_ce_axpy_scaled_bf16(
     __nv_bfloat16* __restrict__ dst,
     const __nv_bfloat16* __restrict__ src,

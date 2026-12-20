@@ -1,5 +1,5 @@
-// SM121A (Blackwell GB10) Native HF Source Dequantizers -> BF16 (FP8, NVFP4, MXFP4, FP6, MXFP8).
-// Zero spills, pure csrc/common/*.cuh primitives via weights_common.cuh.
+ // SM121A (Blackwell GB10) Native HF Source Dequantizers -> BF16 (FP8, NVFP4, MXFP4, FP6, MXFP8).
+ // Zero spills, pure csrc/common/*.cuh primitives via weights_common.cuh.
 
 #include "weights_common.cuh"
 
@@ -39,14 +39,22 @@ extern "C" __global__ void mt_wq_dequant_fp8_to_bf16(
             u32x4 pk = ld_global_128_safe(w_row);
             u32x8 out;
             float f0, f1;
-            dequant_e4m3x2_to_f32x2((uint16_t)(pk.x0 & 0xffffu), sc, f0, f1); out.x0 = f32x2_to_bf16x2(f0, f1);
-            dequant_e4m3x2_to_f32x2((uint16_t)(pk.x0 >> 16),     sc, f0, f1); out.x1 = f32x2_to_bf16x2(f0, f1);
-            dequant_e4m3x2_to_f32x2((uint16_t)(pk.x1 & 0xffffu), sc, f0, f1); out.x2 = f32x2_to_bf16x2(f0, f1);
-            dequant_e4m3x2_to_f32x2((uint16_t)(pk.x1 >> 16),     sc, f0, f1); out.x3 = f32x2_to_bf16x2(f0, f1);
-            dequant_e4m3x2_to_f32x2((uint16_t)(pk.x2 & 0xffffu), sc, f0, f1); out.x4 = f32x2_to_bf16x2(f0, f1);
-            dequant_e4m3x2_to_f32x2((uint16_t)(pk.x2 >> 16),     sc, f0, f1); out.x5 = f32x2_to_bf16x2(f0, f1);
-            dequant_e4m3x2_to_f32x2((uint16_t)(pk.x3 & 0xffffu), sc, f0, f1); out.x6 = f32x2_to_bf16x2(f0, f1);
-            dequant_e4m3x2_to_f32x2((uint16_t)(pk.x3 >> 16),     sc, f0, f1); out.x7 = f32x2_to_bf16x2(f0, f1);
+            dequant_e4m3x2_to_f32x2((uint16_t)(pk.x0 & 0xffffu), sc, f0, f1);
+            out.x0 = f32x2_to_bf16x2(f0, f1);
+            dequant_e4m3x2_to_f32x2((uint16_t)(pk.x0 >> 16),     sc, f0, f1);
+            out.x1 = f32x2_to_bf16x2(f0, f1);
+            dequant_e4m3x2_to_f32x2((uint16_t)(pk.x1 & 0xffffu), sc, f0, f1);
+            out.x2 = f32x2_to_bf16x2(f0, f1);
+            dequant_e4m3x2_to_f32x2((uint16_t)(pk.x1 >> 16),     sc, f0, f1);
+            out.x3 = f32x2_to_bf16x2(f0, f1);
+            dequant_e4m3x2_to_f32x2((uint16_t)(pk.x2 & 0xffffu), sc, f0, f1);
+            out.x4 = f32x2_to_bf16x2(f0, f1);
+            dequant_e4m3x2_to_f32x2((uint16_t)(pk.x2 >> 16),     sc, f0, f1);
+            out.x5 = f32x2_to_bf16x2(f0, f1);
+            dequant_e4m3x2_to_f32x2((uint16_t)(pk.x3 & 0xffffu), sc, f0, f1);
+            out.x6 = f32x2_to_bf16x2(f0, f1);
+            dequant_e4m3x2_to_f32x2((uint16_t)(pk.x3 >> 16),     sc, f0, f1);
+            out.x7 = f32x2_to_bf16x2(f0, f1);
             st_global_256_safe(d_row, out);
             return;
         }
@@ -156,26 +164,50 @@ extern "C" __global__ void mt_wq_dequant_fp6_e2m3_to_bf16(
     float f0, f1;
     if (base + 16 <= N) {
         u32x8 out;
-        dec2(p0, 0,  f0, f1); out.x0 = f32x2_to_bf16x2(f0, f1);
-        dec2(p0, 12, f0, f1); out.x1 = f32x2_to_bf16x2(f0, f1);
-        dec2(p1, 0,  f0, f1); out.x2 = f32x2_to_bf16x2(f0, f1);
-        dec2(p1, 12, f0, f1); out.x3 = f32x2_to_bf16x2(f0, f1);
-        dec2(p2, 0,  f0, f1); out.x4 = f32x2_to_bf16x2(f0, f1);
-        dec2(p2, 12, f0, f1); out.x5 = f32x2_to_bf16x2(f0, f1);
-        dec2(p3, 0,  f0, f1); out.x6 = f32x2_to_bf16x2(f0, f1);
-        dec2(p3, 12, f0, f1); out.x7 = f32x2_to_bf16x2(f0, f1);
+        dec2(p0, 0,  f0, f1);
+        out.x0 = f32x2_to_bf16x2(f0, f1);
+        dec2(p0, 12, f0, f1);
+        out.x1 = f32x2_to_bf16x2(f0, f1);
+        dec2(p1, 0,  f0, f1);
+        out.x2 = f32x2_to_bf16x2(f0, f1);
+        dec2(p1, 12, f0, f1);
+        out.x3 = f32x2_to_bf16x2(f0, f1);
+        dec2(p2, 0,  f0, f1);
+        out.x4 = f32x2_to_bf16x2(f0, f1);
+        dec2(p2, 12, f0, f1);
+        out.x5 = f32x2_to_bf16x2(f0, f1);
+        dec2(p3, 0,  f0, f1);
+        out.x6 = f32x2_to_bf16x2(f0, f1);
+        dec2(p3, 12, f0, f1);
+        out.x7 = f32x2_to_bf16x2(f0, f1);
         st_global_256_safe(dst_bf16 + base, out);
     } else {
         int64_t rem = N - base;
         float tmp0, tmp1;
-        dec2(p0, 0,  tmp0, tmp1); if (rem > 0) dst_bf16[base+0] = __float2bfloat16(tmp0); if (rem > 1) dst_bf16[base+1] = __float2bfloat16(tmp1);
-        dec2(p0, 12, tmp0, tmp1); if (rem > 2) dst_bf16[base+2] = __float2bfloat16(tmp0); if (rem > 3) dst_bf16[base+3] = __float2bfloat16(tmp1);
-        dec2(p1, 0,  tmp0, tmp1); if (rem > 4) dst_bf16[base+4] = __float2bfloat16(tmp0); if (rem > 5) dst_bf16[base+5] = __float2bfloat16(tmp1);
-        dec2(p1, 12, tmp0, tmp1); if (rem > 6) dst_bf16[base+6] = __float2bfloat16(tmp0); if (rem > 7) dst_bf16[base+7] = __float2bfloat16(tmp1);
-        dec2(p2, 0,  tmp0, tmp1); if (rem > 8) dst_bf16[base+8] = __float2bfloat16(tmp0); if (rem > 9) dst_bf16[base+9] = __float2bfloat16(tmp1);
-        dec2(p2, 12, tmp0, tmp1); if (rem > 10) dst_bf16[base+10] = __float2bfloat16(tmp0); if (rem > 11) dst_bf16[base+11] = __float2bfloat16(tmp1);
-        dec2(p3, 0,  tmp0, tmp1); if (rem > 12) dst_bf16[base+12] = __float2bfloat16(tmp0); if (rem > 13) dst_bf16[base+13] = __float2bfloat16(tmp1);
-        dec2(p3, 12, tmp0, tmp1); if (rem > 14) dst_bf16[base+14] = __float2bfloat16(tmp0); if (rem > 15) dst_bf16[base+15] = __float2bfloat16(tmp1);
+        dec2(p0, 0,  tmp0, tmp1);
+        if (rem > 0) dst_bf16[base+0] = __float2bfloat16(tmp0);
+        if (rem > 1) dst_bf16[base+1] = __float2bfloat16(tmp1);
+        dec2(p0, 12, tmp0, tmp1);
+        if (rem > 2) dst_bf16[base+2] = __float2bfloat16(tmp0);
+        if (rem > 3) dst_bf16[base+3] = __float2bfloat16(tmp1);
+        dec2(p1, 0,  tmp0, tmp1);
+        if (rem > 4) dst_bf16[base+4] = __float2bfloat16(tmp0);
+        if (rem > 5) dst_bf16[base+5] = __float2bfloat16(tmp1);
+        dec2(p1, 12, tmp0, tmp1);
+        if (rem > 6) dst_bf16[base+6] = __float2bfloat16(tmp0);
+        if (rem > 7) dst_bf16[base+7] = __float2bfloat16(tmp1);
+        dec2(p2, 0,  tmp0, tmp1);
+        if (rem > 8) dst_bf16[base+8] = __float2bfloat16(tmp0);
+        if (rem > 9) dst_bf16[base+9] = __float2bfloat16(tmp1);
+        dec2(p2, 12, tmp0, tmp1);
+        if (rem > 10) dst_bf16[base+10] = __float2bfloat16(tmp0);
+        if (rem > 11) dst_bf16[base+11] = __float2bfloat16(tmp1);
+        dec2(p3, 0,  tmp0, tmp1);
+        if (rem > 12) dst_bf16[base+12] = __float2bfloat16(tmp0);
+        if (rem > 13) dst_bf16[base+13] = __float2bfloat16(tmp1);
+        dec2(p3, 12, tmp0, tmp1);
+        if (rem > 14) dst_bf16[base+14] = __float2bfloat16(tmp0);
+        if (rem > 15) dst_bf16[base+15] = __float2bfloat16(tmp1);
     }
 }
 
@@ -195,14 +227,22 @@ extern "C" __global__ void mt_wq_dequant_mxfp8_to_bf16(
         u32x4 pk = ld_global_128_safe(qp);
         u32x8 out;
         float f0, f1;
-        dequant_e4m3x2_to_f32x2((uint16_t)(pk.x0 & 0xffffu), sc, f0, f1); out.x0 = f32x2_to_bf16x2(f0, f1);
-        dequant_e4m3x2_to_f32x2((uint16_t)(pk.x0 >> 16),     sc, f0, f1); out.x1 = f32x2_to_bf16x2(f0, f1);
-        dequant_e4m3x2_to_f32x2((uint16_t)(pk.x1 & 0xffffu), sc, f0, f1); out.x2 = f32x2_to_bf16x2(f0, f1);
-        dequant_e4m3x2_to_f32x2((uint16_t)(pk.x1 >> 16),     sc, f0, f1); out.x3 = f32x2_to_bf16x2(f0, f1);
-        dequant_e4m3x2_to_f32x2((uint16_t)(pk.x2 & 0xffffu), sc, f0, f1); out.x4 = f32x2_to_bf16x2(f0, f1);
-        dequant_e4m3x2_to_f32x2((uint16_t)(pk.x2 >> 16),     sc, f0, f1); out.x5 = f32x2_to_bf16x2(f0, f1);
-        dequant_e4m3x2_to_f32x2((uint16_t)(pk.x3 & 0xffffu), sc, f0, f1); out.x6 = f32x2_to_bf16x2(f0, f1);
-        dequant_e4m3x2_to_f32x2((uint16_t)(pk.x3 >> 16),     sc, f0, f1); out.x7 = f32x2_to_bf16x2(f0, f1);
+        dequant_e4m3x2_to_f32x2((uint16_t)(pk.x0 & 0xffffu), sc, f0, f1);
+        out.x0 = f32x2_to_bf16x2(f0, f1);
+        dequant_e4m3x2_to_f32x2((uint16_t)(pk.x0 >> 16),     sc, f0, f1);
+        out.x1 = f32x2_to_bf16x2(f0, f1);
+        dequant_e4m3x2_to_f32x2((uint16_t)(pk.x1 & 0xffffu), sc, f0, f1);
+        out.x2 = f32x2_to_bf16x2(f0, f1);
+        dequant_e4m3x2_to_f32x2((uint16_t)(pk.x1 >> 16),     sc, f0, f1);
+        out.x3 = f32x2_to_bf16x2(f0, f1);
+        dequant_e4m3x2_to_f32x2((uint16_t)(pk.x2 & 0xffffu), sc, f0, f1);
+        out.x4 = f32x2_to_bf16x2(f0, f1);
+        dequant_e4m3x2_to_f32x2((uint16_t)(pk.x2 >> 16),     sc, f0, f1);
+        out.x5 = f32x2_to_bf16x2(f0, f1);
+        dequant_e4m3x2_to_f32x2((uint16_t)(pk.x3 & 0xffffu), sc, f0, f1);
+        out.x6 = f32x2_to_bf16x2(f0, f1);
+        dequant_e4m3x2_to_f32x2((uint16_t)(pk.x3 >> 16),     sc, f0, f1);
+        out.x7 = f32x2_to_bf16x2(f0, f1);
         st_global_256_safe(dst_bf16 + base, out);
     } else {
         int64_t rem = N - base;

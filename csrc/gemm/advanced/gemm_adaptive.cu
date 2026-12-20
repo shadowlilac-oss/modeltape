@@ -81,7 +81,7 @@ __device__ __forceinline__ void mt_gemm_nvfp4_adaptive_impl(
         gemm_clc_init_mbars<AB_STAGES>(
             sbase + OFF_FULL_MB, sbase + OFF_EMPTY_MB,
             sbase + OFF_CLC_MB, sbase + OFF_CLCT_MB, sbase + OFF_CLCD_MB,
-            1u, 256u
+            1u, 8u
         );
         ptx_mbar_init(sbase + OFF_P2F_MB, 1u);
         ptx_mbar_init(sbase + OFF_P2E_MB, 8u);
@@ -110,34 +110,35 @@ __device__ __forceinline__ void mt_gemm_nvfp4_adaptive_impl(
             int seq = 0;
             uint32_t clc_par0 = 0u, clc_par1 = 0u, done_par0 = 0u, done_par1 = 0u;
 
-            if (lane == 0) {
+            if (ptx_elect_sync()) {
                 gemm_clc_producer_start(
                     sbase + OFF_CLC_MB, sbase + OFF_CLCT_MB, sbase + OFF_CLC_RESP, clc_tile_id_ptr, tile_id
                 );
             }
+            ptx_bar_warp_sync();
+            ptx_pdl_wait();
 
             while (tile_id >= 0) {
                 if constexpr (ALIAS_SC) {
-                    if (seq > 0 && lane == 0) {
+                    if (seq > 0 && ptx_elect_sync()) {
                         ptx_mbar_wait_parity_acquire_cta(sbase + OFF_EPI_MB, epi_par);
                         epi_par ^= 1u;
                     }
+                    ptx_bar_warp_sync();
                 }
                 int m_tile, n_tile;
                 ptx_serpentine_tile_2d(tile_id, num_m_tiles, num_n_tiles, swz_grp, sweep_m, m_tile, n_tile);
 
                 for (int k_tile = 0; k_tile < num_k_tiles; ++k_tile) {
-                    if (p_cnt >= AB_STAGES) {
-                        if (lane == 0) {
+                    uint64_t tm = static_cast<uint64_t>(m_tile) * num_k_tiles + k_tile;
+                    uint64_t tn = static_cast<uint64_t>(n_tile) * num_k_tiles + k_tile;
+                    if (ptx_elect_sync()) {
+                        if (p_cnt >= AB_STAGES) {
                             ptx_mbar_wait_parity_acquire_cta(
                                 sbase + OFF_EMPTY_MB + static_cast<uint32_t>(p_idx) * 8u,
                                 static_cast<uint32_t>(p_par ^ 1)
                             );
                         }
-                    }
-                    uint64_t tm = static_cast<uint64_t>(m_tile) * num_k_tiles + k_tile;
-                    uint64_t tn = static_cast<uint64_t>(n_tile) * num_k_tiles + k_tile;
-                    if (lane == 0) {
                         uint32_t bar = sbase + OFF_FULL_MB + static_cast<uint32_t>(p_idx) * 8u;
                         ptx_mbar_arrive_expect_tx_release_cta(bar, TOTAL_TX);
                         ptx_tma_load_2d_hint(sbase + OFF_A + p_idx * A_STG_B, tmap_a, k_tile * A_K_BYTES, m_tile * TILE_M, bar, pol_last);
@@ -145,20 +146,21 @@ __device__ __forceinline__ void mt_gemm_nvfp4_adaptive_impl(
                         ptx_cp_async_bulk_g2s_oob_hint(sbase + OFF_SFA + p_idx * SFA_STG_B, sfa_gbase + tm * SFA_STG_B, SFA_STG_B, bar, pol_last);
                         ptx_cp_async_bulk_g2s_oob_hint(sbase + OFF_SFB + p_idx * SFB_STG_B, sfb_gbase + tn * SFB_STG_B, SFB_STG_B, bar, pol_last);
                         ptx_cp_async_bulk_g2s_oob_hint(sbase + OFF_E   + p_idx * E_STG_B,   e_gbase   + tm * E_STG_B,   E_STG_B,   bar, pol_last);
-                    }
 
-                    // Conditional Pass-2 prefetch for high-residual (m_tile, k_tile) blocks only
-                    if (lane == 0 && gPass2Scale[tm] > 0.0f) {
-                        if (p2_in_flight) {
-                            ptx_mbar_wait_parity_acquire_cta(sbase + OFF_P2E_MB, p2_empty_par);
-                            p2_empty_par ^= 1u;
+                        // Conditional Pass-2 prefetch for high-residual (m_tile, k_tile) blocks only
+                        if (gPass2Scale[tm] > 0.0f) {
+                            if (p2_in_flight) {
+                                ptx_mbar_wait_parity_acquire_cta(sbase + OFF_P2E_MB, p2_empty_par);
+                                p2_empty_par ^= 1u;
+                            }
+                            p2_in_flight = 1;
+                            uint32_t p2b = sbase + OFF_P2F_MB;
+                            ptx_mbar_arrive_expect_tx_release_cta(p2b, P2_TX);
+                            ptx_tma_load_2d_hint(sbase + OFF_A2, tmap_a2, k_tile * A_K_BYTES, m_tile * TILE_M, p2b, pol_last);
+                            ptx_cp_async_bulk_g2s_oob_hint(sbase + OFF_SFA2, sfa2_gbase + tm * SFA_STG_B, SFA_STG_B, p2b, pol_last);
                         }
-                        p2_in_flight = 1;
-                        uint32_t p2b = sbase + OFF_P2F_MB;
-                        ptx_mbar_arrive_expect_tx_release_cta(p2b, P2_TX);
-                        ptx_tma_load_2d_hint(sbase + OFF_A2, tmap_a2, k_tile * A_K_BYTES, m_tile * TILE_M, p2b, pol_last);
-                        ptx_cp_async_bulk_g2s_oob_hint(sbase + OFF_SFA2, sfa2_gbase + tm * SFA_STG_B, SFA_STG_B, p2b, pol_last);
                     }
+                    ptx_bar_warp_sync();
                     ++p_cnt;
                     ++p_idx;
                     if (p_idx == AB_STAGES) { p_idx = 0; p_par ^= 1; }
@@ -169,6 +171,7 @@ __device__ __forceinline__ void mt_gemm_nvfp4_adaptive_impl(
                     clc_tile_id_ptr, lane, seq, clc_par0, clc_par1, done_par0, done_par1
                 );
             }
+            ptx_pdl_launch_dependents();
         }
         return;
     }
@@ -209,6 +212,7 @@ __device__ __forceinline__ void mt_gemm_nvfp4_adaptive_impl(
     int c_seq = 0;
 
     int tile_idx = gemm_clc_consumer_next(sbase + OFF_CLCT_MB, sbase + OFF_CLCD_MB, clc_tile_id_ptr, c_seq);
+    ptx_pdl_wait();
 
     float acc[NUM_WM][8][4];
     uint32_t a_frg[NUM_WM][4];
@@ -316,13 +320,16 @@ __device__ __forceinline__ void mt_gemm_nvfp4_adaptive_impl(
                         });
                     });
                     if constexpr (kb == 1) {
-                        __syncwarp();
-                        if (lane == 0) ptx_mbar_arrive_release_cta(sbase + OFF_P2E_MB);
+                        ptx_bar_warp_sync();
+                        if (ptx_elect_sync()) ptx_mbar_arrive_release_cta(sbase + OFF_P2E_MB);
                     }
                 }
             });
 
-            ptx_mbar_arrive_release_cta(sbase + OFF_EMPTY_MB + static_cast<uint32_t>(c_idx) * 8u);
+            ptx_bar_warp_sync();
+            if (ptx_elect_sync()) {
+                ptx_mbar_arrive_release_cta(sbase + OFF_EMPTY_MB + static_cast<uint32_t>(c_idx) * 8u);
+            }
             ++c_idx;
             if (c_idx == AB_STAGES) { c_idx = 0; c_par ^= 1u; }
         }
@@ -341,12 +348,13 @@ __device__ __forceinline__ void mt_gemm_nvfp4_adaptive_impl(
         );
 
         if constexpr (ALIAS_SC) {
-            __syncwarp();
-            if (lane == 0) ptx_mbar_arrive_release_cta(sbase + OFF_EPI_MB);
+            ptx_bar_warp_sync();
+            if (ptx_elect_sync()) ptx_mbar_arrive_release_cta(sbase + OFF_EPI_MB);
         }
 
         tile_idx = gemm_clc_consumer_next(sbase + OFF_CLCT_MB, sbase + OFF_CLCD_MB, clc_tile_id_ptr, c_seq);
     }
+    ptx_pdl_launch_dependents();
 }
 
 #define DEFINE_ADAPTIVE_GEMM(NAME, TM) \

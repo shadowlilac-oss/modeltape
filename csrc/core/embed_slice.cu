@@ -83,6 +83,29 @@ extern "C" __global__ void mt_embed_bwd(
 // Compact Unique-Token FP32 Embed Backward (Zero [V, D] FP32 scratch, exact FP32 accum, CUDA-Graph safe)
 // ============================================================================
 
+extern "C" __global__ void mt_embed_bwd_zero_prev_rows_bf16(
+    __nv_bfloat16* __restrict__ dw_out,
+    const int32_t* __restrict__ u2v,
+    const int32_t* __restrict__ n_uniq,
+    int64_t U_max, int D, int V
+) {
+    int64_t u = blockIdx.x;
+    if (u >= U_max) return;
+    if (u >= *n_uniq) return;
+    int32_t tok = u2v[u];
+    if (tok < 0 || tok >= V) return;
+    __nv_bfloat16* dst = dw_out + static_cast<int64_t>(tok) * D;
+    int tid = threadIdx.x;
+    if ((((uintptr_t)dst) & 31u) == 0u) {
+        u32x8 z = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        int d16 = D & ~15;
+        for (int c = tid * 16; c < d16; c += blockDim.x * 16) st_global_256_na_ef(dst + c, z);
+        for (int c = d16 + tid; c < D; c += blockDim.x) dst[c] = __float2bfloat16(0.0f);
+    } else {
+        for (int c = tid; c < D; c += blockDim.x) dst[c] = __float2bfloat16(0.0f);
+    }
+}
+
 extern "C" __global__ void mt_embed_bwd_claim_tokens(
     const int32_t* __restrict__ tokens,
     int32_t* __restrict__ v2u,
@@ -134,7 +157,7 @@ extern "C" __global__ void mt_embed_bwd_commit_bf16(
     const int32_t* __restrict__ n_uniq,
     const float* __restrict__ dw_uniq_f32,
     __nv_bfloat16* __restrict__ dw_out,
-    int64_t U_max, int D
+    int64_t U_max, int D, int accum
 ) {
     int64_t u = blockIdx.x;
     if (u >= U_max) return;
@@ -148,15 +171,32 @@ extern "C" __global__ void mt_embed_bwd_commit_bf16(
         for (int c = tid * 8; c < d8; c += blockDim.x * 8) {
             u32x8 v = ld_global_256_ef(src + c);
             u32x4 out;
-            out.x0 = f32x2_to_bf16x2(__uint_as_float(v.x0), __uint_as_float(v.x1));
-            out.x1 = f32x2_to_bf16x2(__uint_as_float(v.x2), __uint_as_float(v.x3));
-            out.x2 = f32x2_to_bf16x2(__uint_as_float(v.x4), __uint_as_float(v.x5));
-            out.x3 = f32x2_to_bf16x2(__uint_as_float(v.x6), __uint_as_float(v.x7));
+            if (accum) {
+                u32x4 old = ld_global_128_ef(dst + c);
+                float o0, o1, o2, o3, o4, o5, o6, o7;
+                bf16x2_to_f32x2(old.x0, o0, o1);
+                bf16x2_to_f32x2(old.x1, o2, o3);
+                bf16x2_to_f32x2(old.x2, o4, o5);
+                bf16x2_to_f32x2(old.x3, o6, o7);
+                out.x0 = f32x2_to_bf16x2(o0 + __uint_as_float(v.x0), o1 + __uint_as_float(v.x1));
+                out.x1 = f32x2_to_bf16x2(o2 + __uint_as_float(v.x2), o3 + __uint_as_float(v.x3));
+                out.x2 = f32x2_to_bf16x2(o4 + __uint_as_float(v.x4), o5 + __uint_as_float(v.x5));
+                out.x3 = f32x2_to_bf16x2(o6 + __uint_as_float(v.x6), o7 + __uint_as_float(v.x7));
+            } else {
+                out.x0 = f32x2_to_bf16x2(__uint_as_float(v.x0), __uint_as_float(v.x1));
+                out.x1 = f32x2_to_bf16x2(__uint_as_float(v.x2), __uint_as_float(v.x3));
+                out.x2 = f32x2_to_bf16x2(__uint_as_float(v.x4), __uint_as_float(v.x5));
+                out.x3 = f32x2_to_bf16x2(__uint_as_float(v.x6), __uint_as_float(v.x7));
+            }
             st_global_128_ef(dst + c, out);
         }
-        for (int c = d8 + tid; c < D; c += blockDim.x) dst[c] = __float2bfloat16(src[c]);
+        for (int c = d8 + tid; c < D; c += blockDim.x) {
+            dst[c] = __float2bfloat16(accum ? (__bfloat162float(dst[c]) + src[c]) : src[c]);
+        }
     } else {
-        for (int c = tid; c < D; c += blockDim.x) dst[c] = __float2bfloat16(src[c]);
+        for (int c = tid; c < D; c += blockDim.x) {
+            dst[c] = __float2bfloat16(accum ? (__bfloat162float(dst[c]) + src[c]) : src[c]);
+        }
     }
 }
 

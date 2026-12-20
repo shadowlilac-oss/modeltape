@@ -1,6 +1,6 @@
-// SM121A (Blackwell GB10) AttnRes (Kimi K3 Block Attention Residuals).
-// 256-bit LDG/STG.256 + Single-Pass Reg-Cached (M=1) + Zero-Mat RMSNorm Jacobian + TMA UBLKRED Backward (0 spills).
-// x: [T, D], bank: [T, M, D], w_q: [D] -> out: [T, D]
+ // SM121A (Blackwell GB10) AttnRes (Kimi K3 Block Attention Residuals).
+ // 256-bit LDG/STG.256 + Single-Pass Reg-Cached (M=1) + Zero-Mat RMSNorm Jacobian + TMA UBLKRED Backward (0 spills).
+ // x: [T, D], bank: [T, M, D], w_q: [D] -> out: [T, D]
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include "common/ptx/ptx_math.cuh"
@@ -11,11 +11,11 @@
 static constexpr int ATTNRES_MAX_K = 65;
 
 extern "C" __global__ void mt_attn_res_fwd(
-    const __nv_bfloat16* __restrict__ x,        // [T, D]
-    const __nv_bfloat16* __restrict__ bank,     // [T, M, D]
-    const __nv_bfloat16* __restrict__ w_q,      // [D]
-    __nv_bfloat16* __restrict__ out,            // [T, D]
-    float* __restrict__ stats_out,              // [T, M+1, 3]: (prob, rstd, score) (nullable)
+    const __nv_bfloat16* __restrict__ x, // [T, D]
+    const __nv_bfloat16* __restrict__ bank, // [T, M, D]
+    const __nv_bfloat16* __restrict__ w_q, // [D]
+    __nv_bfloat16* __restrict__ out, // [T, D]
+    float* __restrict__ stats_out, // [T, M+1, 3]: (prob, rstd, score) (nullable)
     int T, int M, int D, float eps
 ) {
     int t = blockIdx.x;
@@ -41,7 +41,7 @@ extern "C" __global__ void mt_attn_res_fwd(
     __shared__ float s_scores[ATTNRES_MAX_K];
     __shared__ float s_probs[ATTNRES_MAX_K];
 
-    // Fast single-pass register-cached path when M == 1 && D <= 8192 && D % 16 == 0.
+     // Fast single-pass register-cached path when M == 1 && D <= 8192 && D % 16 == 0.
     if (M == 1 && n_blk <= bdim * 2 && (D & 15) == 0) {
         u32x8 xp0 = {0, 0, 0, 0, 0, 0, 0, 0}, bp0 = {0, 0, 0, 0, 0, 0, 0, 0};
         u32x8 xp1 = {0, 0, 0, 0, 0, 0, 0, 0}, bp1 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -96,11 +96,16 @@ extern "C" __global__ void mt_attn_res_fwd(
             float inv_e = ptx_rcp_f32(e0 + e1);
             float p0 = e0 * inv_e;
             float p1 = e1 * inv_e;
-            s_probs[0] = p0; s_probs[1] = p1;
+            s_probs[0] = p0;
+            s_probs[1] = p1;
             if (stats_out != nullptr) {
                 float* stp = stats_out + static_cast<int64_t>(t) * 6;
-                stp[0] = p0; stp[1] = r0; stp[2] = s0;
-                stp[3] = p1; stp[4] = r1; stp[5] = s1;
+                stp[0] = p0;
+                stp[1] = r0;
+                stp[2] = s0;
+                stp[3] = p1;
+                stp[4] = r1;
+                stp[5] = s1;
             }
         }
         __syncthreads();
@@ -124,7 +129,7 @@ extern "C" __global__ void mt_attn_res_fwd(
         return;
     }
 
-    // Fast register-cached w_q path for multi-block AttnRes when D <= 8192 && D % 16 == 0 (reads w_q ONCE).
+     // Fast register-cached w_q path for multi-block AttnRes when D <= 8192 && D % 16 == 0 (reads w_q ONCE).
     if (n_blk <= bdim * 2 && (D & 15) == 0) {
         u32x8 wp0 = {0, 0, 0, 0, 0, 0, 0, 0}, wp1 = {0, 0, 0, 0, 0, 0, 0, 0};
         if (tid < n_blk) wp0 = ld_global_256_safe(w_q + tid * 16);
@@ -155,7 +160,10 @@ extern "C" __global__ void mt_attn_res_fwd(
             }
             float ws = warp_reduce_sum(sq);
             float wd = warp_reduce_sum(dot);
-            if (lane == 0) { s_wsq[wid] = ws; s_wdot[wid] = wd; }
+            if (lane == 0) {
+                s_wsq[wid] = ws;
+                s_wdot[wid] = wd;
+            }
             __syncthreads();
             if (tid == 0) {
                 float ts = s_wsq[0] + s_wsq[1] + s_wsq[2] + s_wsq[3] + s_wsq[4] + s_wsq[5] + s_wsq[6] + s_wsq[7];
@@ -167,7 +175,7 @@ extern "C" __global__ void mt_attn_res_fwd(
             __syncthreads();
         }
     } else {
-        // General multi-block path (arbitrary M <= 64, arbitrary D or odd tail).
+         // General multi-block path (arbitrary M <= 64, arbitrary D or odd tail).
         for (int m = 0; m < total_k; ++m) {
             const __nv_bfloat16* km = (m == 0) ? xt : (bt + static_cast<int64_t>(m - 1) * D);
             float sq = 0.0f, dot = 0.0f;
@@ -189,12 +197,18 @@ extern "C" __global__ void mt_attn_res_fwd(
             }
             float ws = warp_reduce_sum(sq);
             float wd = warp_reduce_sum(dot);
-            if (lane == 0) { s_wsq[wid] = ws; s_wdot[wid] = wd; }
+            if (lane == 0) {
+                s_wsq[wid] = ws;
+                s_wdot[wid] = wd;
+            }
             __syncthreads();
             if (tid == 0) {
                 int nw = bdim >> 5;
                 float ts = 0.0f, td = 0.0f;
-                for (int w = 0; w < nw; ++w) { ts += s_wsq[w]; td += s_wdot[w]; }
+                for (int w = 0; w < nw; ++w) {
+                    ts += s_wsq[w];
+                    td += s_wdot[w];
+                }
                 float rstd = fast_rsqrt_f32(ts * inv_D + eps);
                 s_rstd[m] = rstd;
                 s_scores[m] = td * rstd * inv_sqrt_d;
@@ -254,19 +268,19 @@ extern "C" __global__ void mt_attn_res_fwd(
     }
 }
 
-// Persistent 256-bit AttnRes Backward with Zero-Materialization RMSNorm Jacobian + TMA UBLKRED.
+ // Persistent 256-bit AttnRes Backward with Zero-Materialization RMSNorm Jacobian + TMA UBLKRED.
 extern "C" __global__ void mt_attn_res_bwd(
-    const __nv_bfloat16* __restrict__ dy,       // [T, D]
-    const __nv_bfloat16* __restrict__ x,        // [T, D]
-    const __nv_bfloat16* __restrict__ bank,     // [T, M, D]
-    const __nv_bfloat16* __restrict__ w_q,      // [D]
-    const float* __restrict__ stats_in,         // [T, M+1, 3] (nullable -> recomputes cleanly)
-    __nv_bfloat16* __restrict__ dx,             // [T, D]
-    __nv_bfloat16* __restrict__ dbank,          // [T, M, D]
-    float* __restrict__ dw_q_f32,               // [padded >= D, mult of 4] (zeroed)
+    const __nv_bfloat16* __restrict__ dy, // [T, D]
+    const __nv_bfloat16* __restrict__ x, // [T, D]
+    const __nv_bfloat16* __restrict__ bank, // [T, M, D]
+    const __nv_bfloat16* __restrict__ w_q, // [D]
+    const float* __restrict__ stats_in, // [T, M+1, 3] (nullable -> recomputes cleanly)
+    __nv_bfloat16* __restrict__ dx, // [T, D]
+    __nv_bfloat16* __restrict__ dbank, // [T, M, D]
+    float* __restrict__ dw_q_f32, // [padded >= D, mult of 4] (zeroed)
     int T, int M, int D, float eps, int use_smem_dw
 ) {
-    extern __shared__ float s_dw_q[];  // [D_pad] when use_smem_dw != 0
+    extern __shared__ float s_dw_q[]; // [D_pad] when use_smem_dw != 0
     int tid = threadIdx.x;
     int bdim = blockDim.x;
     int wid = tid >> 5;
@@ -357,12 +371,20 @@ extern "C" __global__ void mt_attn_res_bwd(
                 float w0 = warp_reduce_sum(sq);
                 float w1 = warp_reduce_sum(dq);
                 float w2 = warp_reduce_sum(dyk);
-                if (lane == 0) { s_w0[wid] = w0; s_w1[wid] = w1; s_w2[wid] = w2; }
+                if (lane == 0) {
+                    s_w0[wid] = w0;
+                    s_w1[wid] = w1;
+                    s_w2[wid] = w2;
+                }
                 __syncthreads();
                 if (tid == 0) {
                     float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f;
                     int nw = bdim >> 5;
-                    for (int ww = 0; ww < nw; ++ww) { t0 += s_w0[ww]; t1 += s_w1[ww]; t2 += s_w2[ww]; }
+                    for (int ww = 0; ww < nw; ++ww) {
+                        t0 += s_w0[ww];
+                        t1 += s_w1[ww];
+                        t2 += s_w2[ww];
+                    }
                     float rstd = fast_rsqrt_f32(t0 * inv_D + eps);
                     s_rstd[m] = rstd;
                     s_scores[m] = t1 * rstd * inv_sqrt_d;
@@ -392,7 +414,7 @@ extern "C" __global__ void mt_attn_res_bwd(
         }
         __syncthreads();
 
-        // Single vectorized pass: exact dx, dbank, and race-free CTA-SMEM dw_q accumulation.
+         // Single vectorized pass: exact dx, dbank, and race-free CTA-SMEM dw_q accumulation.
         for (int blk = tid; blk < n_blk; blk += bdim) {
             int d0 = blk * 16;
             float yv[16], wv[16];

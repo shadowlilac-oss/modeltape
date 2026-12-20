@@ -16,11 +16,30 @@ __device__ __forceinline__ uint32_t ptx_prune_48_pairs_l2(const float v[8], floa
 
     int i0 = 0, i1 = 1;
     float best0 = s0, best1 = s1;
-    if (s1 > s0) { i0 = 1; i1 = 0; best0 = s1; best1 = s0; }
-    if (s2 > best0)      { i1 = i0; best1 = best0; i0 = 2; best0 = s2; }
-    else if (s2 > best1) { i1 = 2;  best1 = s2; }
-    if (s3 > best0)      { i1 = i0; best1 = best0; i0 = 3; best0 = s3; }
-    else if (s3 > best1) { i1 = 3;  best1 = s3; }
+    if (s1 > s0) {
+        i0 = 1;
+        i1 = 0;
+        best0 = s1;
+        best1 = s0;
+    }
+    if (s2 > best0) {
+        i1 = i0;
+        best1 = best0;
+        i0 = 2;
+        best0 = s2;
+    } else if (s2 > best1) {
+        i1 = 2;
+        best1 = s2;
+    }
+    if (s3 > best0) {
+        i1 = i0;
+        best1 = best0;
+        i0 = 3;
+        best0 = s3;
+    } else if (s3 > best1) {
+        i1 = 3;
+        best1 = s3;
+    }
 
     int lo = (i0 < i1) ? i0 : i1;
     int hi = (i0 < i1) ? i1 : i0;
@@ -38,7 +57,10 @@ __device__ __forceinline__ void ptx_prune_48_pairs_l2_scalars(
     float v[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
     float out4[4];
     nib = ptx_prune_48_pairs_l2(v, out4);
-    k0 = out4[0]; k1 = out4[1]; k2 = out4[2]; k3 = out4[3];
+    k0 = out4[0];
+    k1 = out4[1];
+    k2 = out4[2];
+    k3 = out4[3];
 }
 
 // ----------------------------------------------------------------------------
@@ -49,41 +71,49 @@ __device__ __forceinline__ void ptx_prune_48_pairs_max(
     float s0, float s1, float s2, float s3, float s4, float s5, float s6, float s7,
     float& oa, float& ob, float& oc, float& od, uint32_t& nib_out, float& gmax_out
 ) {
-    float p0 = fmaxf(s0, s1);
-    float p1 = fmaxf(s2, s3);
-    float p2 = fmaxf(s4, s5);
-    float p3 = fmaxf(s6, s7);
-    gmax_out = fmaxf(fmaxf(p0, p1), fmaxf(p2, p3));
-    int t01 = (p0 >= p1) ? 1 : 0;
-    int t02 = (p0 >= p2) ? 1 : 0;
-    int t03 = (p0 >= p3) ? 1 : 0;
-    int t12 = (p1 >= p2) ? 1 : 0;
-    int t13 = (p1 >= p3) ? 1 : 0;
-    int t23 = (p2 >= p3) ? 1 : 0;
-    int r0 = t01 + t02 + t03;
-    int r1 = (1 - t01) + t12 + t13;
-    int r2 = (2 - t02 - t12) + t23;
-    int r3 = 3 - t03 - t13 - t23;
-    bool w0 = (r0 >= 2), w1 = (r1 >= 2), w2 = (r2 >= 2), w3 = (r3 >= 2);
-    int i0 = w0 ? 0 : (w1 ? 1 : 2);
-    oa = w0 ? s0 : (w1 ? s2 : s4);
-    ob = w0 ? s1 : (w1 ? s3 : s5);
-    int i1 = w3 ? 3 : (w2 ? 2 : 1);
-    oc = w3 ? s6 : (w2 ? s4 : s2);
-    od = w3 ? s7 : (w2 ? s5 : s3);
-    nib_out = static_cast<uint32_t>((i1 << 2) | i0);
+    // Tightened 8-SEL 3-case tournament selector (exact top-2 of 4 pairs in index order).
+    float p0 = fmaxf(s0, s1), p1 = fmaxf(s2, s3), p2 = fmaxf(s4, s5), p3 = fmaxf(s6, s7);
+    bool cA = (p0 >= p1);
+    float wA = fmaxf(p0, p1), lA = fminf(p0, p1);
+    bool cB = (p2 >= p3);
+    float wB = fmaxf(p2, p3), lB = fminf(p2, p3);
+    gmax_out = fmaxf(wA, wB);
+    bool c01 = (lA > wB);
+    bool c23 = (!c01) && (lB > wA);
+    bool p0_sel = c01 || cA;
+    bool p2_sel = (!c23) && cB;
+    float t_lo0 = p0_sel ? s0 : s2;
+    float t_lo1 = p0_sel ? s1 : s3;
+    oa = c23 ? s4 : t_lo0;
+    ob = c23 ? s5 : t_lo1;
+    float t_hi0 = p2_sel ? s4 : s6;
+    float t_hi1 = p2_sel ? s5 : s7;
+    oc = c01 ? s2 : t_hi0;
+    od = c01 ? s3 : t_hi1;
+    uint32_t lo_idx = c23 ? 2u : (p0_sel ? 0u : 1u);
+    uint32_t hi_idx = c01 ? 4u : (p2_sel ? 8u : 12u);
+    nib_out = lo_idx | hi_idx;
 }
 
 __device__ __forceinline__ void ptx_gather_48_pairs_by_nib(
     float a0, float b0, float a1, float b1, float a2, float b2, float a3, float b3,
     uint32_t nib, float& o0, float& o1, float& o2, float& o3
 ) {
+    // Non-nested conditionals prevent C++ short-circuit CFG -> branchless FSEL with full RA freedom.
     uint32_t i0 = nib & 3u;
     uint32_t i1 = (nib >> 2) & 3u;
-    o0 = (i0 == 0u) ? a0 : ((i0 == 1u) ? a1 : a2);
-    o1 = (i0 == 0u) ? b0 : ((i0 == 1u) ? b1 : b2);
-    o2 = (i1 == 3u) ? a3 : ((i1 == 2u) ? a2 : a1);
-    o3 = (i1 == 3u) ? b3 : ((i1 == 2u) ? b2 : b1);
+    bool e0 = (i0 == 0u);
+    bool e1 = (i0 == 1u);
+    bool q3 = (i1 == 3u);
+    bool q2 = (i1 == 2u);
+    float t0 = e1 ? a1 : a2;
+    float t1 = e1 ? b1 : b2;
+    o0 = e0 ? a0 : t0;
+    o1 = e0 ? b0 : t1;
+    float u0 = q2 ? a2 : a1;
+    float u1 = q2 ? b2 : b1;
+    o2 = q3 ? a3 : u0;
+    o3 = q3 ? b3 : u1;
 }
 
 // ----------------------------------------------------------------------------
@@ -94,11 +124,30 @@ __device__ __forceinline__ uint32_t ptx_prune_24_elems_abs(const float v[4], flo
     float s0 = fabsf(v[0]), s1 = fabsf(v[1]), s2 = fabsf(v[2]), s3 = fabsf(v[3]);
     int i0 = 0, i1 = 1;
     float best0 = s0, best1 = s1;
-    if (s1 > s0) { i0 = 1; i1 = 0; best0 = s1; best1 = s0; }
-    if (s2 > best0)      { i1 = i0; best1 = best0; i0 = 2; best0 = s2; }
-    else if (s2 > best1) { i1 = 2;  best1 = s2; }
-    if (s3 > best0)      { i1 = i0; best1 = best0; i0 = 3; best0 = s3; }
-    else if (s3 > best1) { i1 = 3;  best1 = s3; }
+    if (s1 > s0) {
+        i0 = 1;
+        i1 = 0;
+        best0 = s1;
+        best1 = s0;
+    }
+    if (s2 > best0) {
+        i1 = i0;
+        best1 = best0;
+        i0 = 2;
+        best0 = s2;
+    } else if (s2 > best1) {
+        i1 = 2;
+        best1 = s2;
+    }
+    if (s3 > best0) {
+        i1 = i0;
+        best1 = best0;
+        i0 = 3;
+        best0 = s3;
+    } else if (s3 > best1) {
+        i1 = 3;
+        best1 = s3;
+    }
 
     int lo = (i0 < i1) ? i0 : i1;
     int hi = (i0 < i1) ? i1 : i0;
@@ -130,7 +179,7 @@ __device__ __forceinline__ uint32_t ptx_pack_meta_nib8(
 template <bool USE_SR>
 __device__ __forceinline__ void ptx_quant_32_e2m1_sparse48(
     const float f[32], float inv_outer, uint32_t sr_seed, uint32_t k0, uint32_t k1,
-    uint32_t& p0, uint32_t& p1, uint8_t& sf_out, uint16_t& e16_out
+    uint32_t& p0, uint32_t& p1, uint8_t& sf_out, uint16_t& e16_out, uint32_t step_t = 0u
 ) {
     float kept[16];
     uint32_t e16 = 0u;
@@ -140,7 +189,7 @@ __device__ __forceinline__ void ptx_quant_32_e2m1_sparse48(
         e16 |= (nib << (g * 4));
     }
     e16_out = static_cast<uint16_t>(e16);
-    ptx_quant_16_e2m1_dense<USE_SR>(kept, inv_outer, sr_seed, k0, k1, p0, p1, sf_out);
+    ptx_quant_16_e2m1_dense<USE_SR>(kept, inv_outer, sr_seed, k0, k1, p0, p1, sf_out, step_t);
 }
 
 // ----------------------------------------------------------------------------
@@ -179,11 +228,30 @@ __device__ __forceinline__ uint32_t ptx_split_48_pairs_l2(
 
     int i0 = 0, i1 = 1;
     float best0 = s0, best1 = s1;
-    if (s1 > s0) { i0 = 1; i1 = 0; best0 = s1; best1 = s0; }
-    if (s2 > best0)      { i1 = i0; best1 = best0; i0 = 2; best0 = s2; }
-    else if (s2 > best1) { i1 = 2;  best1 = s2; }
-    if (s3 > best0)      { i1 = i0; best1 = best0; i0 = 3; best0 = s3; }
-    else if (s3 > best1) { i1 = 3;  best1 = s3; }
+    if (s1 > s0) {
+        i0 = 1;
+        i1 = 0;
+        best0 = s1;
+        best1 = s0;
+    }
+    if (s2 > best0) {
+        i1 = i0;
+        best1 = best0;
+        i0 = 2;
+        best0 = s2;
+    } else if (s2 > best1) {
+        i1 = 2;
+        best1 = s2;
+    }
+    if (s3 > best0) {
+        i1 = i0;
+        best1 = best0;
+        i0 = 3;
+        best0 = s3;
+    } else if (s3 > best1) {
+        i1 = 3;
+        best1 = s3;
+    }
 
     int lo = (i0 < i1) ? i0 : i1;
     int hi = (i0 < i1) ? i1 : i0;
@@ -231,10 +299,9 @@ __device__ __forceinline__ uint32_t ptx_f32_exp_delta_u8x4(float p2_scale) {
             "{\n"
             "  .reg .u32 bits, e;\n"
             "  mov.b32 bits, %1;\n"
-            "  shr.u32 e, bits, 23;\n"
-            "  and.b32 e, e, 0xff;\n"
+            "  bfe.u32 e, bits, 23, 8;\n"
             "  sub.u32 e, e, 127;\n"
-            "  mul.lo.u32 %0, e, 0x01010101;\n"
+            "  prmt.b32 %0, e, e, 0x0000;\n"
             "}\n"
             : "=r"(out) : "f"(p2_scale)
         );
@@ -243,11 +310,10 @@ __device__ __forceinline__ uint32_t ptx_f32_exp_delta_u8x4(float p2_scale) {
             "{\n"
             "  .reg .u32 bits, e, d;\n"
             "  mov.b32 bits, %1;\n"
-            "  shr.u32 e, bits, 23;\n"
-            "  and.b32 e, e, 0xff;\n"
+            "  bfe.u32 e, bits, 23, 8;\n"
             "  sub.u32 e, e, 127;\n"
             "  shl.b32 d, e, 3;\n"
-            "  mul.lo.u32 %0, d, 0x01010101;\n"
+            "  prmt.b32 %0, d, d, 0x0000;\n"
             "}\n"
             : "=r"(out) : "f"(p2_scale)
         );

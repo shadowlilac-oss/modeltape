@@ -110,7 +110,7 @@ def launch_gemm_nvfp4_adaptive(
     sA_ptr = _get_workspace(ctx, stream, f"{a_pfx}sa", 16).ptr if a_pfx else sc_ws.ptr
     sB_ptr = sc_ws.ptr + 16
 
-    fn_amax = ctx.get_csrc_fn("gemm/amax.cu", "mt_fast_amax_bf16")
+    fn_amax = ctx.get_csrc_fn("gemm/quant/amax.cu", "mt_fast_amax_bf16")
     if not skip_a:
         drv.launch(fn_amax, (1, 1, 1), (256, 1, 1), [c_ptr(a_ptr), c_ptr(sA_ptr), c_i64(M * K)], stream)
     drv.launch(fn_amax, (1, 1, 1), (256, 1, 1), [c_ptr(b_ptr), c_ptr(sB_ptr), c_i64(N * K)], stream)
@@ -120,6 +120,7 @@ def launch_gemm_nvfp4_adaptive(
         drv.memset_async(e_tot_ws.ptr, 0, num_mk * 4, stream)
 
         fn_qa = ctx.get_csrc_fn(_ADAPTIVE_QUANT_SRC, "mt_quant_nvfp4_adaptive_row")
+        rng_ptr = ctx.get_rng_state().ptr if use_sr_a else 0
         drv.launch(
             fn_qa,
             (cdiv(M_pad * (K_pad // 16), 256), 1, 1),
@@ -128,7 +129,7 @@ def launch_gemm_nvfp4_adaptive(
                 c_ptr(a_ptr), c_ptr(a_top.ptr), c_ptr(sfa_top.ptr), c_ptr(e_top.ptr),
                 c_ptr(a_bot.ptr), c_ptr(sfa_bot.ptr), c_ptr(e_bot_ws.ptr), c_ptr(e_tot_ws.ptr),
                 c_ptr(sA_ptr), c_i32(M), c_i32(K), c_i32(M_pad), c_i32(K_pad),
-                c_i32(tm), c_u32(sr_seed), c_i32(1 if use_sr_a else 0),
+                c_i32(tm), c_u32(sr_seed), c_i32(1 if use_sr_a else 0), c_ptr(rng_ptr),
             ],
             stream,
         )
@@ -144,22 +145,24 @@ def launch_gemm_nvfp4_adaptive(
         )
 
     if op_mode == 0:
-        fn_qb = ctx.get_csrc_fn("gemm/quant_nvfp4.cu", "mt_quant_nvfp4_row_d32")
+        fn_qb = ctx.get_csrc_fn("gemm/quant/quant_nvfp4.cu", "mt_quant_nvfp4_row_d32")
         drv.launch(
             fn_qb, (cdiv(N_pad * (K_pad // 16), 256), 1, 1), (256, 1, 1),
             [
                 c_ptr(b_ptr), c_ptr(b_q.ptr), c_ptr(sfb.ptr), c_ptr(sB_ptr),
                 c_i32(N), c_i32(K), c_i32(N_pad), c_i32(K_pad), c_i32(128), c_i32(0), c_i32(0),
+                c_ptr(0), c_ptr(0),
             ],
             stream,
         )
     else:
-        fn_qb = ctx.get_csrc_fn("gemm/quant_nvfp4.cu", "mt_quant_nvfp4_col_d32")
+        fn_qb = ctx.get_csrc_fn("gemm/quant/quant_nvfp4.cu", "mt_quant_nvfp4_col_d32")
         drv.launch(
             fn_qb, (N_pad // 128, K_pad // 128, 1), (256, 1, 1),
             [
                 c_ptr(b_ptr), c_ptr(b_q.ptr), c_ptr(sfb.ptr), c_ptr(sB_ptr),
                 c_i32(K), c_i32(N), c_i32(K_pad), c_i32(N_pad), c_i32(128), c_i32(0), c_i32(0),
+                c_ptr(0),
             ],
             stream,
         )
@@ -360,7 +363,7 @@ def launch_gemm_nvfp4_lowrank(
     xv_ws = _get_workspace(ctx, stream, "lr_xv", M * r * 4)
     yt_ws = _get_workspace(ctx, stream, "lr_yt", N * M * 2)
 
-    fn_amax = ctx.get_csrc_fn("gemm/amax.cu", "mt_fast_amax_bf16")
+    fn_amax = ctx.get_csrc_fn("gemm/quant/amax.cu", "mt_fast_amax_bf16")
     drv.launch(fn_amax, (1, 1, 1), (256, 1, 1), [c_ptr(b_ptr), c_ptr(sW_ptr), c_i64(N * K)], stream)
     drv.launch(fn_amax, (1, 1, 1), (256, 1, 1), [c_ptr(a_ptr), c_ptr(sX_ptr), c_i64(M * K)], stream)
 
@@ -390,12 +393,13 @@ def launch_gemm_nvfp4_lowrank(
         stream,
     )
 
-    fn_qx = ctx.get_csrc_fn("gemm/quant_nvfp4.cu", "mt_quant_nvfp4_row_d32")
+    fn_qx = ctx.get_csrc_fn("gemm/quant/quant_nvfp4.cu", "mt_quant_nvfp4_row_d32")
     drv.launch(
         fn_qx, (cdiv(M_pad * (K_pad // 16), 256), 1, 1), (256, 1, 1),
         [
             c_ptr(a_ptr), c_ptr(x_q.ptr), c_ptr(sfx.ptr), c_ptr(sX_ptr),
             c_i32(M), c_i32(K), c_i32(M_pad), c_i32(K_pad), c_i32(128), c_i32(0), c_i32(0),
+            c_ptr(0), c_ptr(0),
         ],
         stream,
     )

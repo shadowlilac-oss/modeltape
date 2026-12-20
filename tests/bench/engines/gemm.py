@@ -230,7 +230,9 @@ model BenchAdvGEMM<M={M}, N={N}, K={K}>:
 """
         try:
             r = SingleOpRunner(src)
-            r.set_input("x", x); r.set_param("w", w); r.set_grad_out(dy, 0)
+            r.set_input("x", x)
+            r.set_param("w", w)
+            r.set_grad_out(dy, 0)
             r.run_fwdbwd()
             y_mt, dx_mt, dw_mt = r.get_out(0), r.get_input_grad("x"), r.get_param_grad("w")
             cg_ok = r.test_cudagraph()
@@ -267,7 +269,10 @@ model BenchPairGLU<M={M}, N={N}, K={K}>:
         return linear(h, w, precision="nvfp4_pair_glu")
 """
         r = SingleOpRunner(src_pg)
-        r.set_input("g", g_in); r.set_input("u", u_in); r.set_param("w", w); r.set_grad_out(dy, 0)
+        r.set_input("g", g_in)
+        r.set_input("u", u_in)
+        r.set_param("w", w)
+        r.set_grad_out(dy, 0)
         r.run_fwdbwd()
         y_mt = r.get_out(0)
         cg_ok = r.test_cudagraph()
@@ -307,7 +312,9 @@ def _bench_structured_pca_lowrank(
         yr_pca = F.linear(x_pca.float(), w.float())
         src_pca = f'model BenchPCA<M={M}, N={N}, K={K}>:\n    param w: [N, K]\n    def forward(x: [M, K]) -> [M, N]:\n        return linear(x, w, precision="nvfp4_pca", pass2_frac=0.15)\n'
         r = SingleOpRunner(src_pca)
-        r.set_input("x", x_pca); r.set_param("w", w); r.set_grad_out(dy, 0)
+        r.set_input("x", x_pca)
+        r.set_param("w", w)
+        r.set_grad_out(dy, 0)
         r.run_fwdbwd()
         y_mt = r.get_out(0)
         cg_ok = r.test_cudagraph()
@@ -335,7 +342,9 @@ def _bench_structured_pca_lowrank(
         yr_lr = F.linear(x_lr.float(), w_lr.float())
         src_lr = f'model BenchLR<M={M}, N={N}, K={K}>:\n    param w: [N, K]\n    def forward(x: [M, K]) -> [M, N]:\n        return linear(x, w, precision="nvfp4_lowrank", rank=8)\n'
         r = SingleOpRunner(src_lr)
-        r.set_input("x", x_lr); r.set_param("w", w_lr); r.set_grad_out(dy, 0)
+        r.set_input("x", x_lr)
+        r.set_param("w", w_lr)
+        r.set_grad_out(dy, 0)
         r.run_fwdbwd()
         y_mt = r.get_out(0)
         cg_ok = r.test_cudagraph()

@@ -110,6 +110,51 @@ class MoeWeightsFP4:
     w1_col_sfb: GpuTensor | None = None
     w2_col_fp4: GpuTensor | None = None
     w2_col_sfb: GpuTensor | None = None
+    version: tuple[int, int, int] = (-1, -1, -1)
+
+    @property
+    def nbytes(self) -> int:
+        tot = 0
+        for t in (
+            self.scales,
+            self.w1_row_fp4, self.w1_row_sfb, self.w2_row_fp4, self.w2_row_sfb,
+            self.w1_col_fp4, self.w1_col_sfb, self.w2_col_fp4, self.w2_col_sfb,
+        ):
+            if t is not None and t.ptr:
+                tot += t.nbytes
+        return tot
+
+    def free(self) -> None:
+        for attr in (
+            "scales",
+            "w1_row_fp4", "w1_row_sfb", "w2_row_fp4", "w2_row_sfb",
+            "w1_col_fp4", "w1_col_sfb", "w2_col_fp4", "w2_col_sfb",
+        ):
+            t = getattr(self, attr)
+            if t is not None:
+                t.free()
+                setattr(self, attr, None)
+        self.version = (-1, -1, -1)
+
+
+def estimate_moe_weight_bundle_bytes(
+    E: int, D: int, H_e: int, precision: str = "nvfp4_dense", need_col: bool = True
+) -> int:
+    precision = _normalize_precision(precision)
+    d = _moe_dims(1, D, H_e, E, 1, precision)
+    H_pad, I_pad, N1_pad = d["H_pad"], d["I_pad"], d["N1_pad"]
+    x_sp, a_sp, do_sp, dh_sp = bool(d["x_sp"]), bool(d["a_sp"]), bool(d["do_sp"]), bool(d["dh_sp"])
+    tot = 64
+    tot += E * N1_pad * (H_pad // 2)
+    tot += E * (N1_pad // 128) * (H_pad // (256 if x_sp else 128)) * 128 * 8
+    tot += E * H_pad * (I_pad // 2)
+    tot += E * (H_pad // 128) * (I_pad // (256 if a_sp else 128)) * 128 * 8
+    if need_col:
+        tot += E * H_pad * (N1_pad // 2)
+        tot += E * (H_pad // 128) * (N1_pad // (256 if dh_sp else 128)) * 128 * 8
+        tot += E * I_pad * (H_pad // 2)
+        tot += E * (I_pad // 128) * (H_pad // (256 if do_sp else 128)) * 128 * 8
+    return tot
 
 
 def alloc_moe_weight_bundle(
@@ -247,4 +292,140 @@ def prequantize_moe_weights(
         bundle.w1_col_fp4, bundle.w1_col_sfb, bundle.w2_col_fp4, bundle.w2_col_sfb,
         E, D, H_e, bundle.H_pad, bundle.I_pad, bundle.N1_pad, bundle.precision, need_col, st,
     )
+    bundle.version = (w_gate._version, w_up._version, w_down._version)
     return bundle
+
+
+_MAX_MOE_CACHE_BYTES = 48 * 1024 * 1024 * 1024  # 48 GB cap (zero net delta vs per-node scratch/aux)
+
+
+def collect_moe_weight_cache_specs(
+    graph: object, *, max_bytes: int = _MAX_MOE_CACHE_BYTES
+) -> dict[tuple[str, str, str, str], dict]:
+    """Scan IRGraph for persistent BF16 MoE expert weights and mark eligible nodes for Cached-FP4W."""
+    from modeltape.ir.ops import OpKind
+    from modeltape.ops._ctx import extract_kw_tensors
+
+    val_to_param = {v.id: pname for pname, v in graph.param_values.items()}  # type: ignore[attr-defined]
+    raw_specs: dict[tuple[str, str, str, str], dict] = {}
+
+    for nd in graph.nodes:  # type: ignore[attr-defined]
+        if nd.attrs.get("prequant_weights") is not None:
+            continue
+        if nd.op == OpKind.MOE:
+            pos_vals, _ = extract_kw_tensors(nd, list(nd.inputs))
+            if len(pos_vals) < 5:
+                continue
+            wg_v, wu_v, wd_v = pos_vals[2], pos_vals[3], pos_vals[4]
+            pn_g, pn_u, pn_d = val_to_param.get(wg_v.id), val_to_param.get(wu_v.id), val_to_param.get(wd_v.id)
+            if pn_g is None or pn_u is None or pn_d is None:
+                continue
+            if wg_v.dtype != "bf16" or wu_v.dtype != "bf16" or wd_v.dtype != "bf16":
+                continue
+            prec = _normalize_precision(nd.attrs.get("precision", "nvfp4_dense"))
+            key = (pn_g, pn_u, pn_d, prec)
+            sp = raw_specs.setdefault(
+                key,
+                {
+                    "E": int(wg_v.shape[0]),
+                    "H_e": int(wg_v.shape[1]),
+                    "D": int(wg_v.shape[2]),
+                    "precision": prec,
+                    "need_col": False,
+                    "fwd_nodes": [],
+                    "bwd_nodes": [],
+                },
+            )
+            sp["fwd_nodes"].append(nd)
+        elif nd.op == OpKind.BWD_MOE:
+            n_dy = int(nd.attrs["n_out_grads"])
+            n_in = int(nd.attrs["n_fwd_ins"])
+            pos_vals, _ = extract_kw_tensors(nd, list(nd.inputs[n_dy : n_dy + n_in]))
+            if len(pos_vals) < 5:
+                continue
+            wg_v, wu_v, wd_v = pos_vals[2], pos_vals[3], pos_vals[4]
+            pn_g, pn_u, pn_d = val_to_param.get(wg_v.id), val_to_param.get(wu_v.id), val_to_param.get(wd_v.id)
+            if pn_g is None or pn_u is None or pn_d is None:
+                continue
+            if wg_v.dtype != "bf16" or wu_v.dtype != "bf16" or wd_v.dtype != "bf16":
+                continue
+            prec = _normalize_precision(nd.attrs.get("precision", "nvfp4_dense"))
+            key = (pn_g, pn_u, pn_d, prec)
+            sp = raw_specs.setdefault(
+                key,
+                {
+                    "E": int(wg_v.shape[0]),
+                    "H_e": int(wg_v.shape[1]),
+                    "D": int(wg_v.shape[2]),
+                    "precision": prec,
+                    "need_col": True,
+                    "fwd_nodes": [],
+                    "bwd_nodes": [],
+                },
+            )
+            sp["need_col"] = True
+            sp["bwd_nodes"].append(nd)
+
+    accepted: dict[tuple[str, str, str, str], dict] = {}
+    cur_bytes = 0
+    for key, sp in raw_specs.items():
+        if not sp["fwd_nodes"]:
+            continue
+        est = estimate_moe_weight_bundle_bytes(
+            sp["E"], sp["D"], sp["H_e"], sp["precision"], bool(sp["need_col"])
+        )
+        if cur_bytes + est > max_bytes:
+            continue
+        cur_bytes += est
+        accepted[key] = sp
+        for nd in sp["fwd_nodes"]:
+            nd.attrs["_use_moe_wcache"] = True
+        for nd in sp["bwd_nodes"]:
+            nd.attrs["_use_moe_wcache"] = True
+    return accepted
+
+
+def ensure_moe_weight_caches(
+    specs: dict[tuple[str, str, str, str], dict],
+    cache_map: dict[tuple[str, str, str, str], MoeWeightsFP4],
+    params: dict[str, GpuTensor],
+    ctx: ExecContext,
+    stream: ctypes.c_void_p,
+) -> bool:
+    """Lazily allocate & refresh Cached-FP4W MoeWeightsFP4 bundles keyed by (wg, wu, wd) versions."""
+    if not specs:
+        return False
+    allocated_new = False
+    for key, sp in specs.items():
+        pn_g, pn_u, pn_d, prec = key
+        wg, wu, wd = params.get(pn_g), params.get(pn_u), params.get(pn_d)
+        if wg is None or wu is None or wd is None:
+            continue
+        if not (wg.ptr and wu.ptr and wd.ptr):
+            continue
+        if wg.dtype != "bf16" or wu.dtype != "bf16" or wd.dtype != "bf16":
+            continue
+        if wg.nvme_path is not None or wu.nvme_path is not None or wd.nvme_path is not None:
+            continue
+        bundle = cache_map.get(key)
+        if bundle is None:
+            bundle = alloc_moe_weight_bundle(
+                sp["E"], sp["D"], sp["H_e"], precision=prec, need_col=bool(sp["need_col"])
+            )
+            cache_map[key] = bundle
+            for nd in sp["fwd_nodes"]:
+                nd.attrs["prequant_weights"] = bundle
+            for nd in sp["bwd_nodes"]:
+                nd.attrs["prequant_weights"] = bundle
+            allocated_new = True
+        cur_ver = (wg._version, wu._version, wd._version)
+        if bundle.version != cur_ver:
+            quantize_moe_weights_into(
+                ctx, wg, wu, wd, bundle.scales,
+                bundle.w1_row_fp4, bundle.w1_row_sfb, bundle.w2_row_fp4, bundle.w2_row_sfb,
+                bundle.w1_col_fp4, bundle.w1_col_sfb, bundle.w2_col_fp4, bundle.w2_col_sfb,
+                bundle.E, bundle.D, bundle.H_e, bundle.H_pad, bundle.I_pad, bundle.N1_pad,
+                bundle.precision, bundle.has_col, stream,
+            )
+            bundle.version = cur_ver
+    return allocated_new

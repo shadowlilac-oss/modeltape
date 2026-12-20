@@ -1,5 +1,5 @@
-// SM121A (Blackwell GB10) MTP Target Shift + L2-Tiled Exact Cut Cross-Entropy (Online LSE Fwd + In-Place Bwd).
-// Zero duplicated PTX: reuses csrc/common/{ptx_mem,ptx_math,ptx_quant,reduce}.cuh. Strict 0-spill SM121A.
+ // SM121A (Blackwell GB10) MTP Target Shift + L2-Tiled Exact Cut Cross-Entropy (Online LSE Fwd + In-Place Bwd).
+ // Zero duplicated PTX: reuses csrc/common/{ptx_mem,ptx_math,ptx_quant,reduce}.cuh. Strict 0-spill SM121A.
 #include <cuda_bf16.h>
 #include <math.h>
 #include <stdint.h>
@@ -8,7 +8,7 @@
 #include "common/ptx/ptx_quant.cuh"
 #include "common/reduce.cuh"
 
-// Zero-overhead GPU MTP target shift + packed cu_seqlens / pos doc-boundary masking (CUDA-Graph safe).
+ // Zero-overhead GPU MTP target shift + packed cu_seqlens / pos doc-boundary masking (CUDA-Graph safe).
 extern "C" __global__ void mt_ce_shift_targets(
     const int32_t* __restrict__ targets,
     const int32_t* __restrict__ cu_seqlens,
@@ -53,7 +53,7 @@ extern "C" __global__ void mt_ce_shift_targets(
     shifted_out[t] = targets[ts];
 }
 
-// 1-pass 256-bit streaming Online LSE + Softcap (MUFU.TANH) + Label Smoothing + Ignore Index
+ // 1-pass 256-bit streaming Online LSE + Softcap (MUFU.TANH) + Label Smoothing + Ignore Index
 extern "C" __global__ void mt_ce_tile_online_lse_fwd(
     const __nv_bfloat16* __restrict__ logits_tile,
     const int32_t* __restrict__ targets_tile,
@@ -147,7 +147,11 @@ extern "C" __global__ void mt_ce_tile_online_lse_fwd(
         loc_d = s1 + s2;
     }
     float wz = (sum_z_acc != nullptr) ? warp_reduce_sum(loc_sumz) : 0.0f;
-    if (lane == 0) { s_wm[wid] = loc_m; s_wd[wid] = loc_d; s_wz[wid] = wz; }
+    if (lane == 0) {
+        s_wm[wid] = loc_m;
+        s_wd[wid] = loc_d;
+        s_wz[wid] = wz;
+    }
     __syncthreads();
 
     if (tid == 0) {
@@ -268,7 +272,11 @@ extern "C" __global__ void mt_ce_tile_bwd_inplace(
     } else {
         for (int j = tid; j < rem_start; j += bdim) {
             float raw = __bfloat162float(row[j]), z = raw, dcap = 1.0f;
-            if (has_cap) { float th = fast_tanh_f32(raw * inv_cap); z = softcap * th; dcap = 1.0f - th * th; }
+            if (has_cap) {
+                float th = fast_tanh_f32(raw * inv_cap);
+                z = softcap * th;
+                dcap = 1.0f - th * th;
+            }
             float p = fast_ex2_f32((z - lse) * LOG2E_F);
             float gz = __fmaf_rn(p, p_mult, -ls_bias);
             if (j == y_local) gz -= y_sub;
@@ -277,7 +285,11 @@ extern "C" __global__ void mt_ce_tile_bwd_inplace(
     }
     for (int j = rem_start + tid; j < V_tile; j += bdim) {
         float raw = __bfloat162float(row[j]), z = raw, dcap = 1.0f;
-        if (has_cap) { float th = fast_tanh_f32(raw * inv_cap); z = softcap * th; dcap = 1.0f - th * th; }
+        if (has_cap) {
+            float th = fast_tanh_f32(raw * inv_cap);
+            z = softcap * th;
+            dcap = 1.0f - th * th;
+        }
         float p = fast_ex2_f32((z - lse) * LOG2E_F);
         float gz = __fmaf_rn(p, p_mult, -ls_bias);
         if (j == y_local) gz -= y_sub;

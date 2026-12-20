@@ -97,6 +97,36 @@ export function boxStyle(box, maxMs, tc, colorBy, includeBwd) {
       header: tc.dark ? `${col}33` : `${col}22`,
     };
   }
+  if (colorBy === 'fusions') {
+    const f = box.type === 'op' ? d.fusions?.[0] : null;
+    if (box.type === 'op' && f) {
+      const col =
+        f.kind === 'horiz'
+          ? '#e37400'
+          : f.kind === 'qcache' || f.kind === 'elided'
+          ? '#00897b'
+          : f.kind === 'inplace'
+          ? '#137333'
+          : '#8430ce';
+      return {
+        fill: tc.dark ? `${col}22` : `${col}14`,
+        stroke: col,
+        header: tc.dark ? `${col}38` : `${col}26`,
+      };
+    }
+    if (box.type !== 'op' && (d.fused_count || 0) > 0) {
+      return {
+        fill: tc.dark ? '#172c2a' : '#e6f5f3',
+        stroke: '#00897b',
+        header: tc.dark ? '#1d3c38' : '#cdeae6',
+      };
+    }
+    return {
+      fill: tc.dark ? '#1f2228' : '#f8f9fa',
+      stroke: tc.dark ? '#4c525e' : '#bdc1c6',
+      header: tc.dark ? '#282c34' : '#eef0f2',
+    };
+  }
   if (colorBy === 'stream') {
     const col = STREAM_COLORS[d.stream || 'COMPUTE'] || '#1a73e8';
     return {
@@ -122,6 +152,13 @@ export function renderLegendHtml(colorBy, maxMs) {
       .map((p) => `<span class="legend-item"><span class="legend-dot" style="background:${PREC_COLORS[p]}"></span>${precLabel(p)}</span>`)
       .join('');
   }
+  if (colorBy === 'fusions') {
+    return `
+      <span class="legend-item"><span class="legend-dot" style="background:#e37400"></span>Horiz GEMM</span>
+      <span class="legend-item"><span class="legend-dot" style="background:#00897b"></span>Quant Cache / Elided</span>
+      <span class="legend-item"><span class="legend-dot" style="background:#137333"></span>In-Place Accum</span>
+      <span class="legend-item"><span class="legend-dot" style="background:#8430ce"></span>Fused Op</span>`;
+  }
   if (colorBy === 'stream') {
     return Object.entries(STREAM_COLORS)
       .map(([k, c]) => `<span class="legend-item"><span class="legend-dot" style="background:${c}"></span>${k}</span>`)
@@ -129,8 +166,8 @@ export function renderLegendHtml(colorBy, maxMs) {
   }
   return `
     <span class="legend-item"><span class="legend-dot" style="background:#1967d2"></span>Attn</span>
-    <span class="legend-item"><span class="legend-dot" style="background:#00796b"></span>GDN</span>
-    <span class="legend-item"><span class="legend-dot" style="background:#137333"></span>FFN</span>
+    <span class="legend-item"><span class="legend-dot" style="background:#00796b"></span>GDN / qcache edge</span>
+    <span class="legend-item"><span class="legend-dot" style="background:#137333"></span>FFN / in-place</span>
     <span class="legend-item"><span class="legend-dot" style="background:#8430ce"></span>MoE / Loop</span>
     <span class="legend-item"><span class="legend-dot" style="background:#f29900"></span>@recompute</span>`;
 }

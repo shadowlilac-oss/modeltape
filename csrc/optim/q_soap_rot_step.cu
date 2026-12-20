@@ -1,10 +1,10 @@
-// SM121A (Blackwell GB10) Q-SOAP-ECO Kronecker Rotations, BL4-SR Eigenbasis Step & LaProp-SOAP-ECO Step.
-// Reuses csrc/common/hmma_gemm.cuh & eco_common.cuh (0 register spills, ZERO duplicated HMMA/PTX).
+ // SM121A (Blackwell GB10) Q-SOAP-ECO Kronecker Rotations, BL4-SR Eigenbasis Step & LaProp-SOAP-ECO Step.
+ // Reuses csrc/common/hmma_gemm.cuh & eco_common.cuh (0 register spills, ZERO duplicated HMMA/PTX).
 #include "eco_common.cuh"
 #include "common/hmma_gemm.cuh"
 
-// 1. Batched Left Kronecker Rotation on 2-Stage 64x128x32 Coalesced HMMA: Y_b = op(Q_L[b]) @ X_b
-//    Grid = (cdiv(N, 128), cdiv(bm, 64), nb_l), Block = (256, 1, 1)
+ // 1. Batched Left Kronecker Rotation on 2-Stage 64x128x32 Coalesced HMMA: Y_b = op(Q_L[b]) @ X_b
+ //    Grid = (cdiv(N, 128), cdiv(bm, 64), nb_l), Block = (256, 1, 1)
 template <bool TRANS_Q>
 __device__ __forceinline__ void mt_soap_rot_left_impl(
     const __nv_bfloat16* __restrict__ Q_L,
@@ -68,8 +68,8 @@ extern "C" __global__ void mt_soap_rot_left_n_hmma(
     mt_soap_rot_left_impl<false>(Q_L, X, Y, bm, N);
 }
 
-// 2. Batched Right Kronecker Rotation on 2-Stage 128x64x32 Coalesced HMMA: Y[:, b*bn:] = X[:, b*bn:] @ op(Q_R[b])
-//    Grid = (cdiv(bn, 64), cdiv(M, 128), nb_r), Block = (256, 1, 1)
+ // 2. Batched Right Kronecker Rotation on 2-Stage 128x64x32 Coalesced HMMA: Y[:, b*bn:] = X[:, b*bn:] @ op(Q_R[b])
+ //    Grid = (cdiv(bn, 64), cdiv(M, 128), nb_r), Block = (256, 1, 1)
 template <bool TRANS_Q>
 __device__ __forceinline__ void mt_soap_rot_right_impl(
     const __nv_bfloat16* __restrict__ X,
@@ -134,13 +134,13 @@ extern "C" __global__ void mt_soap_rot_right_t_hmma(
     mt_soap_rot_right_impl<true>(X, Q_R, Y, M, N, bn);
 }
 
-// 3. Single-Pass 256-bit Eigenbasis BL4-SR Variance Update + LaProp Normalization (0.5625 B/p V', 0 SPILLS).
+ // 3. Single-Pass 256-bit Eigenbasis BL4-SR Variance Update + LaProp Normalization (0.5625 B/p V', 0 SPILLS).
 extern "C" __global__ void mt_q_soap_bl4_laprop_step(
-    const __nv_bfloat16* __restrict__ g_rot,  // [N] BF16
-    uint8_t* __restrict__ v_data,             // [ceil(N/16) * 8] BL4-SR packed 4-bit log codes
-    uint8_t* __restrict__ v_scale,            // [ceil(N/16)] UE8M0 ceiling scales
-    __nv_bfloat16* __restrict__ g_norm_out,   // [N] BF16
-    int64_t N, float beta2, float eps, float bc2, uint32_t rng_seed
+    const __nv_bfloat16* __restrict__ g_rot, // [N] BF16
+    uint8_t* __restrict__ v_data, // [ceil(N/16) * 8] BL4-SR packed 4-bit log codes
+    uint8_t* __restrict__ v_scale, // [ceil(N/16)] UE8M0 ceiling scales
+    __nv_bfloat16* __restrict__ g_norm_out, // [N] BF16
+    int64_t N, float beta2, float eps, float bc2, uint32_t coord_seed, uint32_t step_t
 ) {
     int64_t blk = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int64_t base = blk * 16;
@@ -186,7 +186,7 @@ extern "C" __global__ void mt_q_soap_bl4_laprop_step(
     float gn[16];
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
-        uint32_t c = bl4_encode_v_sr(vn[i], l_lo_base, ptx_hash_rng_u32(rng_seed, eb + i, 301u + i));
+        uint32_t c = bl4_encode_v_sr(vn[i], l_lo_base, ptx_weyl_rng_u32(coord_seed, step_t, eb + i, 301u + i));
         new_pk |= (static_cast<uint64_t>(c & 0xfu) << (4 * i));
         float denom = ptx_sqrt_f32(fmaxf(vn[i] * inv_bc2, 0.0f)) + eps;
         gn[i] = g[i] * ptx_rcp_f32(denom);
@@ -197,11 +197,13 @@ extern "C" __global__ void mt_q_soap_bl4_laprop_step(
         ptx_store_bf16x16(g_norm_out + base, gn);
     } else {
         #pragma unroll
-        for (int i = 0; i < 16; ++i) { if (i < cnt) g_norm_out[base + i] = __float2bfloat16(gn[i]); }
+        for (int i = 0; i < 16; ++i) {
+            if (i < cnt) g_norm_out[base + i] = __float2bfloat16(gn[i]);
+        }
     }
 }
 
-// 4. Single-Pass 256-bit Weight-Space LaProp-SOAP-ECO Master Weight + Momentum Step (0 SMEM, 0 SPILLS).
+ // 4. Single-Pass 256-bit Weight-Space LaProp-SOAP-ECO Master Weight + Momentum Step (0 SMEM, 0 SPILLS).
 template <int MASTER_MODE>
 __device__ __forceinline__ void mt_laprop_soap_eco_step_impl(
     __nv_bfloat16* __restrict__ w_bf16,
@@ -212,7 +214,7 @@ __device__ __forceinline__ void mt_laprop_soap_eco_step_impl(
     uint8_t* __restrict__ q_scale,
     int64_t N, float lr, float beta1, float wd, float bc1, float eco_alpha,
     float tensor_scale, float inv_tensor_scale,
-    int mom_mode, int use_sr, int use_hyst, int use_nesterov, int use_cautious, uint32_t rng_seed
+    int mom_mode, int use_sr, int use_hyst, int use_nesterov, int use_cautious, uint32_t coord_seed, uint32_t step_t
 ) {
     int64_t blk = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int64_t base = blk * 16;
@@ -256,7 +258,10 @@ __device__ __forceinline__ void mt_laprop_soap_eco_step_impl(
             }
         } else {
             #pragma unroll
-            for (int i = 0; i < 16; ++i) { m[i] = 0.0f; step_u[i] = 0.0f; }
+            for (int i = 0; i < 16; ++i) {
+                m[i] = 0.0f;
+                step_u[i] = 0.0f;
+            }
         }
         if (use_cautious) {
             float w_ps = warp_reduce_sum(ps);
@@ -268,14 +273,17 @@ __device__ __forceinline__ void mt_laprop_soap_eco_step_impl(
         }
     } else {
         #pragma unroll
-        for (int i = 0; i < 16; ++i) { m[i] = 0.0f; step_u[i] = g[i]; }
+        for (int i = 0; i < 16; ++i) {
+            m[i] = 0.0f;
+            step_u[i] = g[i];
+        }
     }
     if (!active) return;
 
     eco_update_master_and_mom_blk16<MASTER_MODE>(
         w_bf16, m_data, m_scale, q_data, q_scale, blk, base, full, cnt,
         wd_factor, lr, eco_alpha, eco_gain, tensor_scale, inv_tensor_scale,
-        mom_mode, use_sr, use_hyst, rng_seed, rng_seed ^ 0xaa55aa55u, step_u, m
+        mom_mode, use_sr, use_hyst, coord_seed, coord_seed ^ 0xaa55aa55u, step_t, step_u, m
     );
 }
 
@@ -286,12 +294,12 @@ extern "C" __global__ void mt_laprop_soap_eco_step_##SUFFIX( \
     uint8_t* __restrict__ q_data, uint8_t* __restrict__ q_scale, \
     int64_t N, float lr, float beta1, float wd, float bc1, float eco_alpha, \
     float tensor_scale, float inv_tensor_scale, \
-    int mom_mode, int use_sr, int use_hyst, int use_nesterov, int use_cautious, uint32_t rng_seed \
+    int mom_mode, int use_sr, int use_hyst, int use_nesterov, int use_cautious, uint32_t coord_seed, uint32_t step_t \
 ) { \
     mt_laprop_soap_eco_step_impl<MODE_CONST>( \
         w_bf16, g_precond, m_data, m_scale, q_data, q_scale, \
         N, lr, beta1, wd, bc1, eco_alpha, tensor_scale, inv_tensor_scale, \
-        mom_mode, use_sr, use_hyst, use_nesterov, use_cautious, rng_seed \
+        mom_mode, use_sr, use_hyst, use_nesterov, use_cautious, coord_seed, step_t \
     ); \
 }
 
@@ -300,8 +308,8 @@ DEFINE_SOAP_ECO_KERNEL(fp8,  MT_MASTER_FP8)
 DEFINE_SOAP_ECO_KERNEL(fp4,  MT_MASTER_FP4)
 DEFINE_SOAP_ECO_KERNEL(fp6,  MT_MASTER_FP6)
 
-// 5. Fused Single-Pass 256-bit Diagonal BL4-SR + LaProp Momentum + ECO Master Step (0 workspace, 0 spills!).
-//    Used for unrotated 2D lookup/embedding tables and non-blockable 2D tensors (zero Kronecker overhead!).
+ // 5. Fused Single-Pass 256-bit Diagonal BL4-SR + LaProp Momentum + ECO Master Step (0 workspace, 0 spills!).
+ //    Used for unrotated 2D lookup/embedding tables and non-blockable 2D tensors (zero Kronecker overhead!).
 template <int MASTER_MODE>
 __device__ __forceinline__ void mt_q_soap_diag_bl4_eco_step_impl(
     __nv_bfloat16* __restrict__ w_bf16,
@@ -315,7 +323,7 @@ __device__ __forceinline__ void mt_q_soap_diag_bl4_eco_step_impl(
     int64_t N, float lr, float beta1, float beta2, float eps, float wd,
     float bc1, float bc2, float eco_alpha,
     float tensor_scale, float inv_tensor_scale,
-    int mom_mode, int use_sr, int use_hyst, int use_nesterov, int use_cautious, uint32_t rng_seed
+    int mom_mode, int use_sr, int use_hyst, int use_nesterov, int use_cautious, uint32_t coord_seed, uint32_t step_t
 ) {
     int64_t blk = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int64_t base = blk * 16;
@@ -364,10 +372,10 @@ __device__ __forceinline__ void mt_q_soap_diag_bl4_eco_step_impl(
 
         uint64_t new_pk = 0ULL;
         uint32_t eb = static_cast<uint32_t>(blk * 16);
-        uint32_t v_seed = rng_seed ^ 0x55555555u;
+        uint32_t v_seed = coord_seed ^ 0x55555555u;
         #pragma unroll
         for (int i = 0; i < 16; ++i) {
-            uint32_t c = bl4_encode_v_sr(vn[i], l_lo_base, ptx_hash_rng_u32(v_seed, eb + i, 301u + i));
+            uint32_t c = bl4_encode_v_sr(vn[i], l_lo_base, ptx_weyl_rng_u32(v_seed, step_t, eb + i, 301u + i));
             new_pk |= (static_cast<uint64_t>(c & 0xfu) << (4 * i));
             float denom = ptx_sqrt_f32(fmaxf(vn[i] * inv_bc2, 0.0f)) + eps;
             g[i] = g[i] * ptx_rcp_f32(denom);
@@ -395,7 +403,10 @@ __device__ __forceinline__ void mt_q_soap_diag_bl4_eco_step_impl(
             }
         } else {
             #pragma unroll
-            for (int i = 0; i < 16; ++i) { m[i] = 0.0f; step_u[i] = 0.0f; }
+            for (int i = 0; i < 16; ++i) {
+                m[i] = 0.0f;
+                step_u[i] = 0.0f;
+            }
         }
         if (use_cautious) {
             float w_ps = warp_reduce_sum(ps);
@@ -407,14 +418,17 @@ __device__ __forceinline__ void mt_q_soap_diag_bl4_eco_step_impl(
         }
     } else {
         #pragma unroll
-        for (int i = 0; i < 16; ++i) { m[i] = 0.0f; step_u[i] = g[i]; }
+        for (int i = 0; i < 16; ++i) {
+            m[i] = 0.0f;
+            step_u[i] = g[i];
+        }
     }
     if (!active) return;
 
     eco_update_master_and_mom_blk16<MASTER_MODE>(
         w_bf16, m_data, m_scale, q_data, q_scale, blk, base, full, cnt,
         wd_factor, lr, eco_alpha, eco_gain, tensor_scale, inv_tensor_scale,
-        mom_mode, use_sr, use_hyst, rng_seed, rng_seed ^ 0xaa55aa55u, step_u, m
+        mom_mode, use_sr, use_hyst, coord_seed, coord_seed ^ 0xaa55aa55u, step_t, step_u, m
     );
 }
 
@@ -427,13 +441,13 @@ extern "C" __global__ void mt_q_soap_diag_bl4_eco_step_##SUFFIX( \
     int64_t N, float lr, float beta1, float beta2, float eps, float wd, \
     float bc1, float bc2, float eco_alpha, \
     float tensor_scale, float inv_tensor_scale, \
-    int mom_mode, int use_sr, int use_hyst, int use_nesterov, int use_cautious, uint32_t rng_seed \
+    int mom_mode, int use_sr, int use_hyst, int use_nesterov, int use_cautious, uint32_t coord_seed, uint32_t step_t \
 ) { \
     mt_q_soap_diag_bl4_eco_step_impl<MODE_CONST>( \
         w_bf16, g_raw, v_data, v_scale, m_data, m_scale, q_data, q_scale, \
         N, lr, beta1, beta2, eps, wd, bc1, bc2, eco_alpha, \
         tensor_scale, inv_tensor_scale, \
-        mom_mode, use_sr, use_hyst, use_nesterov, use_cautious, rng_seed \
+        mom_mode, use_sr, use_hyst, use_nesterov, use_cautious, coord_seed, step_t \
     ); \
 }
 

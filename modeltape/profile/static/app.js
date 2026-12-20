@@ -2,6 +2,7 @@
 
 import { escHtml, hideTooltip } from './views/format.js';
 import { renderOverview } from './views/overview.js';
+import { renderPrecisionHw } from './views/precision_hw.js';
 import { renderOpProfile } from './views/op_profile.js';
 import { renderRoofline } from './views/roofline.js';
 import { renderTraceViewer } from './views/trace_viewer.js';
@@ -11,6 +12,7 @@ import { renderInputPipeline } from './views/input_pipeline.js';
 
 const TOOL_ENDPOINTS = {
   overview: 'api/overview',
+  precision_hw: 'api/precision_hw',
   op_profile: 'api/op_profile',
   roofline: 'api/roofline',
   trace: 'api/trace',
@@ -146,6 +148,9 @@ function renderActivePayload() {
   switch (state.tool) {
     case 'overview':
       renderOverview(elMain, state.lastPayload, hooks);
+      break;
+    case 'precision_hw':
+      renderPrecisionHw(elMain, state.lastPayload);
       break;
     case 'op_profile':
       renderOpProfile(elMain, state.lastPayload);

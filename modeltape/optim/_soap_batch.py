@@ -367,7 +367,7 @@ def step_unfused_param(
     g = p.grad
     if g is None:
         return
-    rng_seed = (opt.base_seed ^ (t * 0x9E3779B1) ^ (st.idx * 0x85EBCA6B)) & 0xFFFFFFFF
+    coord_seed = (opt.base_seed ^ (st.idx * 0x85EBCA6B)) & 0xFFFFFFFF
     drv, st_s = opt.drv, opt.stream
 
     if not st.use_soap:
@@ -383,7 +383,7 @@ def step_unfused_param(
                 c_ptr(st.v_full.ptr),
                 c_i64(p.numel), c_f32(opt.lr), c_f32(opt.beta1), c_f32(opt.beta2),
                 c_f32(opt.eps), c_f32(opt.wd), c_f32(bc1), c_f32(bc2),
-                c_f32(opt.eco_alpha), c_i32(m_mode_1d), _c_u32(rng_seed),
+                c_f32(opt.eco_alpha), c_i32(m_mode_1d), _c_u32(coord_seed), _c_u32(t),
             ],
             st_s,
         )
@@ -413,7 +413,8 @@ def step_unfused_param(
                     c_ptr(opt._ws_a.ptr), c_ptr(opt._hb_stats.ptr),
                     c_i64(p.numel), c_f32(opt.beta1), c_f32(opt.beta2), c_f32(opt.eps),
                     c_f32(bc1), c_f32(bc2), c_i32(opt.mom_mode),
-                    c_i32(1 if opt.use_nesterov else 0), c_i32(1 if opt.use_cautious else 0), _c_u32(rng_seed),
+                    c_i32(1 if opt.use_nesterov else 0), c_i32(1 if opt.use_cautious else 0),
+                    _c_u32(coord_seed), _c_u32(t),
                 ],
                 st_s,
             )
@@ -429,7 +430,8 @@ def step_unfused_param(
                     c_f32(opt.beta1), c_f32(bc1), c_f32(eff_eco),
                     c_f32(st.tensor_scale), c_f32(st.inv_tensor_scale),
                     c_i32(opt.mom_mode), c_i32(1 if opt.use_sr else 0),
-                    c_i32(1 if opt.use_hyst else 0), _c_u32(rng_seed), _c_u32(rng_seed ^ 0xAA55AA55),
+                    c_i32(1 if opt.use_hyst else 0),
+                    _c_u32(coord_seed), _c_u32(coord_seed ^ 0xAA55AA55), _c_u32(t),
                 ],
                 st_s,
             )
@@ -452,7 +454,7 @@ def step_unfused_param(
                 c_f32(st.tensor_scale), c_f32(st.inv_tensor_scale),
                 c_i32(opt.mom_mode), c_i32(1 if opt.use_sr else 0),
                 c_i32(1 if opt.use_hyst else 0), c_i32(1 if opt.use_nesterov else 0),
-                c_i32(1 if opt.use_cautious else 0), _c_u32(rng_seed),
+                c_i32(1 if opt.use_cautious else 0), _c_u32(coord_seed), _c_u32(t),
             ],
             st_s,
         )
@@ -488,7 +490,7 @@ def step_unfused_param(
         [
             c_ptr(cur_ptr), c_ptr(st.v_data.ptr), c_ptr(st.v_scale.ptr), c_ptr(norm_ptr),
             c_i64(p.numel), c_f32(opt.beta2), c_f32(opt.eps), c_f32(bc2),
-            _c_u32(rng_seed ^ 0x55555555),
+            _c_u32(coord_seed ^ 0x55555555), _c_u32(t),
         ],
         st_s,
     )
@@ -533,7 +535,7 @@ def step_unfused_param(
                 c_ptr(u_ptr), c_ptr(opt._hb_stats.ptr),
                 c_i64(p.numel), c_f32(opt.beta1), c_f32(bc1),
                 c_i32(opt.mom_mode), c_i32(1 if opt.use_nesterov else 0),
-                c_i32(1 if opt.use_cautious else 0), _c_u32(rng_seed),
+                c_i32(1 if opt.use_cautious else 0), _c_u32(coord_seed), _c_u32(t),
             ],
             st_s,
         )
@@ -549,7 +551,8 @@ def step_unfused_param(
                 c_f32(opt.beta1), c_f32(bc1), c_f32(eff_eco),
                 c_f32(st.tensor_scale), c_f32(st.inv_tensor_scale),
                 c_i32(opt.mom_mode), c_i32(1 if opt.use_sr else 0),
-                c_i32(1 if opt.use_hyst else 0), _c_u32(rng_seed), _c_u32(rng_seed ^ 0xAA55AA55),
+                c_i32(1 if opt.use_hyst else 0),
+                _c_u32(coord_seed), _c_u32(coord_seed ^ 0xAA55AA55), _c_u32(t),
             ],
             st_s,
         )
@@ -572,7 +575,7 @@ def step_unfused_param(
             c_f32(st.tensor_scale), c_f32(st.inv_tensor_scale),
             c_i32(opt.mom_mode), c_i32(1 if opt.use_sr else 0),
             c_i32(1 if opt.use_hyst else 0), c_i32(1 if opt.use_nesterov else 0),
-            c_i32(1 if opt.use_cautious else 0), _c_u32(rng_seed),
+            c_i32(1 if opt.use_cautious else 0), _c_u32(coord_seed), _c_u32(t),
         ],
         st_s,
     )

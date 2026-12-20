@@ -1,4 +1,4 @@
-// SM121A (Blackwell GB10) Tensor Core Sparse Attention Indexer.
+ // SM121A (Blackwell GB10) Tensor Core Sparse Attention Indexer.
 #include "indexer/idx_common.cuh"
 
 template <int D_I, bool RELU_ONLY>
@@ -99,7 +99,8 @@ __device__ __forceinline__ void flash_dsa_scores_mxfp8_impl(
         #pragma unroll
         for (int m = 0; m < MAX_MPIN; ++m) {
             int h0 = h0_base + m * 16;
-            q_sf_p0[m] = 0u; q_sf_p1[m] = 0u;
+            q_sf_p0[m] = 0u;
+            q_sf_p1[m] = 0u;
             if (q_valid && h0 < H_I) {
                 int64_t r0 = (int64_t)t_glob * H_I + h0 + g;
                 int64_t r1 = r0 + 8;
@@ -127,7 +128,10 @@ __device__ __forceinline__ void flash_dsa_scores_mxfp8_impl(
             } else {
                 #pragma unroll
                 for (int ks = 0; ks < K_STEPS; ++ks) {
-                    q_a0[m][ks] = 0u; q_a1[m][ks] = 0u; q_a2[m][ks] = 0u; q_a3[m][ks] = 0u;
+                    q_a0[m][ks] = 0u;
+                    q_a1[m][ks] = 0u;
+                    q_a2[m][ks] = 0u;
+                    q_a3[m][ks] = 0u;
                 }
                 w01[m] = 0u;
             }
@@ -146,7 +150,10 @@ __device__ __forceinline__ void flash_dsa_scores_mxfp8_impl(
         int kv = B_k_chunk - kr_off;
         if (kv > 64) kv = 64;
         if (kg + kv > N_k) kv = N_k - kg;
-        if (kv <= 0) { idx_cp_async_commit(); return; }
+        if (kv <= 0) {
+            idx_cp_async_commit();
+            return;
+        }
         if (is_causal && k_beg_tok != nullptr && k_beg_tok[kg] > max_pref_cta) {
             idx_cp_async_commit();
             return;
@@ -158,7 +165,12 @@ __device__ __forceinline__ void flash_dsa_scores_mxfp8_impl(
             int kc4 = idx - kr * K_U4;
             uint32_t* dst = &s_K[b_idx][kr][kc4 * 4];
             if (kr < kv) idx_cp_async_cg_16(dst, k32 + (int64_t)(kg + kr) * K_U32 + kc4 * 4);
-            else { dst[0] = 0u; dst[1] = 0u; dst[2] = 0u; dst[3] = 0u; }
+            else {
+                dst[0] = 0u;
+                dst[1] = 0u;
+                dst[2] = 0u;
+                dst[3] = 0u;
+            }
         }
         if (tid < 64) {
             uint32_t* sdst = &s_Ksc32[b_idx][tid][0];
@@ -168,7 +180,8 @@ __device__ __forceinline__ void flash_dsa_scores_mxfp8_impl(
                 else if constexpr (K_STEPS == 4) idx_cp_async_ca_4(sdst, ssrc);
                 else                             idx_cp_async_ca_8(sdst, ssrc);
             } else {
-                sdst[0] = 0u; sdst[1] = 0u;
+                sdst[0] = 0u;
+                sdst[1] = 0u;
             }
         }
         idx_cp_async_commit();
@@ -218,8 +231,14 @@ __device__ __forceinline__ void flash_dsa_scores_mxfp8_impl(
                         float c0[MAX_MPIN][2], c1[MAX_MPIN][2], c2[MAX_MPIN][2], c3[MAX_MPIN][2];
                         #pragma unroll
                         for (int m = 0; m < MAX_MPIN; ++m) {
-                            c0[m][0]=0; c1[m][0]=0; c2[m][0]=0; c3[m][0]=0;
-                            c0[m][1]=0; c1[m][1]=0; c2[m][1]=0; c3[m][1]=0;
+                            c0[m][0]=0;
+                            c1[m][0]=0;
+                            c2[m][0]=0;
+                            c3[m][0]=0;
+                            c0[m][1]=0;
+                            c1[m][1]=0;
+                            c2[m][1]=0;
+                            c3[m][1]=0;
                         }
 
                         #pragma unroll
@@ -254,14 +273,18 @@ __device__ __forceinline__ void flash_dsa_scores_mxfp8_impl(
                             #pragma unroll
                             for (int m = 0; m < MAX_MPIN; ++m) {
                                 if (m < m_active) {
-                                    float fw0, fw1; bf16x2_to_f32x2(w01[m], fw0, fw1);
+                                    float fw0, fw1;
+                                    bf16x2_to_f32x2(w01[m], fw0, fw1);
                                     ae = __fmaf_rn(fw0, eval_a(c0[m][s]), __fmaf_rn(fw1, eval_a(c2[m][s]), ae));
                                     ao = __fmaf_rn(fw0, eval_a(c1[m][s]), __fmaf_rn(fw1, eval_a(c3[m][s]), ao));
                                 }
                             }
-                            ae += __shfl_xor_sync(0xffffffffu, ae, 16); ao += __shfl_xor_sync(0xffffffffu, ao, 16);
-                            ae += __shfl_xor_sync(0xffffffffu, ae, 8);  ao += __shfl_xor_sync(0xffffffffu, ao, 8);
-                            ae += __shfl_xor_sync(0xffffffffu, ae, 4);  ao += __shfl_xor_sync(0xffffffffu, ao, 4);
+                            ae += __shfl_xor_sync(0xffffffffu, ae, 16);
+                            ao += __shfl_xor_sync(0xffffffffu, ao, 16);
+                            ae += __shfl_xor_sync(0xffffffffu, ae, 8);
+                            ao += __shfl_xor_sync(0xffffffffu, ao, 8);
+                            ae += __shfl_xor_sync(0xffffffffu, ae, 4);
+                            ao += __shfl_xor_sync(0xffffffffu, ao, 4);
                             if (g == 0) {
                                 s_out[wid][(nt0 + s) * 8 + 2 * lt]     = ae;
                                 s_out[wid][(nt0 + s) * 8 + 2 * lt + 1] = ao;
@@ -302,9 +325,12 @@ __device__ __forceinline__ void flash_dsa_scores_mxfp8_impl(
                                 }
                                 float ae = __fmaf_rn(pw0, eval_a(c0), pw1 * eval_a(c2));
                                 float ao = __fmaf_rn(pw0, eval_a(c1), pw1 * eval_a(c3));
-                                ae += __shfl_xor_sync(0xffffffffu, ae, 16); ao += __shfl_xor_sync(0xffffffffu, ao, 16);
-                                ae += __shfl_xor_sync(0xffffffffu, ae, 8);  ao += __shfl_xor_sync(0xffffffffu, ao, 8);
-                                ae += __shfl_xor_sync(0xffffffffu, ae, 4);  ao += __shfl_xor_sync(0xffffffffu, ao, 4);
+                                ae += __shfl_xor_sync(0xffffffffu, ae, 16);
+                                ao += __shfl_xor_sync(0xffffffffu, ao, 16);
+                                ae += __shfl_xor_sync(0xffffffffu, ae, 8);
+                                ao += __shfl_xor_sync(0xffffffffu, ao, 8);
+                                ae += __shfl_xor_sync(0xffffffffu, ae, 4);
+                                ao += __shfl_xor_sync(0xffffffffu, ao, 4);
                                 if (g == 0) {
                                     s_out[wid][nt * 8 + 2 * lt]     += ae;
                                     s_out[wid][nt * 8 + 2 * lt + 1] += ao;
@@ -392,7 +418,9 @@ extern "C" __global__ LB void NAME( \
     const int32_t* kend, const int32_t* kbeg, const int32_t* pref, \
     __half* out, int T, int H_I, int H_real, int w_stride, int w_off, int N_k, \
     int q_off, int Bq, int k_off, int Bk, int causal, int act_mode \
-) { flash_dsa_scores_mxfp8_impl<DI, RELU_B>(qd,qs,kd,ks,w,qdoc,kdoc,kend,kbeg,pref,out,T,H_I,H_real,w_stride,w_off,N_k,q_off,Bq,k_off,Bk,causal,act_mode); }
+) { \
+    flash_dsa_scores_mxfp8_impl<DI, RELU_B>(qd,qs,kd,ks,w,qdoc,kdoc,kend,kbeg,pref,out,T,H_I,H_real,w_stride,w_off,N_k,q_off,Bq,k_off,Bk,causal,act_mode); \
+}
 
 DEFINE_MXFP8_IDX_KERNEL(flash_dsa_scores_mxfp8_d64_relu,   64, true,  __launch_bounds__(256, 2))
 DEFINE_MXFP8_IDX_KERNEL(flash_dsa_scores_mxfp8_d128_relu, 128, true,  __launch_bounds__(256, 2))

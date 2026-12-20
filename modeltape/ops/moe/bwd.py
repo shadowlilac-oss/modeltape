@@ -240,7 +240,7 @@ def launch_moe_bwd(
     do_sp, dh_sp, a_col_sp = bool(d["do_sp"]), bool(d["dh_sp"]), bool(d["a_col_sp"])
 
     oid = fwd_out_ids[0]
-    fwd_scales = prequant.scales if prequant is not None else ctx.get_aux(oid, "scales")
+    fwd_scales = ctx.get_aux(oid, "scales")
     plan_meta = ctx.get_aux(oid, "plan_meta")
     sorted_tok = ctx.get_aux(oid, "sorted_tok")
     sorted_slot = ctx.get_aux(oid, "sorted_slot")

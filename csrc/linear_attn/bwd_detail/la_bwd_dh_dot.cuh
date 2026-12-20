@@ -1,6 +1,6 @@
 #pragma once
-// Shared SM121A fused dh_ckpt load + <S_c, dS_{c+1}> boundary gate gradient dot-product helpers
-// (both BF16/dequantized and native OCP MXFP8 SMEM paths).
+ // Shared SM121A fused dh_ckpt load + <S_c, dS_{c+1}> boundary gate gradient dot-product helpers
+ // (both BF16/dequantized and native OCP MXFP8 SMEM paths).
 
 #include "linear_attn/common/la_quant_tiles.cuh"
 
@@ -34,14 +34,28 @@ __device__ __forceinline__ void load_dh_ckpt_and_dot(
                 if (k_r < D_k && v_off + vc < D_v) {
                     u32x4 pack = load_bf16_vec8(src_bf + (int64_t)k_r * D_v, v_off + vc, D_v);
                     uint32_t o0 = sp[0], o1 = sp[1], o2 = sp[2], o3 = sp[3];
-                    sp[0] = pack.x0; sp[1] = pack.x1; sp[2] = pack.x2; sp[3] = pack.x3;
+                    sp[0] = pack.x0;
+                    sp[1] = pack.x1;
+                    sp[2] = pack.x2;
+                    sp[3] = pack.x3;
                     float a0, a1, b0, b1;
-                    bf16x2_to_f32x2(o0, a0, a1); bf16x2_to_f32x2(pack.x0, b0, b1); prod = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, prod));
-                    bf16x2_to_f32x2(o1, a0, a1); bf16x2_to_f32x2(pack.x1, b0, b1); prod = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, prod));
-                    bf16x2_to_f32x2(o2, a0, a1); bf16x2_to_f32x2(pack.x2, b0, b1); prod = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, prod));
-                    bf16x2_to_f32x2(o3, a0, a1); bf16x2_to_f32x2(pack.x3, b0, b1); prod = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, prod));
+                    bf16x2_to_f32x2(o0, a0, a1);
+                    bf16x2_to_f32x2(pack.x0, b0, b1);
+                    prod = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, prod));
+                    bf16x2_to_f32x2(o1, a0, a1);
+                    bf16x2_to_f32x2(pack.x1, b0, b1);
+                    prod = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, prod));
+                    bf16x2_to_f32x2(o2, a0, a1);
+                    bf16x2_to_f32x2(pack.x2, b0, b1);
+                    prod = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, prod));
+                    bf16x2_to_f32x2(o3, a0, a1);
+                    bf16x2_to_f32x2(pack.x3, b0, b1);
+                    prod = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, prod));
                 } else {
-                    sp[0] = 0; sp[1] = 0; sp[2] = 0; sp[3] = 0;
+                    sp[0] = 0;
+                    sp[1] = 0;
+                    sp[2] = 0;
+                    sp[3] = 0;
                 }
             }
             prod = quad_reduce_sum(prod);
@@ -74,18 +88,26 @@ __device__ __forceinline__ void load_dh_ckpt_and_dot(
                         uint32_t o0 = dst[idx0], o1 = dst[idx0 + 1];
                         dequant_e4m3x2_to_f32x2((uint16_t)(w & 0xffffu), sc, b0, b1);
                         dst[idx0] = f32x2_to_bf16x2(b0, b1);
-                        bf16x2_to_f32x2(o0, a0, a1); prod = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, prod));
+                        bf16x2_to_f32x2(o0, a0, a1);
+                        prod = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, prod));
                         dequant_e4m3x2_to_f32x2((uint16_t)(w >> 16), sc, b0, b1);
                         dst[idx0 + 1] = f32x2_to_bf16x2(b0, b1);
-                        bf16x2_to_f32x2(o1, a0, a1); prod = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, prod));
+                        bf16x2_to_f32x2(o1, a0, a1);
+                        prod = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, prod));
                     };
                     proc_u32(pack.x0, p0, 0);
                     proc_u32(pack.x1, p0, 2);
                     proc_u32(pack.x2, p1, 0);
                     proc_u32(pack.x3, p1, 2);
                 } else {
-                    p0[0]=0; p0[1]=0; p0[2]=0; p0[3]=0;
-                    p1[0]=0; p1[1]=0; p1[2]=0; p1[3]=0;
+                    p0[0]=0;
+                    p0[1]=0;
+                    p0[2]=0;
+                    p0[3]=0;
+                    p1[0]=0;
+                    p1[1]=0;
+                    p1[2]=0;
+                    p1[3]=0;
                 }
             }
             prod = pair_reduce_sum(prod);

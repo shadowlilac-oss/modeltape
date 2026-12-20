@@ -1,6 +1,6 @@
-// SM121A (Blackwell GB10) Stage F1: 16K-CTA Parallel WY Prep (GDN & KDA).
-// Computes L2Norm(K) (+ k_rstd), unit lower-triangular inverse T = (I + L)^{-1},
-// W = T @ K_b, U = T @ V_b, and KDA K_dec / G_last.
+ // SM121A (Blackwell GB10) Stage F1: 16K-CTA Parallel WY Prep (GDN & KDA).
+ // Computes L2Norm(K) (+ k_rstd), unit lower-triangular inverse T = (I + L)^{-1},
+ // W = T @ K_b, U = T @ V_b, and KDA K_dec / G_last.
 
 #include "linear_attn/common/la_types.cuh"
 #include "linear_attn/common/la_chunk_io.cuh"
@@ -54,18 +54,23 @@ __device__ __forceinline__ void chunk_wy_prep_impl(
     int nk_base = warp_c * NK_W;
 
     size_t off = 0;
-    __nv_bfloat16* s_K   = reinterpret_cast<__nv_bfloat16*>(smem_raw + off); off += 64 * DK_MAX * 2;
+    __nv_bfloat16* s_K   = reinterpret_cast<__nv_bfloat16*>(smem_raw + off);
+    off += 64 * DK_MAX * 2;
     __nv_bfloat16* s_W_sep = nullptr;
     if constexpr (!(MODE == 0 && DK_MAX <= 128)) {
-        s_W_sep = reinterpret_cast<__nv_bfloat16*>(smem_raw + off); off += 64 * DK_MAX * 2;
+        s_W_sep = reinterpret_cast<__nv_bfloat16*>(smem_raw + off);
+        off += 64 * DK_MAX * 2;
     }
-    __nv_bfloat16* s_Tbf = reinterpret_cast<__nv_bfloat16*>(smem_raw + off); off += 64 * 64 * 2;
-    float*         s_A   = reinterpret_cast<float*>(smem_raw + off);         off += 64 * 64 * 4;
-    float*         s_beta= reinterpret_cast<float*>(smem_raw + off);         off += 64 * 4;
+    __nv_bfloat16* s_Tbf = reinterpret_cast<__nv_bfloat16*>(smem_raw + off);
+    off += 64 * 64 * 2;
+    float*         s_A   = reinterpret_cast<float*>(smem_raw + off);
+    off += 64 * 64 * 4;
+    float*         s_beta= reinterpret_cast<float*>(smem_raw + off);
+    off += 64 * 4;
     float*         s_G   = reinterpret_cast<float*>(smem_raw + off);
     __nv_bfloat16* s_W = (MODE == 0 && DK_MAX <= 128) ? reinterpret_cast<__nv_bfloat16*>(s_A) : s_W_sep;
 
-    // 1. Load K (+ L2Norm, saving k_rstd!) & Gate/Beta
+     // 1. Load K (+ L2Norm, saving k_rstd!) & Gate/Beta
     load_qk_l2norm_smem<DK_MAX>(k, s_K, k_rstd_out, t_start, c_len, h_k, H_k, D_k, use_qk_l2norm, 1.0f, save_rstd);
     load_gate_beta_chunk<MODE, DK_MAX>(g_in, beta_in, A_log, dt_bias, s_G, s_beta,
                                        t_start, c_len, h_v, H_v, D_k, use_gate_in_kernel, use_beta_sigmoid, beta_scale, io_flags);
@@ -77,7 +82,7 @@ __device__ __forceinline__ void chunk_wy_prep_impl(
     }
     __syncthreads();
 
-    // 2. Compute L_kk -> HMMA Tensor Core T = (I + L)^{-1} into s_Tbf!
+     // 2. Compute L_kk -> HMMA Tensor Core T = (I + L)^{-1} into s_Tbf!
     if constexpr (MODE == 0) {
         int max_nb = (warp_r + 1) * 2;
         for (int nb = warp_c; nb < 8; nb += 2) {
@@ -99,8 +104,10 @@ __device__ __forceinline__ void chunk_wy_prep_impl(
                 s_A[a_idx(i1, j1)] = (i1 > j1 && i1 < c_len) ? (d3 * bi1 * fast_ex2_f32(gi1 - gj1)) : 0.0f;
             } else {
                 int j0 = c0 + 2 * t4;
-                s_A[a_idx(i0, j0)] = 0.0f; s_A[a_idx(i0, j0 + 1)] = 0.0f;
-                s_A[a_idx(i1, j0)] = 0.0f; s_A[a_idx(i1, j0 + 1)] = 0.0f;
+                s_A[a_idx(i0, j0)] = 0.0f;
+                s_A[a_idx(i0, j0 + 1)] = 0.0f;
+                s_A[a_idx(i1, j0)] = 0.0f;
+                s_A[a_idx(i1, j0 + 1)] = 0.0f;
             }
         }
         __syncthreads();
@@ -113,7 +120,7 @@ __device__ __forceinline__ void chunk_wy_prep_impl(
         store_T_compact(s_Tbf, T_data, T_sc, (int64_t)ch * H_v + h_v);
     }
 
-    // 3. Build K_b into s_W; for KDA also build K_dec in-place in s_K & store k_dec_out!
+     // 3. Build K_b into s_W; for KDA also build K_dec in-place in s_K & store k_dec_out!
     for (int idx = tid; idx < 64 * DK_MAX; idx += 256) {
         int r = idx / DK_MAX;
         int d = idx - r * DK_MAX;
@@ -140,7 +147,7 @@ __device__ __forceinline__ void chunk_wy_prep_impl(
         }
     }
 
-    // Compute W = T @ K_b -> overwrite s_K -> compact store to w_data/w_sc!
+     // Compute W = T @ K_b -> overwrite s_K -> compact store to w_data/w_sc!
     #pragma unroll
     for (int lk = 0; lk < NK_W; ++lk) {
         int nk = nk_base + lk;
@@ -159,7 +166,7 @@ __device__ __forceinline__ void chunk_wy_prep_impl(
     store_chunk_compact<DK_MAX>(s_K, w_data, w_sc, t_start, c_len, h_v, H_v, D_k, 0);
     __syncthreads();
 
-    // 4. Loop D_v in tiles of BV=64 (reusing dead s_A as s_Vb + s_U): U = T @ V_b!
+     // 4. Loop D_v in tiles of BV=64 (reusing dead s_A as s_Vb + s_U): U = T @ V_b!
     __nv_bfloat16* s_Vb = reinterpret_cast<__nv_bfloat16*>(s_A);
     __nv_bfloat16* s_Uo = s_Vb + 64 * 64;
     for (int v_off = 0; v_off < D_v; v_off += 64) {
@@ -192,7 +199,9 @@ extern "C" __global__ void NAME( \
     void* w_d, uint8_t* w_s, void* u_d, uint8_t* u_s, void* T_d, uint8_t* T_s, \
     void* kd_d, uint8_t* kd_s, float* gl_out, float* k_rstd_out, \
     int H_k, int H_v, int D_k, int D_v, int l2n, int gk, int bsig, float bsc, int prec, int iof \
-) { chunk_wy_prep_impl<MODE, DK>(k,v,g_in,beta_in,A_log,dt_bias,cs,cl,w_d,w_s,u_d,u_s,T_d,T_s,kd_d,kd_s,gl_out,k_rstd_out,H_k,H_v,D_k,D_v,l2n,gk,bsig,bsc,prec,iof); }
+) { \
+    chunk_wy_prep_impl<MODE, DK>(k,v,g_in,beta_in,A_log,dt_bias,cs,cl,w_d,w_s,u_d,u_s,T_d,T_s,kd_d,kd_s,gl_out,k_rstd_out,H_k,H_v,D_k,D_v,l2n,gk,bsig,bsc,prec,iof); \
+}
 
 DEF_WY_PREP(gdn_wy_prep_dk64,   0,  64)
 DEF_WY_PREP(gdn_wy_prep_dk128,  0, 128)

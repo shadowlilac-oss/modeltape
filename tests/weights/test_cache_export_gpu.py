@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
 from modeltape import DistConfig, Model, SafeTensors
 from tests._dummy_models import DUMMY_DENSE_GQA
 from modeltape.runtime.tensor import bf16_bytes_to_f32_numpy, f32_to_bf16_bytes
-from tests.weights.helpers import np, tiny_linear_model, write_st_dict
+from tests.weights.fixtures import np, tiny_linear_model, write_st_dict
 
 
 def test_gpu_7_concat_slice_fsdp_ep_nvme_and_errors() -> None:

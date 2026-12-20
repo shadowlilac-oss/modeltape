@@ -197,6 +197,43 @@ def build_overview_response(data: dict[str, Any], step_param: str | None) -> dic
     }
 
 
+def build_precision_hw_response(data: dict[str, Any], step_param: str | None) -> dict[str, Any]:
+    st = _select_step(data, step_param)
+    hw_spec = data.get("hardware", {})
+    if st is not None:
+        k = st.get("kpis", {})
+        return {
+            "run_name": data.get("run_name", ""),
+            "mode": data.get("mode", "static_estimate"),
+            "selected_step": st["step_idx"],
+            "hardware": hw_spec,
+            "overall_mfu_pct": k.get("mfu_pct", 0.0),
+            "overall_hfu_pct": k.get("hfu_pct", 0.0),
+            "effective_peak_tflops": k.get("peak_tflops", 0.0),
+            "achieved_model_tflops": k.get("achieved_model_tflops", 0.0),
+            "achieved_hw_tflops": k.get("achieved_hw_tflops", 0.0),
+            "useful_flops": st.get("useful_flops", 0),
+            "hw_flops": st.get("hw_flops", 0),
+            "step_time_ms": k.get("step_time_ms", st.get("wall_ms", 0.0)),
+            "gpu_active_ms": st.get("gpu_active_ms", 0.0),
+            "logical_bw_gbps": k.get("logical_bw_gbps", k.get("achieved_bw_gbps", 0.0)),
+            "achieved_bw_gbps": k.get("achieved_bw_gbps", 0.0),
+            "bw_util_pct": k.get("bw_util_pct", 0.0),
+            "bw_source": k.get("bw_source", "analytical_logical"),
+            "precision_mfu": st.get("precision_mfu", []),
+            "hardware_telemetry": st.get("hardware_telemetry", {"available": False, "status": "not_collected", "reason": ""}),
+        }
+
+    phw = data.get("precision_hw", {})
+    return {
+        "run_name": data.get("run_name", ""),
+        "mode": data.get("mode", "static_estimate"),
+        "selected_step": "all",
+        "hardware": hw_spec,
+        **phw,
+    }
+
+
 def build_trace_response(data: dict[str, Any], step_param: str | None) -> dict[str, Any]:
     steps = data.get("steps", [])
     st = _select_step(data, step_param) or (steps[0] if steps else None)

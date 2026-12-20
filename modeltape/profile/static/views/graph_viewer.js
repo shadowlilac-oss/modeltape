@@ -37,8 +37,15 @@ export function renderGraphViewer(container, data) {
 
   const sp = new URLSearchParams(window.location.search);
   const initBwd = sp.get('bwd') === '1';
-  const initColor = ['structure', 'heat', 'precision', 'stream'].includes(sp.get('color')) ? sp.get('color') : 'structure';
+  const initColor = ['structure', 'heat', 'precision', 'fusions', 'stream'].includes(sp.get('color')) ? sp.get('color') : 'structure';
   const initExpand = sp.get('expand') || '';
+  const fsum = data.fusions_summary || {};
+  const fusionMetaParts = [];
+  if (fsum.fused_nodes) fusionMetaParts.push(`${fsum.fused_nodes} fused ops`);
+  if (fsum.horiz_gemms) fusionMetaParts.push(`${fsum.horiz_gemms} horiz GEMMs`);
+  if (fsum.qcache_edges) fusionMetaParts.push(`${fsum.qcache_edges} qcache edges`);
+  if (fsum.inplace_edges) fusionMetaParts.push(`${fsum.inplace_edges} in-place`);
+  const fusionMeta = fusionMetaParts.length ? ` · ${fusionMetaParts.join(' · ')}` : '';
 
   const state = {
     includeBwd: initBwd,
@@ -74,7 +81,7 @@ export function renderGraphViewer(container, data) {
     <div class="view-bar" style="margin-bottom:8px">
       <div>
         <span class="view-title">Model Graph</span>
-        <span class="view-meta mono">${escHtml(data.model_name || 'IRGraph')}</span>
+        <span class="view-meta mono">${escHtml(data.model_name || 'IRGraph')}${escHtml(fusionMeta)}</span>
       </div>
       <div class="toolbar-group">
         <div class="seg-group" id="gv-dir-pills">
@@ -85,6 +92,7 @@ export function renderGraphViewer(container, data) {
           <span>Color</span>
           <select id="gv-color-by">
             <option value="structure" ${initColor === 'structure' ? 'selected' : ''}>Structure</option>
+            <option value="fusions" ${initColor === 'fusions' ? 'selected' : ''}>Fusions</option>
             <option value="heat" ${initColor === 'heat' ? 'selected' : ''}>Time</option>
             <option value="precision" ${initColor === 'precision' ? 'selected' : ''}>Precision</option>
             <option value="stream" ${initColor === 'stream' ? 'selected' : ''}>Stream</option>

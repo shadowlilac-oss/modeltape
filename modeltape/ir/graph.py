@@ -98,6 +98,8 @@ class IRGraph:
     outputs: list[Value] = field(default_factory=list)
     param_grads: dict[str, Value] = field(default_factory=dict)
     input_grads: dict[str, Value] = field(default_factory=dict)
+    l2_regions: list[Any] = field(default_factory=list)
+    l2_discards: dict[int, tuple[int, ...]] = field(default_factory=dict)
     _next_val_id: int = 0
     _next_node_id: int = 0
 

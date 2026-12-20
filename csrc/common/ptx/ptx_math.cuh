@@ -45,13 +45,13 @@ __device__ __forceinline__ float fast_cos_f32(float x) {
 // PTX 9.5 1-op MUFU .2pi trig (cycles = angle / (2*pi)) for zero-range-reduce RoPE.
 __device__ __forceinline__ float fast_sin_2pi_f32(float cycles) {
     float r;
-    asm("sin.approx.ftz.2pi.f32 %0, %1;" : "=f"(r) : "f"(cycles));
+    asm("sin.approx.2pi.ftz.f32 %0, %1;" : "=f"(r) : "f"(cycles));
     return r;
 }
 
 __device__ __forceinline__ float fast_cos_2pi_f32(float cycles) {
     float r;
-    asm("cos.approx.ftz.2pi.f32 %0, %1;" : "=f"(r) : "f"(cycles));
+    asm("cos.approx.2pi.ftz.f32 %0, %1;" : "=f"(r) : "f"(cycles));
     return r;
 }
 
@@ -94,9 +94,14 @@ __device__ __forceinline__ float fast_amax4_f32(float a0, float a1, float a2, fl
     float r;
     asm(
         "{\n"
-        "  .reg .f32 m0;\n"
-        "  max.abs.f32 m0, %1, %2, %3;\n"
-        "  max.abs.f32 %0, m0, %4, 0f00000000;\n"
+        "  .reg .f32 x0, x1, x2, x3, t0, t1;\n"
+        "  abs.f32 x0, %1;\n"
+        "  abs.f32 x1, %2;\n"
+        "  abs.f32 x2, %3;\n"
+        "  abs.f32 x3, %4;\n"
+        "  max.f32 t0, x0, x1;\n"
+        "  max.f32 t1, x2, x3;\n"
+        "  max.f32 %0, t0, t1;\n"
         "}\n"
         : "=f"(r) : "f"(a0), "f"(a1), "f"(a2), "f"(a3)
     );
@@ -182,6 +187,12 @@ __device__ __forceinline__ uint32_t ptx_bf16x2_add(uint32_t a, uint32_t b) {
     return r;
 }
 
+__device__ __forceinline__ uint32_t ptx_bf16x2_sub(uint32_t a, uint32_t b) {
+    uint32_t r;
+    asm("sub.rn.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+}
+
 __device__ __forceinline__ uint32_t ptx_bf16x2_mul(uint32_t a, uint32_t b) {
     uint32_t r;
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
@@ -194,10 +205,65 @@ __device__ __forceinline__ uint32_t ptx_bf16x2_fma(uint32_t a, uint32_t b, uint3
     return r;
 }
 
+// SM90+/SM121A 2-way packed BF16x2 MUFU transcendentals (2x SFU throughput)
+__device__ __forceinline__ uint32_t ptx_ex2_bf16x2(uint32_t a) {
+    uint32_t r;
+    asm("ex2.approx.ftz.bf16x2 %0, %1;" : "=r"(r) : "r"(a));
+    return r;
+}
+
+__device__ __forceinline__ uint32_t ptx_tanh_bf16x2(uint32_t a) {
+    uint32_t r;
+    asm("tanh.approx.bf16x2 %0, %1;" : "=r"(r) : "r"(a));
+    return r;
+}
+
 __device__ __forceinline__ uint32_t ptx_bf16x2_scale_f32(uint32_t pk, float sc) {
     float a = __uint_as_float((pk & 0xffffu) << 16) * sc;
     float b = __uint_as_float(pk & 0xffff0000u) * sc;
     uint32_t r;
     asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));
+    return r;
+}
+
+// SM12x-exclusive PTX 9.2 4-way packed byte saturating SIMD (1-cycle VIADD.U8 / VIMNMX)
+__device__ __forceinline__ uint32_t ptx_sub_sat_u8x4(uint32_t a, uint32_t b) {
+    uint32_t r;
+    asm("sub.sat.u8x4 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+}
+
+__device__ __forceinline__ uint32_t ptx_add_sat_u8x4(uint32_t a, uint32_t b) {
+    uint32_t r;
+    asm("add.sat.u8x4 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+}
+
+__device__ __forceinline__ uint32_t ptx_max_u8x4(uint32_t a, uint32_t b) {
+    uint32_t r;
+    asm("max.u8x4 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+}
+
+// PTX 8.6 (sm_100+ / sm_121a): scalar mixed-precision BF16 -> FP32 FMA (1-op FHFMA.BF16)
+__device__ __forceinline__ float ptx_fma_f32_bf16(uint16_t a, uint16_t b, float c) {
+    float r;
+    asm("fma.rn.f32.bf16 %0, %1, %2, %3;" : "=f"(r) : "h"(a), "h"(b), "f"(c));
+    return r;
+}
+
+__device__ __forceinline__ float ptx_bf16x2_dot_acc_f32(uint32_t a, uint32_t b, float acc) {
+    float r;
+    asm(
+        "{\n"
+        "  .reg .b16 a0, a1, b0, b1;\n"
+        "  .reg .f32 t;\n"
+        "  mov.b32 {a0, a1}, %1;\n"
+        "  mov.b32 {b0, b1}, %2;\n"
+        "  fma.rn.f32.bf16 t, a0, b0, %3;\n"
+        "  fma.rn.f32.bf16 %0, a1, b1, t;\n"
+        "}\n"
+        : "=f"(r) : "r"(a), "r"(b), "f"(acc)
+    );
     return r;
 }

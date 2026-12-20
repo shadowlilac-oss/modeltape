@@ -109,7 +109,7 @@ extern "C" __global__ void mt_ple_gate_gemm_fwd(
     }
 }
 
-// PLE Backward Gate + Sparse 128-bit REDG.E.ADD.F32x4 Scatter into dw_ple_f32 (256-bit LDG/STG + UBLKPF.L2).
+// PLE Backward Gate + Sparse 128-bit REDG.E.ADD.F32x4 Scatter into dw_ple_f32 (compact unique-token or full [V, D_ple]).
 // Grid: (T, 1, 1), blockDim.x = 32 (1 warp per token)
 extern "C" __global__ void mt_ple_bwd_gate_scatter(
     const __nv_bfloat16* __restrict__ dh,       // [T, D_ple]
@@ -117,7 +117,8 @@ extern "C" __global__ void mt_ple_bwd_gate_scatter(
     const int32_t* __restrict__ tokens,         // [T]
     const __nv_bfloat16* __restrict__ w_ple,    // [V, D_ple]
     __nv_bfloat16* __restrict__ dg_out,         // [T, D_ple]
-    float* __restrict__ dw_ple_f32,             // [V, D_ple] (zeroed)
+    float* __restrict__ dw_ple_f32,             // [U_max, D_ple] if slot_of_t != nullptr else [V, D_ple]
+    const int32_t* __restrict__ slot_of_t,      // optional [T] compact unique-token slot
     int T, int D_ple, int V
 ) {
     int t = blockIdx.x;
@@ -125,6 +126,7 @@ extern "C" __global__ void mt_ple_bwd_gate_scatter(
     int lane = threadIdx.x;
     int tok = tokens[t];
     if (tok < 0 || tok >= V) tok = 0;
+    int dst_row = (slot_of_t != nullptr) ? slot_of_t[t] : tok;
 
     if (lane == 0 && t + 4 < T) {
         int ntok = tokens[t + 4];
@@ -141,10 +143,10 @@ extern "C" __global__ void mt_ple_bwd_gate_scatter(
     const __nv_bfloat16* gt  = g  + static_cast<int64_t>(t) * D_ple;
     const __nv_bfloat16* ep  = w_ple + static_cast<int64_t>(tok) * D_ple;
     __nv_bfloat16* dgt       = dg_out + static_cast<int64_t>(t) * D_ple;
-    float* dwep              = dw_ple_f32 + static_cast<int64_t>(tok) * D_ple;
+    float* dwep              = (dst_row >= 0) ? (dw_ple_f32 + static_cast<int64_t>(dst_row) * D_ple) : nullptr;
 
     int n_blk = ((D_ple & 15) == 0) ? (D_ple >> 4) : 0;
-    bool red_vec_ok = ((D_ple & 3) == 0) && ((reinterpret_cast<uintptr_t>(dwep) & 15u) == 0u);
+    bool red_vec_ok = (dwep != nullptr) && ((D_ple & 3) == 0) && ((reinterpret_cast<uintptr_t>(dwep) & 15u) == 0u);
     for (int blk = lane; blk < n_blk; blk += 32) {
         int p0 = blk * 16;
         float dhv[16], gv[16], ev[16], dgv[16], dep[16];
@@ -159,15 +161,17 @@ extern "C" __global__ void mt_ple_bwd_gate_scatter(
             dep[i] = dhv[i] * act;
         }
         ptx_store_bf16x16(dgt + p0, dgv);
-        if (red_vec_ok) {
-            float* dp = dwep + p0;
-            red_global_add_f32x4(dp + 0,  dep[0],  dep[1],  dep[2],  dep[3]);
-            red_global_add_f32x4(dp + 4,  dep[4],  dep[5],  dep[6],  dep[7]);
-            red_global_add_f32x4(dp + 8,  dep[8],  dep[9],  dep[10], dep[11]);
-            red_global_add_f32x4(dp + 12, dep[12], dep[13], dep[14], dep[15]);
-        } else {
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) atomicAdd(&dwep[p0 + i], dep[i]);
+        if (dwep != nullptr) {
+            if (red_vec_ok) {
+                float* dp = dwep + p0;
+                red_global_add_f32x4(dp + 0,  dep[0],  dep[1],  dep[2],  dep[3]);
+                red_global_add_f32x4(dp + 4,  dep[4],  dep[5],  dep[6],  dep[7]);
+                red_global_add_f32x4(dp + 8,  dep[8],  dep[9],  dep[10], dep[11]);
+                red_global_add_f32x4(dp + 12, dep[12], dep[13], dep[14], dep[15]);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) atomicAdd(&dwep[p0 + i], dep[i]);
+            }
         }
     }
     for (int p = (n_blk << 4) + lane; p < D_ple; p += 32) {
@@ -176,6 +180,6 @@ extern "C" __global__ void mt_ple_bwd_gate_scatter(
         float dhv = __bfloat162float(dht[p]);
         float ev = __bfloat162float(ep[p]);
         dgt[p] = __float2bfloat16(dhv * ev * dact);
-        atomicAdd(&dwep[p], dhv * act);
+        if (dwep != nullptr) atomicAdd(&dwep[p], dhv * act);
     }
 }

@@ -195,6 +195,9 @@ def _emit_rmsnorm_reg_cache_fwd(
         else:
             rn_line_a = [f"float v{plan.rn_out_slot} = _rnx{i0} * rstd * {rn_w_expr};"]
             rn_line_b = [f"float v{plan.rn_out_slot} = _rnx{i1} * rstd * {rn_w_expr};"]
+        if plan.rn_x_slot not in plan.post_ext_ins:
+            rn_line_a = [f"float v{plan.rn_x_slot} = _rnx{i0};"] + rn_line_a
+            rn_line_b = [f"float v{plan.rn_x_slot} = _rnx{i1};"] + rn_line_b
         if has_dropout:
             rn_line_a = [f"int64_t _ew_pos = pos0 + {i0};"] + rn_line_a
             rn_line_b = [f"int64_t _ew_pos = pos0 + {i1};"] + rn_line_b
@@ -222,14 +225,15 @@ def _emit_rmsnorm_reg_cache_fwd(
     )
     s1_decl = "        float s1 = 0.0f;\n" if plan.is_ln else ""
     stat_reduce = (
-        f"        float mu = block_reduce_sum_256(s1) / (float)D;\n"
-        f"        sq = block_reduce_sum_256(sq);\n"
+        f"        float mu = block_reduce_sum_1bar(s1) / (float)D;\n"
+        f"        if (bdim > 32) __syncthreads();\n"
+        f"        sq = block_reduce_sum_1bar(sq);\n"
         f"        float rstd = fast_rsqrt_f32(fmaxf(sq / (float)D - mu * mu, 0.0f) + {f32_lit(plan.eps)});"
         if plan.is_ln
-        else f"        sq = block_reduce_sum_256(sq);\n        float rstd = fast_rsqrt_f32(sq / (float)D + {f32_lit(plan.eps)});"
+        else f"        sq = block_reduce_sum_1bar(sq);\n        float rstd = fast_rsqrt_f32(sq / (float)D + {f32_lit(plan.eps)});"
     )
 
-    return f"""    if (n_blk <= 256 && rem_start == D) {{
+    return f"""    if (n_blk <= bdim && rem_start == D) {{
 {chr(10).join(shared_decls)}
 {rnx_decls}
 {s1_decl}        float sq = 0.0f;
@@ -272,7 +276,11 @@ def _emit_rmsnorm_fwd(
     bs = dropout_base_salt(sub_ops)
     pre_active_lines = [emit_pointwise_fwd(s, bs) for s in plan.pre_ops_active]
     post_ops_lines = [emit_pointwise_fwd(s, bs) for s in (plan.pre_ops_deferred + plan.post_ops)]
-    rn_w_expr = f"v{plan.rn_w_slot}" if plan.rn_w_slot is not None else "1.0f"
+    rn_w_expr = (
+        f"(v{plan.rn_w_slot} + {f32_lit(plan.w_offset)})"
+        if (plan.rn_w_slot is not None and plan.w_offset != 0.0)
+        else (f"v{plan.rn_w_slot}" if plan.rn_w_slot is not None else "1.0f")
+    )
     rn_b_expr = f"v{plan.rn_b_slot}" if plan.rn_b_slot is not None else "0.0f"
 
     reg_cache_code = _emit_rmsnorm_reg_cache_fwd(
@@ -335,11 +343,12 @@ def _emit_rmsnorm_fwd(
     gen_s1_decl = "    float s1 = 0.0f;\n" if plan.is_ln else ""
     gen_sc_s1 = f"        s1 += v{plan.rn_x_slot};\n" if plan.is_ln else ""
     gen_stat_reduce = (
-        f"    float mu = block_reduce_sum_256(s1) / (float)D;\n"
-        f"    sq = block_reduce_sum_256(sq);\n"
+        f"    float mu = block_reduce_sum_1bar(s1) / (float)D;\n"
+        f"    if (bdim > 32) __syncthreads();\n"
+        f"    sq = block_reduce_sum_1bar(sq);\n"
         f"    float rstd = fast_rsqrt_f32(fmaxf(sq / (float)D - mu * mu, 0.0f) + {f32_lit(plan.eps)});"
         if plan.is_ln
-        else f"    sq = block_reduce_sum_256(sq);\n    float rstd = fast_rsqrt_f32(sq / (float)D + {f32_lit(plan.eps)});"
+        else f"    sq = block_reduce_sum_1bar(sq);\n    float rstd = fast_rsqrt_f32(sq / (float)D + {f32_lit(plan.eps)});"
     )
     rng_arg = ", const uint32_t* __restrict__ rng_state, uint32_t dropout_base_salt" if has_dropout else ""
 
@@ -348,18 +357,19 @@ extern "C" __global__ void {kname}({params}{rng_arg}, {out_ptr} out, int64_t row
     int64_t row = blockIdx.x;
     if (row >= rows) return;
     int tid = threadIdx.x;
+    int bdim = blockDim.x;
     int64_t row_off = row * (int64_t)D;
     int n_blk = D >> 4;
     int rem_start = n_blk << 4;
 
 {reg_cache_code}{gen_s1_decl}    float sq = 0.0f;
-    for (int blk = tid; blk < n_blk; blk += 256) {{
+    for (int blk = tid; blk < n_blk; blk += bdim) {{
         int c0 = blk << 4;
         int64_t pos0 = row_off + c0;
 {gen_p1_loads}
 {chr(10).join(gen_p1_pairs)}
     }}
-    for (int c = rem_start + tid; c < D; c += 256) {{
+    for (int c = rem_start + tid; c < D; c += bdim) {{
         int64_t pos = row_off + c;
 {sc_p1_loads}
 {sc_p1_body}
@@ -367,7 +377,7 @@ extern "C" __global__ void {kname}({params}{rng_arg}, {out_ptr} out, int64_t row
     }}
 {gen_stat_reduce}
 
-    for (int blk = tid; blk < n_blk; blk += 256) {{
+    for (int blk = tid; blk < n_blk; blk += bdim) {{
         int c0 = blk << 4;
         int64_t pos0 = row_off + c0;
 {gen_p2_loads}
@@ -375,7 +385,7 @@ extern "C" __global__ void {kname}({params}{rng_arg}, {out_ptr} out, int64_t row
 {chr(10).join(gen_p2_pairs)}
 {gen_p2_store}
     }}
-    for (int c = rem_start + tid; c < D; c += 256) {{
+    for (int c = rem_start + tid; c < D; c += bdim) {{
         int64_t pos = row_off + c;
 {sc_p2_loads}
 {sc_p2_body}

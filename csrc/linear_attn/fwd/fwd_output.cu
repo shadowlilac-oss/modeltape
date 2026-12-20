@@ -1,5 +1,5 @@
-// SM121A (Blackwell GB10) Stage F3: 16K-CTA Parallel Forward Output (O = Q_g @ S_c + A_qk @ V_new).
-// Hybrid Tensor Core intra-chunk attention: OMMA.SF (NVFP4) / QMMA.SF (MXFP8) / HMMA (BF16).
+ // SM121A (Blackwell GB10) Stage F3: 16K-CTA Parallel Forward Output (O = Q_g @ S_c + A_qk @ V_new).
+ // Hybrid Tensor Core intra-chunk attention: OMMA.SF (NVFP4) / QMMA.SF (MXFP8) / HMMA (BF16).
 
 #include "linear_attn/common/la_types.cuh"
 #include "linear_attn/common/la_chunk_io.cuh"
@@ -52,15 +52,19 @@ __device__ __forceinline__ void chunk_fwd_o_impl(
     int ni_base = warp_c * NV_W;
 
     size_t off = 0;
-    __nv_bfloat16* s_Q    = reinterpret_cast<__nv_bfloat16*>(smem_raw + off); off += 64 * DK_MAX * 2;
-    __nv_bfloat16* s_Aqk  = reinterpret_cast<__nv_bfloat16*>(smem_raw + off); off += 64 * 64 * 2;
+    __nv_bfloat16* s_Q    = reinterpret_cast<__nv_bfloat16*>(smem_raw + off);
+    off += 64 * DK_MAX * 2;
+    __nv_bfloat16* s_Aqk  = reinterpret_cast<__nv_bfloat16*>(smem_raw + off);
+    off += 64 * 64 * 2;
     float*         s_G_s  = nullptr;
     float*         s_beta = nullptr;
     if constexpr (MODE != 1) {
-        s_G_s = reinterpret_cast<float*>(smem_raw + off); off += 64 * 4;
+        s_G_s = reinterpret_cast<float*>(smem_raw + off);
+        off += 64 * 4;
     }
     if constexpr (MODE == 2) {
-        s_beta = reinterpret_cast<float*>(smem_raw + off); off += 64 * 4;
+        s_beta = reinterpret_cast<float*>(smem_raw + off);
+        off += 64 * 4;
     }
     off = (off + 31) & ~size_t(31);
     uint8_t* reg_y = smem_raw + off;
@@ -96,7 +100,7 @@ __device__ __forceinline__ void chunk_fwd_o_impl(
         __syncthreads();
     }
 
-    // Phase 2: Loop D_v in tiles of BV -> O = Q_g @ S_c + A_qk @ V_new!
+     // Phase 2: Loop D_v in tiles of BV -> O = Q_g @ S_c + A_qk @ V_new!
     __nv_bfloat16* s_V = reinterpret_cast<__nv_bfloat16*>(reg_y);
     __nv_bfloat16* s_S = s_V + 64 * BV;
 
@@ -132,7 +136,10 @@ __device__ __forceinline__ void chunk_fwd_o_impl(
             if constexpr (MODE != 1) {
                 float e0 = fast_ex2_f32(s_G[i0]);
                 float e1 = fast_ex2_f32(s_G[i1]);
-                d0 *= e0; d1 *= e0; d2 *= e1; d3 *= e1;
+                d0 *= e0;
+                d1 *= e0;
+                d2 *= e1;
+                d3 *= e1;
             }
             for (int k0 = 0; k0 <= r0; k0 += 16) {
                 uint32_t a0, a1, a2, a3, b0, b1;
@@ -140,7 +147,10 @@ __device__ __forceinline__ void chunk_fwd_o_impl(
                 load_frag_B_nn<BV>(b0, b1, s_V, k0, ni * 8, lane);
                 mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
             }
-            fo[li][0] = d0; fo[li][1] = d1; fo[li][2] = d2; fo[li][3] = d3;
+            fo[li][0] = d0;
+            fo[li][1] = d1;
+            fo[li][2] = d2;
+            fo[li][3] = d3;
         }
         __syncthreads();
         #pragma unroll
@@ -161,7 +171,9 @@ extern "C" __global__ void NAME( \
     const void* g_in, const void* b_ssd, const float* A_log, const float* dt_bias, const float* kr_in, float* qr_out, \
     const uint8_t* hc_d, const uint8_t* hc_s, const int64_t* cs, const int32_t* cl, __nv_bfloat16* o_out, \
     int H_k, int H_v, int D_k, int D_v, float sc, int l2n, int gk, int fp8, int prec, int iof \
-) { chunk_fwd_o_impl<MODE, DK>(q,k,vn_d,vn_s,g_in,b_ssd,A_log,dt_bias,kr_in,qr_out,hc_d,hc_s,cs,cl,o_out,H_k,H_v,D_k,D_v,sc,l2n,gk,fp8,prec,iof); }
+) { \
+    chunk_fwd_o_impl<MODE, DK>(q,k,vn_d,vn_s,g_in,b_ssd,A_log,dt_bias,kr_in,qr_out,hc_d,hc_s,cs,cl,o_out,H_k,H_v,D_k,D_v,sc,l2n,gk,fp8,prec,iof); \
+}
 
 DEF_FWD_O(gdn_fwd_o_dk64,   0,  64)
 DEF_FWD_O(gdn_fwd_o_dk128,  0, 128)

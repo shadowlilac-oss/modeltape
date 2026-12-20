@@ -3,46 +3,32 @@
 from __future__ import annotations
 
 import ctypes
-import hashlib
 import struct
 from typing import Any
 
 from modeltape.codegen.mem_plan import MemoryPlan
 from modeltape.dist.collectives import create_transport
 from modeltape.dist.spec import DistConfig, StreamId
-from modeltape.ir.graph import IRGraph, Node, Param, numel
-from modeltape.ir.ops import VIEW_OPS
+from modeltape.ir.graph import IRGraph, Node
 from modeltape.ops._ctx import ExecContext
 from modeltape.ops.dispatch import launch_node, prepare_node
 from modeltape.runtime.arena import StaticArena
 from modeltape.runtime.cuda_driver import CudaDriver
 from modeltape.runtime.cudagraph import CudaGraphRunner
+from modeltape.runtime.exec.graph_capture import (
+    capture_cudagraph_preserving_state,
+    close_executor_resources,
+)
+from modeltape.runtime.exec.l2_chunk_runner import run_l2_region
+from modeltape.runtime.exec.param_init import (
+    _init_param_numpy,
+    _try_init_param_gpu,
+    allocate_params_and_inputs,
+    bind_param_views_and_grads,
+    ensure_compute_weights,
+    init_unallocated_buffers,
+)
 from modeltape.runtime.tensor import GpuTensor
-
-
-def _init_param_numpy(p: Param, seed: int) -> Any:
-    import numpy as np  # type: ignore
-
-    # Deterministic per-parameter seed derived from global seed + param name
-    h = int.from_bytes(hashlib.sha256(f"{seed}:{p.name}".encode()).digest()[:4], "little")
-    rng = np.random.default_rng(h)
-    shape = p.local_shape
-    spec = (p.init or "normal").lower()
-    if spec == "ones":
-        return np.ones(shape, dtype=np.float32)
-    if spec == "zeros":
-        return np.zeros(shape, dtype=np.float32)
-    if spec == "eye" and len(shape) == 2 and shape[0] == shape[1]:
-        return np.eye(shape[0], dtype=np.float32)
-    if spec.startswith("const:"):
-        v = float(spec.split(":", 1)[1])
-        return np.full(shape, v, dtype=np.float32)
-    # Default: scaled normal (keeps activation variance O(1) across deep & looped models!)
-    fan_in = shape[-1] if len(shape) >= 2 else max(1, numel(shape))
-    std = min(0.02, 1.0 / (fan_in ** 0.5)) if len(shape) >= 2 else 0.02
-    if spec == "normal_002":
-        std = 0.02
-    return rng.normal(0.0, std, size=shape).astype(np.float32)
 
 
 class Executor:
@@ -70,6 +56,13 @@ class Executor:
         self._rng_step = int(seed)
         self._enable_weight_cache = bool(enable_weight_cache)
         self.drv = CudaDriver.get()
+        if self.drv.max_persisting_l2_bytes > 0:
+            # GB10 has 24 MB L2 total: reserving 18 MB leaves only 6 MB for normal traffic and
+            # drops streaming LPDDR5X bandwidth 3.7x (222 -> 59 GB/s). Reserve <=4 MB ONLY when
+            # L2 token-chunking actively pins weights, leaving >=20 MB for L2-resident chunks.
+            has_l2_pin = any(r.pinned_weight_ids for r in getattr(graph, "l2_regions", ()))
+            want_pl2 = min(8 * 1024 * 1024, self.drv.max_persisting_l2_bytes) if has_l2_pin else 0
+            self.drv.set_persisting_l2_cache_size(want_pl2)
 
         # Multi-stream setup (COMPUTE primary + COMM + IO)
         self.streams: dict[StreamId, ctypes.c_void_p] = {
@@ -89,67 +82,45 @@ class Executor:
         )
 
         # 1. Allocate persistent Params (or deferred 0-byte shells when init=False!) & Inputs
-        self.params: dict[str, GpuTensor] = {}
-        self.inputs: dict[str, GpuTensor] = {}
-        self.val_tensors: dict[int, GpuTensor] = {}
-
-        for pname, p in graph.params.items():
-            if init:
-                t = GpuTensor.alloc(p.local_shape, p.dtype, name=pname, shard=p.shard)
-                t.copy_from_numpy(_init_param_numpy(p, seed))
-            else:
-                # Zero param GPU memory up front (allocated per-param in target precision inside weight_loader!)
-                t = GpuTensor(
-                    ptr=0,
-                    shape=p.local_shape,
-                    dtype=p.dtype,
-                    owns_memory=False,
-                    name=pname,
-                    shard=p.shard,
-                )
-            self.params[pname] = t
-            self.val_tensors[graph.param_values[pname].id] = t
-
-        for iv in graph.inputs:
-            t = GpuTensor.alloc(iv.shape, iv.dtype, name=iv.name, zero=True)
-            self.inputs[iv.name] = t
-            self.val_tensors[iv.id] = t
+        self.params, self.inputs, self.val_tensors = allocate_params_and_inputs(
+            graph, self.ctx, self.drv, self.streams[StreamId.COMPUTE], seed, init
+        )
 
         # 2. Allocate contiguous StaticArena for all intermediate activations & gradients
         self.arena = StaticArena(mem_plan, graph)
         self.val_tensors.update(self.arena.tensors)
 
-        # Resolve zero-copy VIEW aliases pointing back to persistent Params or Inputs
-        self._param_views: list[tuple[int, int]] = []
-        for nd in graph.nodes:
-            if nd.op in VIEW_OPS and nd.inputs and nd.outputs:
-                ov = nd.outputs[0]
-                if ov.id not in self.val_tensors:
-                    src_id = nd.inputs[0].id
-                    src_t = self.val_tensors[src_id]
-                    self.val_tensors[ov.id] = GpuTensor(
-                        ptr=src_t.ptr,
-                        shape=ov.shape,
-                        dtype=ov.dtype,
-                        owns_memory=False,
-                        name=ov.name,
-                    )
-                    self._param_views.append((ov.id, src_id))
+        # Resolve zero-copy VIEW aliases pointing back to persistent Params/Inputs & wire Param.grad
+        self._param_views = bind_param_views_and_grads(graph, self.params, self.val_tensors)
 
-        # Wire Param.grad directly to its arena slot (0 extra copies!)
-        for pname, gv in graph.param_grads.items():
-            if pname in self.params and gv.id in self.val_tensors:
-                self.params[pname].grad = self.val_tensors[gv.id]
+        # 3. Mark MoE Cached-FP4W nodes BEFORE prepare_node so per-node duplicate weight scratch/aux is skipped!
+        self._moe_wcaches: dict[tuple[str, str, str, str], Any] = {}
+        if self._enable_weight_cache:
+            from modeltape.ops.moe.weights import collect_moe_weight_cache_specs
 
-        # 3. Compile all .cubins (enforcing 0-spill SM121A gate!) & pre-allocate op aux/scratch buffers
+            self._moe_wcache_specs = collect_moe_weight_cache_specs(graph)
+        else:
+            self._moe_wcache_specs = {}
+
+        # Compile all .cubins (enforcing 0-spill SM121A gate!) & pre-allocate op aux/scratch buffers
         for nd in graph.nodes:
             prepare_node(self.ctx, nd)
 
-        # Pre-resolve per-node tensor lists for zero-overhead dispatch & graph capture
+        # Pre-resolve per-node tensor lists & L2 chunking/discard metadata for zero-overhead dispatch
         self._fwd_nodes = [nd for nd in graph.nodes if not nd.is_backward]
         self._all_nodes = list(graph.nodes)
         self._node_ins = {nd.id: [self.val_tensors[v.id] for v in nd.inputs] for nd in graph.nodes}
         self._node_outs = {nd.id: [self.val_tensors[v.id] for v in nd.outputs] for nd in graph.nodes}
+        self._l2_regions = list(getattr(graph, "l2_regions", ()))
+        self._l2_region_by_start_id = {graph.nodes[r.start_idx].id: r for r in self._l2_regions}
+        self._l2_discards: dict[int, tuple[int, ...]] = dict(getattr(graph, "l2_discards", {}))
+        self._chunk_internal_ids: set[int] = set(mem_plan.chunk_shapes.keys())
+        self._param_val_ids: set[int] = {v.id for v in graph.param_values.values()}
+        self._param_grad_val_ids: set[int] = {v.id for v in graph.param_grads.values()}
+        if self._l2_regions or self._l2_discards:
+            self.ctx.get_csrc_fn("core/l2_ops.cu", "mt_l2_discard_range")
+            self.ctx.get_csrc_fn("core/l2_ops.cu", "mt_l2_demote_range")
+            self.ctx.get_csrc_fn("core/l2_ops.cu", "mt_l2_prefetch_persist_range")
 
         # Pre-allocate reusable cross-stream sync events (1 per stream transition)
         n_transitions = 1 + sum(
@@ -160,41 +131,59 @@ class Executor:
         self._graph_runner = CudaGraphRunner(self.streams[StreamId.COMPUTE])
         self._profiler: Any = None
         if self._enable_weight_cache:
-            from modeltape.ops.gemm.weight_cache import collect_weight_cache_specs
+            from modeltape.ops.gemm.weight_cache import collect_ruiz_group_specs, collect_weight_cache_specs
 
             self._wcache_specs = collect_weight_cache_specs(graph)
+            self._ruiz_specs = collect_ruiz_group_specs(graph)
         else:
             self._wcache_specs = {}
+            self._ruiz_specs = {}
+
+    def _run_l2_region(
+        self, reg: Any, sub_nodes: list[Node], cur_stream: ctypes.c_void_p, profiler: Any
+    ) -> None:
+        run_l2_region(self, reg, sub_nodes, cur_stream, profiler)
 
     def _run_node_list(self, nodes: list[Node], profiler: Any = None) -> None:
         primary = self.streams[StreamId.COMPUTE]
         ev_idx = 0
         prev_stream = StreamId.COMPUTE
+        n_nodes = len(nodes)
+        idx = 0
 
-        if profiler is None:
-            for nd in nodes:
-                cur_sid = nd.stream
-                cur_stream = self.streams[cur_sid]
-                if cur_sid != prev_stream:
-                    ev = self._sync_events[ev_idx]
-                    ev_idx += 1
-                    self.drv.event_record(ev, self.streams[prev_stream])
-                    self.drv.stream_wait_event(cur_stream, ev)
-                    prev_stream = cur_sid
-                launch_node(self.ctx, nd, self._node_ins[nd.id], self._node_outs[nd.id], cur_stream)
-        else:
-            for nd in nodes:
-                cur_sid = nd.stream
-                cur_stream = self.streams[cur_sid]
-                if cur_sid != prev_stream:
-                    ev = self._sync_events[ev_idx]
-                    ev_idx += 1
-                    self.drv.event_record(ev, self.streams[prev_stream])
-                    self.drv.stream_wait_event(cur_stream, ev)
-                    prev_stream = cur_sid
+        while idx < n_nodes:
+            nd = nodes[idx]
+            cur_sid = nd.stream
+            cur_stream = self.streams[cur_sid]
+            if cur_sid != prev_stream:
+                ev = self._sync_events[ev_idx]
+                ev_idx += 1
+                self.drv.event_record(ev, self.streams[prev_stream])
+                self.drv.stream_wait_event(cur_stream, ev)
+                prev_stream = cur_sid
+
+            reg = self._l2_region_by_start_id.get(nd.id)
+            if reg is not None:
+                span_len = reg.end_idx - reg.start_idx + 1
+                if (
+                    idx + span_len <= n_nodes
+                    and nodes[idx + span_len - 1].id == self.graph.nodes[reg.end_idx].id
+                ):
+                    self._run_l2_region(reg, nodes[idx : idx + span_len], cur_stream, profiler)
+                    idx += span_len
+                    continue
+
+            if profiler is not None:
                 profiler.before_node(nd, cur_stream)
-                launch_node(self.ctx, nd, self._node_ins[nd.id], self._node_outs[nd.id], cur_stream)
+            launch_node(self.ctx, nd, self._node_ins[nd.id], self._node_outs[nd.id], cur_stream)
+            if profiler is not None:
                 profiler.after_node(nd, cur_stream)
+            d_vids = self._l2_discards.get(nd.id)
+            if d_vids:
+                for vid in d_vids:
+                    t = self.val_tensors[vid]
+                    self.ctx.l2_discard(t.ptr, t.nbytes, cur_stream)
+            idx += 1
 
         # Always join back onto primary COMPUTE stream so CUDA Graph capture terminates cleanly!
         if prev_stream != StreamId.COMPUTE:
@@ -229,51 +218,13 @@ class Executor:
 
     def init_unallocated_buffers(self) -> bool:
         """Allocate & initialize any unloaded `requires_grad=False` buffers (e.g. MoE dynamic bias `b_rtr`)."""
-        changed = False
-        for pname, p in self.graph.params.items():
-            if p.requires_grad:
-                continue
-            t = self.params[pname]
-            if not t.ptr and t.q_data is None and t.nvme_path is None:
-                nb = max(16, t.nbytes)
-                t.ptr = self.drv.alloc(nb)
-                t.owns_memory = True
-                t.dtype = p.dtype
-                t.master_dtype = p.dtype
-                t.copy_from_numpy(_init_param_numpy(p, self.seed))
-                changed = True
-        return changed
+        return init_unallocated_buffers(
+            self.graph, self.params, self.ctx, self.drv, self.streams[StreamId.COMPUTE], self.seed
+        )
 
     def ensure_compute_weights(self) -> None:
         """Verify all params are loaded and lazily materialize BF16 compute buffers from packed fp4/fp6/fp8 if needed."""
-        changed = self.init_unallocated_buffers()
-        for pname, t in self.params.items():
-            if t.nvme_path is not None:
-                continue
-            if not t.ptr and t.q_data is None:
-                raise RuntimeError(
-                    f"Parameter {pname!r} is uninitialized (Model created with init=False). "
-                    f"Load weights inside `with model.weight_loader(...) as wl:` before running."
-                )
-            ir_dt = self.graph.params[pname].dtype
-            if t.master_dtype in ("fp4", "mxfp4", "fp6", "fp8", "mxfp8") and t.dtype != ir_dt and ir_dt == "bf16":
-                from modeltape.runtime.weight_loader import dequant_param_to_bf16_gpu
-
-                dequant_param_to_bf16_gpu(
-                    self.drv, t, self.streams[StreamId.COMPUTE], strict_spills=self.ctx.strict_spills
-                )
-                changed = True
-        if changed:
-            self.refresh_param_views()
-            self.invalidate_cudagraph()
-        if self._wcache_specs:
-            from modeltape.ops.gemm.weight_cache import ensure_param_weight_caches
-
-            if ensure_param_weight_caches(
-                self._wcache_specs, self.params, self.drv, self.streams[StreamId.COMPUTE],
-                strict_spills=self.ctx.strict_spills,
-            ):
-                self.invalidate_cudagraph()
+        ensure_compute_weights(self)
 
     def _sync_rng_state(self, bump: bool) -> None:
         rs = self.ctx.rng_state
@@ -320,7 +271,7 @@ class Executor:
         self._load_inputs(feed)
         if self.use_cudagraph:
             if not self._graph_runner.is_captured:
-                self._graph_runner.capture([("gpu", lambda: self._run_node_list(self._all_nodes))])
+                capture_cudagraph_preserving_state(self)
             self._graph_runner.replay()
         else:
             self._run_node_list(self._all_nodes)
@@ -330,22 +281,7 @@ class Executor:
         return [self.val_tensors[o.id] for o in self.graph.outputs]
 
     def close(self) -> None:
-        self._graph_runner.release()
-        self.ctx.free_all()
-        self.arena.free()
-        for t in self.params.values():
-            t.free()
-        for t in self.inputs.values():
-            t.free()
-        for ev in self._sync_events:
-            try:
-                self.drv.destroy_event(ev)
-            except Exception:
-                pass
-        for s in self.streams.values():
-            try:
-                self.drv.destroy_stream(s)
-            except Exception:
-                pass
-        self._sync_events.clear()
-        self.streams.clear()
+        close_executor_resources(self)
+
+
+__all__ = ["Executor", "_init_param_numpy", "_try_init_param_gpu"]

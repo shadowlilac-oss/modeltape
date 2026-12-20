@@ -18,6 +18,7 @@ class RmsNormFwdPlan:
     rn_op: SubOp
     post_ops: list[SubOp]
     eps: float
+    w_offset: float
     is_ln: bool
     rn_x_slot: int
     rn_w_slot: int | None
@@ -32,20 +33,131 @@ class RmsNormFwdPlan:
     can_1pass_reg: bool
 
 
-def classify_inputs(inputs: Sequence[Value], anchor_shape: tuple[int, ...]) -> tuple[list[str], list[str]]:
-    """Classify each external input as 'scalar', 'row1d', or 'full' alongside its dtype."""
+_BWD_NO_FWD_OPS: frozenset[OpKind] = frozenset({
+    OpKind.ADD,
+    OpKind.SUB,
+    OpKind.NEG,
+    OpKind.SCALE,
+    OpKind.CAST,
+    OpKind.DROPOUT,
+    OpKind.LT,
+    OpKind.LE,
+    OpKind.GT,
+    OpKind.GE,
+    OpKind.EQ,
+    OpKind.NE,
+})
+
+_BWD_OUT_ONLY_OPS: frozenset[OpKind] = frozenset({
+    OpKind.EXP,
+    OpKind.RSQRT,
+    OpKind.SIGMOID,
+    OpKind.TANH,
+})
+
+_BWD_OUT_RECON_OPS: frozenset[OpKind] = frozenset({
+    OpKind.TANH,
+    OpKind.SIGMOID,
+    OpKind.EXP,
+    OpKind.RELU,
+})
+
+
+def bwd_needed_fwd_info(
+    sub_ops: Sequence[SubOp],
+    out_slot: int,
+    n_ext: int,
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, float, str] | None]:
+    """Compute exact backward forward-input requirements for a FUSED_ELEMWISE subgraph.
+
+    Returns ``(kept_ext_slots, needed_subop_indices, out_recon)``:
+      - ``kept_ext_slots``: sorted external input indices (0..n_ext-1) actually read in backward.
+      - ``needed_subop_indices``: indices into ``sub_ops`` whose forward value must be recomputed.
+      - ``out_recon``: optional ``(recon_slot, inv_scale, op_name)`` when backward only needs
+        ``fwd_out`` (e.g. ``tanh``, ``sigmoid``, ``relu``, or Gemma softcap ``cap * tanh((y+b)/cap)``),
+        letting ALL forward inputs (including a producer GEMM's raw output) die immediately!
+    """
+    if any(s.op in (OpKind.RMSNORM, OpKind.LAYERNORM) for s in sub_ops):
+        return tuple(range(n_ext)), tuple(range(len(sub_ops))), None
+
+    by_out = {s.out_slot: s for s in sub_ops}
+
+    # Check if every nonlinear op in sub_ops reduces to a single terminal output-invertible op
+    # reachable from out_slot via invertible affine ops (SCALE != 0, NEG, CAST).
+    cur = out_slot
+    inv_scale = 1.0
+    visited_tail: set[int] = set()
+    while cur in by_out and cur not in visited_tail:
+        visited_tail.add(cur)
+        sp = by_out[cur]
+        if sp.op == OpKind.CAST:
+            cur = sp.in_slots[0]
+        elif sp.op == OpKind.NEG:
+            inv_scale = -inv_scale
+            cur = sp.in_slots[0]
+        elif sp.op == OpKind.SCALE:
+            sc = float(sp.attrs["scale"])
+            if sc == 0.0:
+                break
+            inv_scale /= sc
+            cur = sp.in_slots[0]
+        else:
+            break
+
+    term = by_out.get(cur)
+    if term is not None and term.op in _BWD_OUT_RECON_OPS:
+        others_affine = all(
+            (s.out_slot == term.out_slot)
+            or (s.op in _BWD_NO_FWD_OPS)
+            or (s.op == OpKind.POW and float(s.attrs.get("exp", 0.0)) == 1.0)
+            for s in sub_ops
+        )
+        if others_affine:
+            return (), (), (term.out_slot, inv_scale, term.op.name)
+
+    needed: set[int] = set()
+    for s in sub_ops:
+        if s.op in _BWD_NO_FWD_OPS or (s.op == OpKind.POW and float(s.attrs.get("exp", 0.0)) == 1.0):
+            continue
+        if s.op in _BWD_OUT_ONLY_OPS:
+            needed.add(s.out_slot)
+        elif s.op == OpKind.WHERE:
+            needed.add(s.in_slots[0])
+        else:
+            needed.update(s.in_slots)
+
+    for s in reversed(sub_ops):
+        if s.out_slot in needed:
+            needed.update(s.in_slots)
+
+    kept_ext = tuple(sorted(i for i in needed if i < n_ext))
+    needed_sub = tuple(idx for idx, s in enumerate(sub_ops) if s.out_slot in needed)
+    return kept_ext, needed_sub, None
+
+
+def classify_input_specs(
+    shapes: Sequence[tuple[int, ...]],
+    dtypes: Sequence[str],
+    anchor_shape: tuple[int, ...],
+) -> tuple[list[str], list[str]]:
+    """Classify input specs from raw (shapes, dtypes) when unused forward tensors were pruned."""
     d_last = anchor_shape[-1] if anchor_shape else 1
     in_kinds: list[str] = []
     in_dtypes: list[str] = []
-    for iv in inputs:
-        in_dtypes.append(iv.dtype)
-        if iv.shape in ((), (1,)):
+    for shp, dt in zip(shapes, dtypes):
+        in_dtypes.append(str(dt))
+        if shp in ((), (1,)):
             in_kinds.append("scalar")
-        elif len(iv.shape) == 1 and iv.shape[0] == d_last and len(anchor_shape) > 1:
+        elif len(shp) == 1 and shp[0] == d_last and len(anchor_shape) > 1:
             in_kinds.append("row1d")
         else:
             in_kinds.append("full")
     return in_kinds, in_dtypes
+
+
+def classify_inputs(inputs: Sequence[Value], anchor_shape: tuple[int, ...]) -> tuple[list[str], list[str]]:
+    """Classify each external input as 'scalar', 'row1d', or 'full' alongside its dtype."""
+    return classify_input_specs([iv.shape for iv in inputs], [iv.dtype for iv in inputs], anchor_shape)
 
 
 def analyze_rmsnorm_fwd(
@@ -61,6 +173,7 @@ def analyze_rmsnorm_fwd(
     post_ops = sub_ops[rn_idx + 1 :]
     is_ln = rn_op.op == OpKind.LAYERNORM
     eps = float(rn_op.attrs.get("eps", 1e-5 if is_ln else 1e-6))
+    w_offset = 0.0 if is_ln else float(rn_op.attrs.get("w_offset", 0.0))
 
     rn_x_slot = rn_op.in_slots[0]
     rn_w_slot = rn_op.in_slots[1] if len(rn_op.in_slots) > 1 else None
@@ -103,6 +216,7 @@ def analyze_rmsnorm_fwd(
         rn_op=rn_op,
         post_ops=post_ops,
         eps=eps,
+        w_offset=w_offset,
         is_ln=is_ln,
         rn_x_slot=rn_x_slot,
         rn_w_slot=rn_w_slot,
@@ -183,7 +297,11 @@ def emit_pointwise_fwd(s: SubOp, dropout_base_salt: int = 0) -> str:
             raise ValueError(f"Unsupported pointwise op in codegen: {s.op}")
 
 
-def emit_pointwise_bwd(s: SubOp, dropout_base_salt: int = 0) -> list[str]:
+def emit_pointwise_bwd(
+    s: SubOp,
+    dropout_base_salt: int = 0,
+    relu_use_out_slot: int | None = None,
+) -> list[str]:
     """Emit reverse-mode cotangent updates in CUDA C for a pointwise SubOp."""
     g = f"g{s.out_slot}"
     ins = [f"v{i}" for i in s.in_slots]
@@ -233,7 +351,8 @@ def emit_pointwise_bwd(s: SubOp, dropout_base_salt: int = 0) -> list[str]:
         case OpKind.GELU:
             return [f"{gs[0]} += {g} * fast_gelu_bwd_f32({ins[0]});"]
         case OpKind.RELU:
-            return [f"{gs[0]} += ({ins[0]} > 0.0f) ? {g} : 0.0f;"]
+            cond_v = f"v{s.out_slot}" if (relu_use_out_slot is not None and s.out_slot == relu_use_out_slot) else ins[0]
+            return [f"{gs[0]} += ({cond_v} > 0.0f) ? {g} : 0.0f;"]
         case OpKind.SIGMOID:
             return [f"{gs[0]} += {g} * v{s.out_slot} * (1.0f - v{s.out_slot});"]
         case OpKind.TANH:

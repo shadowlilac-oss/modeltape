@@ -8,26 +8,40 @@ extern "C" __global__ void mt_attn_doc_bounds_kernel(
     int T, int n_docs
 ) {
     int t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= T) return;
-    if (cu_seqlens == nullptr || n_docs <= 0) {
-        doc_start_arr[t] = 0;
-        doc_end_arr[t]   = T;
-        return;
+    ptx_pdl_wait();
+    if (t < T) {
+        if (cu_seqlens == nullptr || n_docs <= 0) {
+            doc_start_arr[t] = 0;
+            doc_end_arr[t]   = T;
+        } else {
+            int c0 = max(0, min(cu_seqlens[0], T));
+            int cN = max(c0, min(cu_seqlens[n_docs], T));
+            if (t < c0) {
+                doc_start_arr[t] = c0;
+                doc_end_arr[t]   = c0;
+            } else if (t >= cN) {
+                doc_start_arr[t] = cN;
+                doc_end_arr[t]   = cN;
+            } else {
+                int lo = 0, hi = n_docs - 1;
+                while (lo < hi) {
+                    int mid = (lo + hi) >> 1;
+                    if (cu_seqlens[mid + 1] <= t) lo = mid + 1;
+                    else hi = mid;
+                }
+                int ds = max(0, min(cu_seqlens[lo], T));
+                int de = max(ds, min(cu_seqlens[lo + 1], T));
+                doc_start_arr[t] = ds;
+                doc_end_arr[t]   = de;
+            }
+        }
     }
-    int lo = 0, hi = n_docs - 1;
-    while (lo < hi) {
-        int mid = (lo + hi) >> 1;
-        if (cu_seqlens[mid + 1] <= t) lo = mid + 1;
-        else hi = mid;
-    }
-    doc_start_arr[t] = cu_seqlens[lo];
-    doc_end_arr[t]   = cu_seqlens[lo + 1];
+    ptx_pdl_launch_dependents();
 }
 
 // Computes exact Delta[t, hq] = dot(dO[t, hq], O[t, hq]) AND exact d_sink[hq] = -sum_t p_sink * Delta!
-// Vectorized 128-bit loads (8 BF16s/lane) -> ~250 GB/s on GB10 LPDDR5X!
-// Grid: (cdiv(T * H_q, 8), 1, 1), Block: (256, 1, 1) — 1 warp per contiguous (t, hq) row!
-extern "C" __global__ void mt_attn_delta_dsink_kernel(
+// Grid: (cdiv(T, 64), H_q, 1), Block: (256, 1, 1) — dynamic sub-warp group width (0% dead lanes) + 1 atomic/CTA!
+extern "C" __global__ __launch_bounds__(256) void mt_attn_delta_dsink_kernel(
     const __nv_bfloat16* __restrict__ dO,    // [T, H_q, D_v]
     const __nv_bfloat16* __restrict__ O,     // [T, H_q, D_v]
     const float* __restrict__ LSE_log2,      // [T, H_q]
@@ -36,135 +50,230 @@ extern "C" __global__ void mt_attn_delta_dsink_kernel(
     float* __restrict__ d_sink_f32,          // optional [H_q] (zeroed before launch)
     int T, int H_q, int D_v
 ) {
-    int64_t row = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);
-    int lane = threadIdx.x & 31;
-    if (row >= (int64_t)T * H_q) return;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int t0 = static_cast<int>(blockIdx.x) * 64;
+    int hq = static_cast<int>(blockIdx.y);
+    int grp_sz = (D_v <= 64) ? 4 : ((D_v <= 128) ? 8 : ((D_v <= 256) ? 16 : 32));
+    int grp_id = tid / grp_sz;
+    int grp_lane = tid & (grp_sz - 1);
+    int rows_step = 256 / grp_sz;
+    bool has_sink = (sink != nullptr && d_sink_f32 != nullptr);
+    bool aligned32 = ((D_v & 15) == 0) && ((((uintptr_t)dO | (uintptr_t)O) & 31u) == 0u);
+    bool aligned16 = ((D_v & 7) == 0) && ((((uintptr_t)dO | (uintptr_t)O) & 15u) == 0u);
+    uint64_t pol_el = ptx_createpolicy_l2_evict_last();
+    __shared__ float s_w[8];
 
-    int64_t row_off = row * D_v;
-    const __nv_bfloat16* dop = dO + row_off;
-    const __nv_bfloat16* op  = O  + row_off;
-    float acc = 0.0f;
-    if ((D_v & 15) == 0 && ((((uintptr_t)dop | (uintptr_t)op) & 31u) == 0u)) {
-        int n16 = D_v >> 4;
-        for (int i = lane; i < n16; i += 32) {
-            u32x8 a = ld_global_256_ef(dop + (i << 4));
-            u32x8 b = ld_global_256_ef(op  + (i << 4));
-            float a0, a1, b0, b1;
-            bf16x2_to_f32x2(a.x0, a0, a1); bf16x2_to_f32x2(b.x0, b0, b1); acc = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, acc));
-            bf16x2_to_f32x2(a.x1, a0, a1); bf16x2_to_f32x2(b.x1, b0, b1); acc = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, acc));
-            bf16x2_to_f32x2(a.x2, a0, a1); bf16x2_to_f32x2(b.x2, b0, b1); acc = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, acc));
-            bf16x2_to_f32x2(a.x3, a0, a1); bf16x2_to_f32x2(b.x3, b0, b1); acc = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, acc));
-            bf16x2_to_f32x2(a.x4, a0, a1); bf16x2_to_f32x2(b.x4, b0, b1); acc = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, acc));
-            bf16x2_to_f32x2(a.x5, a0, a1); bf16x2_to_f32x2(b.x5, b0, b1); acc = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, acc));
-            bf16x2_to_f32x2(a.x6, a0, a1); bf16x2_to_f32x2(b.x6, b0, b1); acc = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, acc));
-            bf16x2_to_f32x2(a.x7, a0, a1); bf16x2_to_f32x2(b.x7, b0, b1); acc = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, acc));
+    ptx_pdl_wait();
+    float sv_log2 = has_sink ? (__bfloat162float(sink[hq]) * LOG2E_F) : 0.0f;
+    float local_dsink = 0.0f;
+
+    for (int r_in = grp_id; r_in < 64; r_in += rows_step) {
+        int t = t0 + r_in;
+        float acc = 0.0f;
+        if (t < T) {
+            int64_t row = static_cast<int64_t>(t) * H_q + hq;
+            const __nv_bfloat16* dop = dO + row * D_v;
+            const __nv_bfloat16* op  = O  + row * D_v;
+            if (aligned32) {
+                for (int c = grp_lane * 16; c < D_v; c += grp_sz * 16) {
+                    u32x8 a = ld_global_256_ef_efl2(dop + c);
+                    u32x8 b = ld_global_256_ef_efl2(op  + c);
+                    acc = ptx_bf16x2_dot_acc_f32(a.x0, b.x0, acc);
+                    acc = ptx_bf16x2_dot_acc_f32(a.x1, b.x1, acc);
+                    acc = ptx_bf16x2_dot_acc_f32(a.x2, b.x2, acc);
+                    acc = ptx_bf16x2_dot_acc_f32(a.x3, b.x3, acc);
+                    acc = ptx_bf16x2_dot_acc_f32(a.x4, b.x4, acc);
+                    acc = ptx_bf16x2_dot_acc_f32(a.x5, b.x5, acc);
+                    acc = ptx_bf16x2_dot_acc_f32(a.x6, b.x6, acc);
+                    acc = ptx_bf16x2_dot_acc_f32(a.x7, b.x7, acc);
+                }
+            } else if (aligned16) {
+                for (int c = grp_lane * 8; c < D_v; c += grp_sz * 8) {
+                    u32x4 a = ld_global_128_ef_efl2(dop + c);
+                    u32x4 b = ld_global_128_ef_efl2(op  + c);
+                    acc = ptx_bf16x2_dot_acc_f32(a.x0, b.x0, acc);
+                    acc = ptx_bf16x2_dot_acc_f32(a.x1, b.x1, acc);
+                    acc = ptx_bf16x2_dot_acc_f32(a.x2, b.x2, acc);
+                    acc = ptx_bf16x2_dot_acc_f32(a.x3, b.x3, acc);
+                }
+            } else {
+                for (int d = grp_lane; d < D_v; d += grp_sz) {
+                    acc = __fmaf_rn(__bfloat162float(dop[d]), __bfloat162float(op[d]), acc);
+                }
+            }
         }
-    } else if ((D_v & 7) == 0 && ((((uintptr_t)dop | (uintptr_t)op) & 15u) == 0u)) {
-        const uint4* dop4 = reinterpret_cast<const uint4*>(dop);
-        const uint4* op4  = reinterpret_cast<const uint4*>(op);
-        int n8 = D_v >> 3;
-        for (int i = lane; i < n8; i += 32) {
-            uint4 a = dop4[i], b = op4[i];
-            float a0, a1, b0, b1;
-            bf16x2_to_f32x2(a.x, a0, a1); bf16x2_to_f32x2(b.x, b0, b1); acc = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, acc));
-            bf16x2_to_f32x2(a.y, a0, a1); bf16x2_to_f32x2(b.y, b0, b1); acc = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, acc));
-            bf16x2_to_f32x2(a.z, a0, a1); bf16x2_to_f32x2(b.z, b0, b1); acc = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, acc));
-            bf16x2_to_f32x2(a.w, a0, a1); bf16x2_to_f32x2(b.w, b0, b1); acc = __fmaf_rn(a0, b0, __fmaf_rn(a1, b1, acc));
-        }
-    } else {
-        for (int d = lane; d < D_v; d += 32) {
-            acc = __fmaf_rn(__bfloat162float(dop[d]), __bfloat162float(op[d]), acc);
+        if (grp_sz >= 32) acc += __shfl_xor_sync(0xffffffffu, acc, 16);
+        if (grp_sz >= 16) acc += __shfl_xor_sync(0xffffffffu, acc, 8);
+        if (grp_sz >= 8)  acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+        if (grp_lane == 0 && t < T) {
+            int64_t row = static_cast<int64_t>(t) * H_q + hq;
+            st_global_32_na_hint(&Delta[row], __float_as_uint(acc), pol_el);
+            if (has_sink) {
+                float lse_v = LSE_log2[row];
+                if (lse_v > -1e20f) {
+                    float p_sink = fast_ex2_f32(sv_log2 - lse_v);
+                    local_dsink = __fmaf_rn(-p_sink, acc, local_dsink);
+                }
+            }
         }
     }
-    acc = warp_reduce_sum(acc);
-    if (lane == 0) {
-        Delta[row] = acc;
-        if (sink != nullptr && d_sink_f32 != nullptr) {
-            int hq = static_cast<int>(row % H_q);
-            float sv_log2 = __bfloat162float(sink[hq]) * LOG2E_F;
-            float p_sink = fast_ex2_f32(sv_log2 - LSE_log2[row]);
-            atomicAdd(&d_sink_f32[hq], -p_sink * acc);
+
+    if (has_sink) {
+        float w_sum = warp_reduce_sum(local_dsink);
+        if (lane == 0) {
+            s_w[wid] = w_sum;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float tot = (s_w[0] + s_w[1]) + (s_w[2] + s_w[3]) + (s_w[4] + s_w[5]) + (s_w[6] + s_w[7]);
+            red_global_add_f32_noftz_hint(&d_sink_f32[hq], tot, pol_el);
         }
     }
+    ptx_pdl_launch_dependents();
 }
 
 // L1-normalize each row of p_teacher[T, K] in-place (for DSA Sparse Indexer KL distillation).
-// Grid: (T, 1, 1), Block: (128, 1, 1)
-extern "C" __global__ void mt_attn_l1_norm_rows_kernel(
+// Grid: (T, 1, 1), Block: (128, 1, 1), vectorized 256-bit LDG/STG with odd-K fallback.
+extern "C" __global__ __launch_bounds__(128) void mt_attn_l1_norm_rows_kernel(
     float* __restrict__ p_teacher,  // [T, K]
     int T, int K
 ) {
     int t = blockIdx.x;
-    if (t >= T) return;
     int tid = threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
     __shared__ float s_w[4];
     float* row = p_teacher + (int64_t)t * K;
-    float acc = 0.0f;
-    for (int k = tid; k < K; k += 128) acc += row[k];
-    acc = warp_reduce_sum(acc);
-    if (lane == 0) s_w[wid] = acc;
-    __syncthreads();
-    if (tid == 0) {
-        float tot = s_w[0] + s_w[1] + s_w[2] + s_w[3];
-        s_w[0] = (tot > 1e-20f) ? attn_rcp_f32(tot) : 0.0f;
+    bool fast256 = ((K & 7) == 0) && ((reinterpret_cast<uintptr_t>(row) & 31u) == 0u);
+    ptx_pdl_wait();
+    if (t < T) {
+        float acc = 0.0f;
+        if (fast256) {
+            for (int k = tid * 8; k < K; k += 128 * 8) {
+                u32x8 v = ld_global_256_ef_efl2(row + k);
+                acc += (__uint_as_float(v.x0) + __uint_as_float(v.x1))
+                     + (__uint_as_float(v.x2) + __uint_as_float(v.x3))
+                     + (__uint_as_float(v.x4) + __uint_as_float(v.x5))
+                     + (__uint_as_float(v.x6) + __uint_as_float(v.x7));
+            }
+        } else {
+            for (int k = tid; k < K; k += 128) acc += row[k];
+        }
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) s_w[wid] = acc;
+        __syncthreads();
+        if (tid == 0) {
+            float tot = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+            s_w[0] = (tot > 1e-20f) ? attn_rcp_f32(tot) : 0.0f;
+        }
+        __syncthreads();
+        float inv = s_w[0];
+        if (fast256) {
+            for (int k = tid * 8; k < K; k += 128 * 8) {
+                u32x8 v = ld_global_256_ef_efl2(row + k);
+                u32x8 o{
+                    __float_as_uint(__uint_as_float(v.x0) * inv),
+                    __float_as_uint(__uint_as_float(v.x1) * inv),
+                    __float_as_uint(__uint_as_float(v.x2) * inv),
+                    __float_as_uint(__uint_as_float(v.x3) * inv),
+                    __float_as_uint(__uint_as_float(v.x4) * inv),
+                    __float_as_uint(__uint_as_float(v.x5) * inv),
+                    __float_as_uint(__uint_as_float(v.x6) * inv),
+                    __float_as_uint(__uint_as_float(v.x7) * inv),
+                };
+                st_global_256_na_efl2(row + k, o);
+            }
+        } else {
+            for (int k = tid; k < K; k += 128) row[k] *= inv;
+        }
     }
-    __syncthreads();
-    float inv = s_w[0];
-    for (int k = tid; k < K; k += 128) row[k] *= inv;
+    ptx_pdl_launch_dependents();
 }
 
-// Zero-sync on-GPU BF16 dynamic per-tensor dO scale estimator (CUDA-Graph safe).
-// Computes out_pair[0] = G = 6.0 / amax(|dO|) and out_pair[1] = 1 / G so dO' = G * dO
-// never underflows NVFP4 UE4M3 scales (min 2^-9) when CE divides loss by large T!
-extern "C" __global__ void mt_attn_do_scale_bf16(
-    const __nv_bfloat16* __restrict__ x,
-    float* __restrict__ out_pair, // [0] = scale_up (G), [1] = scale_down (1/G)
-    int64_t numel
+// Fused PDL-aware dK_f32 + dV_f32 -> BF16 cast + immediate L2 line discard (CCTL.E.RML2).
+// Grid: (cdiv(max(N_k, N_v), 256 * 16), 2, 1), Block: (256, 1, 1).
+// Eliminates 2 separate cast launches + l2_discard_multi and stops dirty FP32 writeback to DRAM.
+extern "C" __global__ __launch_bounds__(256) void mt_attn_cast_dkv_f32_to_bf16_discard(
+    const float* __restrict__ dk_f32,
+    __nv_bfloat16* __restrict__ dk_out,
+    int64_t N_k,
+    const float* __restrict__ dv_f32,
+    __nv_bfloat16* __restrict__ dv_out,
+    int64_t N_v
 ) {
+    const float* src = (blockIdx.y == 0) ? dk_f32 : dv_f32;
+    __nv_bfloat16* dst = (blockIdx.y == 0) ? dk_out : dv_out;
+    int64_t N = (blockIdx.y == 0) ? N_k : N_v;
     int tid = threadIdx.x;
-    float mx = 0.0f;
-    int64_t n8 = numel >> 3;
-    const uint4* x4 = reinterpret_cast<const uint4*>(x);
-    if (numel <= 131072) {
-        for (int64_t i = tid; i < n8; i += 256) {
-            uint4 v = x4[i];
-            float a, b;
-            bf16x2_to_f32x2(v.x, a, b); mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
-            bf16x2_to_f32x2(v.y, a, b); mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
-            bf16x2_to_f32x2(v.z, a, b); mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
-            bf16x2_to_f32x2(v.w, a, b); mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int64_t warp_base = (static_cast<int64_t>(blockIdx.x) * 8 + wid) * 512;
+    int64_t i = warp_base + static_cast<int64_t>(lane) * 16;
+
+    ptx_pdl_wait();
+    bool aligned = (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 31u) == 0u);
+    if (aligned && warp_base + 512 <= N) {
+        u32x8 v0 = ld_global_256_ef_efl2(src + i);
+        u32x8 v1 = ld_global_256_ef_efl2(src + i + 8);
+        u32x8 out{
+            f32x2_to_bf16x2(__uint_as_float(v0.x0), __uint_as_float(v0.x1)),
+            f32x2_to_bf16x2(__uint_as_float(v0.x2), __uint_as_float(v0.x3)),
+            f32x2_to_bf16x2(__uint_as_float(v0.x4), __uint_as_float(v0.x5)),
+            f32x2_to_bf16x2(__uint_as_float(v0.x6), __uint_as_float(v0.x7)),
+            f32x2_to_bf16x2(__uint_as_float(v1.x0), __uint_as_float(v1.x1)),
+            f32x2_to_bf16x2(__uint_as_float(v1.x2), __uint_as_float(v1.x3)),
+            f32x2_to_bf16x2(__uint_as_float(v1.x4), __uint_as_float(v1.x5)),
+            f32x2_to_bf16x2(__uint_as_float(v1.x6), __uint_as_float(v1.x7)),
+        };
+        st_global_256_na_efl2(dst + i, out);
+        ptx_bar_warp_sync();
+        if (lane < 16 && ((reinterpret_cast<uintptr_t>(src + warp_base) & 127u) == 0u)) {
+            ptx_discard_l2(src + warp_base + static_cast<int64_t>(lane) * 32);
         }
-        for (int64_t i = (n8 << 3) + tid; i < numel; i += 256) {
-            mx = fmaxf(mx, fabsf(__bfloat162float(x[i])));
-        }
-    } else {
-        int64_t step = (n8 + 16383) / 16384;
-        for (int s = tid; s < 16384; s += 256) {
-            int64_t idx = static_cast<int64_t>(s) * step;
-            if (idx < n8) {
-                uint4 v = x4[idx];
-                float a, b;
-                bf16x2_to_f32x2(v.x, a, b); mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
-                bf16x2_to_f32x2(v.y, a, b); mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
-                bf16x2_to_f32x2(v.z, a, b); mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
-                bf16x2_to_f32x2(v.w, a, b); mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
+    } else if (i < N) {
+        if (aligned && i + 16 <= N) {
+            u32x8 v0 = ld_global_256_ef_efl2(src + i);
+            u32x8 v1 = ld_global_256_ef_efl2(src + i + 8);
+            u32x8 out{
+                f32x2_to_bf16x2(__uint_as_float(v0.x0), __uint_as_float(v0.x1)),
+                f32x2_to_bf16x2(__uint_as_float(v0.x2), __uint_as_float(v0.x3)),
+                f32x2_to_bf16x2(__uint_as_float(v0.x4), __uint_as_float(v0.x5)),
+                f32x2_to_bf16x2(__uint_as_float(v0.x6), __uint_as_float(v0.x7)),
+                f32x2_to_bf16x2(__uint_as_float(v1.x0), __uint_as_float(v1.x1)),
+                f32x2_to_bf16x2(__uint_as_float(v1.x2), __uint_as_float(v1.x3)),
+                f32x2_to_bf16x2(__uint_as_float(v1.x4), __uint_as_float(v1.x5)),
+                f32x2_to_bf16x2(__uint_as_float(v1.x6), __uint_as_float(v1.x7)),
+            };
+            st_global_256_na_efl2(dst + i, out);
+        } else {
+            for (int64_t j = i; j < N && j < i + 16; ++j) {
+                dst[j] = __float2bfloat16(src[j]);
             }
         }
-        mx *= 1.5f;
     }
+    ptx_pdl_launch_dependents();
+}
 
-    float v = block_reduce_max_256(mx);
-    if (tid == 0) {
-        if (v > 1e-20f) {
-            out_pair[0] = 6.0f / v;
-            out_pair[1] = v * (1.0f / 6.0f);
-        } else {
-            out_pair[0] = 0.0f;
-            out_pair[1] = 0.0f;
-        }
+// Fused PDL-aware d_sink F32 -> BF16 cast + in-place zero reset.
+// Runs AFTER bwd_dkv / bwd_dv / gather_bwd so no memset_async breaks backward PDL
+// and CUDA-Graph replays always start with dsink_f32 == 0. 0B spills.
+extern "C" __global__ __launch_bounds__(128) void mt_attn_cast_dsink_f32_to_bf16_and_zero(
+    float* __restrict__ dsink_f32,
+    __nv_bfloat16* __restrict__ dsink_out,
+    int H_q
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    ptx_pdl_wait();
+    if (i < H_q) {
+        float v = dsink_f32[i];
+        dsink_out[i] = __float2bfloat16(v);
+        dsink_f32[i] = 0.0f;
     }
+    ptx_pdl_launch_dependents();
 }
 
 // Fast FP16 -> BF16 unscale cast (for 128-bit FP16x2 Gather-Sparse atomic dK/dV buffer!)

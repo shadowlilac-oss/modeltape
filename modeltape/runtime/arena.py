@@ -23,13 +23,14 @@ class StaticArena:
         for nd in graph.nodes:
             for ov in nd.outputs:
                 vals[ov.id] = ov
+        chunk_shapes = getattr(plan, "chunk_shapes", {}) or {}
         self.tensors: dict[int, GpuTensor] = {}
         for vid, slot in plan.slots.items():
             v = vals.get(vid)
             if v is not None:
                 self.tensors[vid] = GpuTensor(
                     ptr=self.base_ptr + slot.offset,
-                    shape=v.shape,
+                    shape=chunk_shapes.get(vid, v.shape),
                     dtype=v.dtype,
                     owns_memory=False,
                     name=v.name,

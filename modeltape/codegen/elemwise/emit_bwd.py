@@ -8,15 +8,14 @@ from modeltape.codegen.elemwise.compile import (
     dropout_base_salt,
     make_bwd_kernel_name,
 )
-from modeltape.codegen.elemwise.emit_bwd_row import BwdSpec, emit_row_reduce_bwd
+from modeltape.codegen.elemwise.emit_bwd_row import BwdSpec, emit_non_rn_bwd_body, emit_row_reduce_bwd
 from modeltape.codegen.elemwise.expr_ir import (
+    classify_input_specs,
     classify_inputs,
     cuda_load_scalar_expr,
     cuda_ptr_type,
     dy_unpack,
     dy_vec_decl,
-    emit_pointwise_bwd,
-    emit_pointwise_fwd,
     emit_two_lane_eval,
     unpack_pair_lines,
     vec_load_decl,
@@ -29,7 +28,7 @@ from modeltape.ir.ops import OpKind
 def _emit_flat_bwd(spec: BwdSpec) -> GeneratedElemwiseKernel:
     """Pure pointwise backward without 1D reductions (256-bit flat streaming)."""
     all_in_idx = spec.all_in_idx
-    has_row1d_in = any(k == "row1d" for k in spec.in_kinds)
+    has_row1d_in = any(spec.in_kinds[i] == "row1d" for i in all_in_idx)
     vec_cond = "bi < n_blk" if not has_row1d_in else "(bi < n_blk) && ((D & 15) == 0)"
     vec_loads = "\n".join(
         [dy_vec_decl(spec.dy_dtype, "pos0", "        ")]
@@ -40,12 +39,7 @@ def _emit_flat_bwd(spec: BwdSpec) -> GeneratedElemwiseKernel:
         for k in spec.full_grads
     )
     bs = dropout_base_salt(spec.sub_ops)
-    eval_body = (
-        [emit_pointwise_fwd(s, bs) for s in spec.sub_ops]
-        + spec.g_init_lines
-        + [f"g{spec.out_slot} = _dy_v;"]
-        + [ln for s in reversed(spec.sub_ops) for ln in emit_pointwise_bwd(s, bs)]
-    )
+    eval_body = emit_non_rn_bwd_body(spec, bs)
 
     pair_chunks: list[str] = []
     for p in range(8):
@@ -137,6 +131,52 @@ extern "C" __global__ void {spec.kname}({spec.in_params}, {spec.out_params}, int
     return GeneratedElemwiseKernel(spec.kname, src, is_row_reduce=False, has_dropout=spec.has_dropout)
 
 
+def build_bwd_input_metadata(
+    node: Node,
+    sub_ops: list[SubOp],
+    fwd_ins,
+    dy_val,
+):
+    """Resolve full vs pruned backward forward-input metadata (shared by emit_bwd & emit_quant_sink)."""
+    if "_bwd_all_in_shapes" in node.attrs:
+        all_shapes = node.attrs["_bwd_all_in_shapes"]
+        all_dtypes = node.attrs["_bwd_all_in_dtypes"]
+        in_kinds, in_dtypes = classify_input_specs(all_shapes, all_dtypes, dy_val.shape)
+        n_ext = len(all_shapes)
+        raw_recon = node.attrs.get("_bwd_out_recon")
+        if raw_recon is not None:
+            fout_idx = n_ext + len(sub_ops)
+            # Extend kinds/dtypes up to fout_idx so all existing list-indexed codegen works verbatim
+            while len(in_kinds) < fout_idx:
+                in_kinds.append("full")
+                in_dtypes.append(dy_val.dtype)
+            fout_dt = fwd_ins[0].dtype if fwd_ins else dy_val.dtype
+            in_kinds.append("full")
+            in_dtypes.append(fout_dt)
+            kept_in_idx: tuple[int, ...] = (fout_idx,)
+            needed_sub_idx: tuple[int, ...] | None = ()
+            out_recon = (int(raw_recon[0]), float(raw_recon[1]), str(raw_recon[2]), fout_idx)
+            in_param_list = [f"{cuda_ptr_type(fout_dt, True)} in{fout_idx}"]
+            extra_tag = f"recon_{raw_recon[0]}_{float(raw_recon[1]):.9g}_{raw_recon[2]}"
+        else:
+            kept_in_idx = tuple(int(i) for i in node.attrs["_bwd_fwd_in_slots"])
+            needed_sub_idx = tuple(int(i) for i in node.attrs.get("_bwd_needed_sub_idx", ()))
+            out_recon = None
+            in_param_list = [f"{cuda_ptr_type(in_dtypes[i], True)} in{i}" for i in kept_in_idx]
+            extra_tag = f"kept_{list(kept_in_idx)}_{list(needed_sub_idx)}"
+        n_slots = n_ext + len(sub_ops)
+    else:
+        in_kinds, in_dtypes = classify_inputs(fwd_ins, dy_val.shape)
+        n_ext = len(fwd_ins)
+        kept_in_idx = tuple(range(n_ext))
+        needed_sub_idx = None
+        out_recon = None
+        in_param_list = [f"{cuda_ptr_type(iv.dtype, True)} in{i}" for i, iv in enumerate(fwd_ins)]
+        extra_tag = ""
+        n_slots = n_ext + len(sub_ops)
+    return in_kinds, in_dtypes, kept_in_idx, needed_sub_idx, out_recon, in_param_list, n_slots, extra_tag
+
+
 def generate_fused_elemwise_bwd(node: Node) -> GeneratedElemwiseKernel:
     """Emit exact symbolic reverse-mode 256-bit SM121A CUDA backward kernel for FUSED_ELEMWISE_BWD."""
     sub_ops: list[SubOp] = node.attrs["sub_ops"]
@@ -147,20 +187,21 @@ def generate_fused_elemwise_bwd(node: Node) -> GeneratedElemwiseKernel:
     dy_val = node.inputs[0]
     fwd_ins = node.inputs[1:]
 
-    in_kinds, in_dtypes = classify_inputs(fwd_ins, dy_val.shape)
+    in_kinds, in_dtypes, kept_in_idx, needed_sub_idx, out_recon, in_param_list, n_slots, extra_tag = (
+        build_bwd_input_metadata(node, sub_ops, fwd_ins, dy_val)
+    )
     row1d_grads = [k for k in diff_indices if in_kinds[k] == "row1d"]
     full_grads = [k for k in diff_indices if in_kinds[k] != "row1d"]
     is_row_reduce = has_rn or (len(row1d_grads) > 0)
 
-    kname = make_bwd_kernel_name(has_rn, dy_val.dtype, diff_indices, in_kinds, fwd_ins, sub_ops)
-    n_slots = len(fwd_ins) + len(sub_ops)
+    kname = make_bwd_kernel_name(has_rn, dy_val.dtype, diff_indices, in_kinds, in_dtypes, sub_ops, extra_tag=extra_tag)
     in_params = ", ".join(
         [f"{cuda_ptr_type(dy_val.dtype, True)} dy"]
-        + [f"{cuda_ptr_type(iv.dtype, True)} in{i}" for i, iv in enumerate(fwd_ins)]
+        + in_param_list
         + (["const uint32_t* __restrict__ rng_state", "uint32_t dropout_base_salt"] if has_dropout else [])
     )
     out_params = ", ".join(
-        f"{'float* __restrict__' if in_kinds[k] == 'row1d' else cuda_ptr_type(fwd_ins[k].dtype, False)} grad_{k}"
+        f"{'float* __restrict__' if in_kinds[k] == 'row1d' else cuda_ptr_type(in_dtypes[k], False)} grad_{k}"
         for k in diff_indices
     )
     spec = BwdSpec(
@@ -178,6 +219,9 @@ def generate_fused_elemwise_bwd(node: Node) -> GeneratedElemwiseKernel:
         full_grads=full_grads,
         row1d_grads=row1d_grads,
         g_init_lines=[f"float g{s} = 0.0f;" for s in range(n_slots)],
+        kept_in_idx=kept_in_idx,
+        needed_sub_idx=needed_sub_idx,
+        out_recon=out_recon,
     )
 
     if not is_row_reduce:

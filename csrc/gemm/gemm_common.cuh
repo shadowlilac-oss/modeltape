@@ -76,18 +76,18 @@ __device__ __forceinline__ void gemm_load_bf16_tile_128c(
 }
 
 // ----------------------------------------------------------------------------
-// 2-Slot Pipelined Hardware CLC Work-Stealing Scheduler (Release/Acquire CTA)
+// 2-Slot Pipelined Hardware CLC Work-Stealing Scheduler (PTX 9.4/9.5 Cluster Scope + ELECT)
 // ----------------------------------------------------------------------------
 
 template <int AB_STAGES>
 __device__ __forceinline__ void gemm_clc_init_mbars(
     uint32_t full_mb, uint32_t empty_mb, uint32_t clc_mb, uint32_t clct_mb, uint32_t clcd_mb,
-    uint32_t full_cnt, uint32_t clcd_cnt
+    uint32_t full_cnt, uint32_t clcd_cnt, uint32_t empty_cnt = 8u
 ) {
     #pragma unroll
     for (int s = 0; s < AB_STAGES; ++s) {
         ptx_mbar_init(full_mb + static_cast<uint32_t>(s) * 8u, full_cnt);
-        ptx_mbar_init(empty_mb + static_cast<uint32_t>(s) * 8u, 256u);
+        ptx_mbar_init(empty_mb + static_cast<uint32_t>(s) * 8u, empty_cnt);
     }
     ptx_mbar_init(clc_mb, 1u);
     ptx_mbar_init(clc_mb + 8u, 1u);
@@ -103,7 +103,7 @@ __device__ __forceinline__ void gemm_clc_producer_start(
 ) {
     clc_tid_ptr[0] = tile_id;
     ptx_mbar_arrive_release_cta(clct_mb);
-    ptx_mbar_arrive_expect_tx_release_cta(clc_mb + 8u, 16u);
+    ptx_mbar_arrive_expect_tx_relaxed_cluster(clc_mb + 8u, 16u);
     ptx_clc_try_cancel_selfcast(clc_resp + 16u, clc_mb + 8u);
 }
 
@@ -111,15 +111,17 @@ __device__ __forceinline__ int gemm_clc_producer_next(
     uint32_t clc_mb, uint32_t clct_mb, uint32_t clcd_mb, uint32_t clc_resp, int* clc_tid_ptr,
     int lane, int& seq, uint32_t& clc_par0, uint32_t& clc_par1, uint32_t& done_par0, uint32_t& done_par1
 ) {
+    (void)lane;
+    ptx_bar_warp_sync();
     int cur_slot = seq & 1;
     int next_slot = cur_slot ^ 1;
     int next_tid = -1;
-    if (lane == 0) {
+    if (ptx_elect_sync()) {
         if (next_slot == 1) {
-            ptx_mbar_wait_parity_acquire_cta(clc_mb + 8u, clc_par1);
+            ptx_mbar_wait_parity_acquire_cluster(clc_mb + 8u, clc_par1);
             clc_par1 ^= 1u;
         } else {
-            ptx_mbar_wait_parity_acquire_cta(clc_mb, clc_par0);
+            ptx_mbar_wait_parity_acquire_cluster(clc_mb, clc_par0);
             clc_par0 ^= 1u;
         }
         ptx_fence_proxy_async_cta();
@@ -137,7 +139,8 @@ __device__ __forceinline__ int gemm_clc_producer_next(
         clc_tid_ptr[next_slot] = next_tid;
         ptx_mbar_arrive_release_cta(clct_mb + static_cast<uint32_t>(next_slot) * 8u);
         if (next_tid >= 0) {
-            ptx_mbar_arrive_expect_tx_release_cta(clc_mb + static_cast<uint32_t>(cur_slot) * 8u, 16u);
+            ptx_fence_proxy_async_read_release_cluster();
+            ptx_mbar_arrive_expect_tx_relaxed_cluster(clc_mb + static_cast<uint32_t>(cur_slot) * 8u, 16u);
             ptx_clc_try_cancel_selfcast(
                 clc_resp + static_cast<uint32_t>(cur_slot) * 16u,
                 clc_mb + static_cast<uint32_t>(cur_slot) * 8u
@@ -155,7 +158,10 @@ __device__ __forceinline__ int gemm_clc_consumer_next(
     uint32_t clc_p = static_cast<uint32_t>((c_seq >> 1) & 1);
     ptx_mbar_wait_parity_acquire_cta(clct_mb + static_cast<uint32_t>(c_slot) * 8u, clc_p);
     int tile_idx = clc_tid_ptr[c_slot];
-    ptx_mbar_arrive_release_cta(clcd_mb + static_cast<uint32_t>(c_slot) * 8u);
+    ptx_bar_warp_sync();
+    if (ptx_elect_sync()) {
+        ptx_mbar_arrive_release_cta(clcd_mb + static_cast<uint32_t>(c_slot) * 8u);
+    }
     ++c_seq;
     return tile_idx;
 }
@@ -178,10 +184,13 @@ __device__ __forceinline__ void gemm_epilogue_stg_bf16(
     uint32_t epi_base,
     __nv_bfloat16* gC,
     int M, int N, int row_tile, int col_tile,
-    int g_lane, int t_lane, int lane, uint64_t pol_first,
-    int accum_c = 0
+    int g_lane, int t_lane, int lane, uint64_t pol_c,
+    int accum_c = 0,
+    const __nv_bfloat16* gRes = nullptr
 ) {
     uint64_t gC_base = reinterpret_cast<uint64_t>(gC);
+    const __nv_bfloat16* gAdd = (gRes != nullptr) ? gRes : (accum_c ? gC : nullptr);
+    uint64_t gAdd_base = reinterpret_cast<uint64_t>(gAdd);
     #pragma unroll
     for (int wm = 0; wm < NUM_WM; ++wm) {
         #pragma unroll
@@ -205,25 +214,27 @@ __device__ __forceinline__ void gemm_epilogue_stg_bf16(
                 int g_row = row_tile + wm * 16 + half * 8 + r_loc;
                 int g_col = col_tile + (c_chk << 3);
                 if (g_row < M) {
-                    uint64_t gptr = gC_base + (static_cast<uint64_t>(g_row) * N + g_col) * 2ull;
-                    if (g_col + 7 < N && ((gptr & 15ull) == 0ull)) {
+                    uint64_t off_b = (static_cast<uint64_t>(g_row) * N + g_col) * 2ull;
+                    uint64_t gptr = gC_base + off_b;
+                    uint64_t rptr = gAdd_base + off_b;
+                    if (g_col + 7 < N && ((gptr & 15ull) == 0ull) && (gAdd == nullptr || ((rptr & 15ull) == 0ull))) {
                         uint32_t q0, q1, q2, q3;
                         ptx_lds_v4_u32(smem_p, q0, q1, q2, q3);
-                        if (accum_c) {
-                            u32x4 prev = ld_global_128_ef(reinterpret_cast<const void*>(gptr));
+                        if (gAdd != nullptr) {
+                            u32x4 prev = ld_global_128_ef(reinterpret_cast<const void*>(rptr));
                             q0 = gemm_add_bf16x2_f32(prev.x0, q0);
                             q1 = gemm_add_bf16x2_f32(prev.x1, q1);
                             q2 = gemm_add_bf16x2_f32(prev.x2, q2);
                             q3 = gemm_add_bf16x2_f32(prev.x3, q3);
                         }
-                        st_global_128_na_hint(reinterpret_cast<void*>(gptr), q0, q1, q2, q3, pol_first);
+                        st_global_128_na_hint(reinterpret_cast<void*>(gptr), q0, q1, q2, q3, pol_c);
                     } else {
                         #pragma unroll
                         for (int cr = 0; cr < 8; ++cr) {
                             if (g_col + cr < N) {
                                 uint16_t raw_new = ptx_lds_u16(smem_p + cr * 2);
-                                if (accum_c) {
-                                    uint16_t raw_old = *reinterpret_cast<const uint16_t*>(gptr + cr * 2);
+                                if (gAdd != nullptr) {
+                                    uint16_t raw_old = *reinterpret_cast<const uint16_t*>(rptr + cr * 2);
                                     float sum = ptx_bf16_u16_to_f32(raw_old) + ptx_bf16_u16_to_f32(raw_new);
                                     *reinterpret_cast<__nv_bfloat16*>(gptr + cr * 2) = __float2bfloat16(sum);
                                 } else {
@@ -241,11 +252,12 @@ __device__ __forceinline__ void gemm_epilogue_stg_bf16(
 
 template <bool USE_SR>
 __device__ __forceinline__ uint32_t gemm_pack_e4m3x4(
-    float f0, float f1, float f2, float f3, float inv_sf, uint32_t seed, uint32_t k0, uint32_t k1, uint32_t salt
+    float f0, float f1, float f2, float f3, float inv_sf,
+    uint32_t seed, uint32_t k0, uint32_t k1, uint32_t salt, uint32_t step_t = 0u
 ) {
     if constexpr (USE_SR) {
         uint32_t r0 = ptx_hash_rng_u32(seed, k0, k1);
-        return ptx_cvt_f32x4_to_e4m3x4_sr(f0 * inv_sf, f1 * inv_sf, f2 * inv_sf, f3 * inv_sf, r0, r0 ^ salt);
+        return ptx_cvt_f32x4_to_e4m3x4_sr(f0 * inv_sf, f1 * inv_sf, f2 * inv_sf, f3 * inv_sf, r0, r0 ^ salt, step_t);
     } else {
         return ptx_cvt_f32x4_to_e4m3x4(f0 * inv_sf, f1 * inv_sf, f2 * inv_sf, f3 * inv_sf);
     }

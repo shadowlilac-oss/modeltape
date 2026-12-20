@@ -255,6 +255,7 @@ class SingleOpRunner:
         self.bwd_nodes = [nd for nd in all_bwd if nd.id not in seed_ids]
 
         self.grad_out_tensors: dict[int, GpuTensor] = {}
+        self._weights_dirty = True
         if self.bwd_const_nodes:
             name_to_idx = {"d_loss": 0}
             for oi, ov in enumerate(self.model.graph.outputs):
@@ -264,6 +265,12 @@ class SingleOpRunner:
                 idx = name_to_idx.get(cnd.outputs[0].name)
                 if idx is not None:
                     self.grad_out_tensors[idx] = self.ex.val_tensors[cnd.outputs[0].id]
+            seed_val_ids = {cnd.outputs[0].id for cnd in self.bwd_const_nodes}
+            if seed_val_ids and self.ex._l2_discards:
+                self.ex._l2_discards = {
+                    nid: tuple(v for v in vids if v not in seed_val_ids)
+                    for nid, vids in self.ex._l2_discards.items()
+                }
 
     @property
     def ops(self) -> list[OpKind]:
@@ -274,6 +281,13 @@ class SingleOpRunner:
 
     def set_param(self, name: str, t: torch.Tensor) -> None:
         copy_torch_to_mt(t, self.ex.params[name], self.stream)
+        self.ex.params[name].mark_dirty()
+        self._weights_dirty = True
+
+    def _sync_weights(self) -> None:
+        if self._weights_dirty:
+            self.ex.ensure_compute_weights()
+            self._weights_dirty = False
 
     def set_grad_out(self, t: torch.Tensor, idx: int = 0) -> None:
         copy_torch_to_mt(t, self.grad_out_tensors[idx], self.stream)
@@ -284,12 +298,15 @@ class SingleOpRunner:
             self.drv.stream_sync(self.stream)
 
     def run_fwd(self) -> None:
+        self._sync_weights()
         self.ex._run_node_list(self.fwd_nodes)
 
     def run_bwd(self) -> None:
+        self._sync_weights()
         self.ex._run_node_list(self.bwd_nodes)
 
     def run_fwdbwd(self) -> None:
+        self._sync_weights()
         self.ex._run_node_list(self.fwd_nodes)
         self.ex._run_node_list(self.bwd_nodes)
 
@@ -320,6 +337,7 @@ class SingleOpRunner:
         runner = CudaGraphRunner(self.stream)
         nodes = self.fwd_nodes + self.bwd_nodes
         try:
+            self._sync_weights()
             self.ex._run_node_list(nodes)
             self.drv.stream_sync(self.stream)
             runner.capture([("gpu", lambda: self.ex._run_node_list(nodes))])

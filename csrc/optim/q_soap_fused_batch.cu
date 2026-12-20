@@ -331,7 +331,7 @@ extern "C" __global__ void mt_soap_rot_right_n_bl4_batched_hmma(
 
     uint8_t* v_data = reinterpret_cast<uint8_t*>(v_data_ptrs[p]);
     uint8_t* v_scale = reinterpret_cast<uint8_t*>(v_scale_ptrs[p]);
-    uint32_t rng_seed = (base_seed ^ (step_t * 0x9E3779B1u) ^ (static_cast<uint32_t>(p_idx_arr[p]) * 0x85EBCA6Bu)) ^ 0x55555555u;
+    uint32_t v_coord_seed = (base_seed ^ (static_cast<uint32_t>(p_idx_arr[p]) * 0x85EBCA6Bu)) ^ 0x55555555u;
     float inv_bc2 = ptx_rcp_f32(bc2);
     float one_m_b2 = 1.0f - beta2;
     int r_l = tid >> 2;
@@ -370,13 +370,13 @@ extern "C" __global__ void mt_soap_rot_right_n_bl4_batched_hmma(
             float l_lo_base = static_cast<float>(new_s) - 133.0f;
 
             uint64_t new_pk = 0ULL;
-            uint32_t eb = static_cast<uint32_t>(base);
+            uint32_t r_v = ptx_hash_rng_u32(v_coord_seed, static_cast<uint32_t>(blk), 301u) + step_t * 0x9e3779b9u;
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 float g0, g1;
                 bf16x2_to_f32x2(gp2[k], g0, g1);
-                uint32_t c0 = bl4_encode_v_sr(vn[2 * k],     l_lo_base, ptx_hash_rng_u32(rng_seed, eb + 2 * k,     301u + 2 * k));
-                uint32_t c1 = bl4_encode_v_sr(vn[2 * k + 1], l_lo_base, ptx_hash_rng_u32(rng_seed, eb + 2 * k + 1, 301u + 2 * k + 1));
+                uint32_t c0 = bl4_encode_v_sr(vn[2 * k],     l_lo_base, r_v + static_cast<uint32_t>(2 * k)     * 0x6c8e9cf5u);
+                uint32_t c1 = bl4_encode_v_sr(vn[2 * k + 1], l_lo_base, r_v + static_cast<uint32_t>(2 * k + 1) * 0x6c8e9cf5u);
                 new_pk |= (static_cast<uint64_t>(c0 & 0xfu) << (8 * k)) | (static_cast<uint64_t>(c1 & 0xfu) << (8 * k + 4));
                 vn[2 * k]     = g0 * ptx_rcp_f32(ptx_sqrt_f32(fmaxf(vn[2 * k]     * inv_bc2, 0.0f)) + eps);
                 vn[2 * k + 1] = g1 * ptx_rcp_f32(ptx_sqrt_f32(fmaxf(vn[2 * k + 1] * inv_bc2, 0.0f)) + eps);
@@ -458,7 +458,7 @@ __device__ __forceinline__ void mt_soap_rot_right_t_eco_batched_impl(
     uint8_t* q_scale = reinterpret_cast<uint8_t*>(q_scale_ptrs[p]);
     float tensor_scale = ts_arr[p];
     float inv_tensor_scale = inv_ts_arr[p];
-    uint32_t rng_seed = base_seed ^ (step_t * 0x9E3779B1u) ^ (static_cast<uint32_t>(p_idx_arr[p]) * 0x85EBCA6Bu);
+    uint32_t coord_seed = base_seed ^ (static_cast<uint32_t>(p_idx_arr[p]) * 0x85EBCA6Bu);
 
     float inv_bc1 = ptx_rcp_f32(bc1);
     float wd_factor = 1.0f - lr * wd;
@@ -530,7 +530,7 @@ __device__ __forceinline__ void mt_soap_rot_right_t_eco_batched_impl(
                 eco_update_master_and_mom_blk16<MASTER_MODE>(
                     w_bf16, m_data, m_scale, q_data, q_scale, blk, base, true, 16,
                     wd_factor, lr, eco_alpha, eco_gain, tensor_scale, inv_tensor_scale,
-                    mom_mode, use_sr, use_hyst, rng_seed, rng_seed ^ 0xaa55aa55u, step_u, m
+                    mom_mode, use_sr, use_hyst, coord_seed, coord_seed ^ 0xaa55aa55u, step_t, step_u, m
                 );
             }
         }

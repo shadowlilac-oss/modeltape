@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tests.bench.engines.attn import bench_attn
-from tests.bench.audit import audit_csrc_sass, audit_zero_torch_imports
+from tests.bench.audit import ENGINE_TO_CSRC_DIRS, audit_csrc_sass, audit_zero_torch_imports
 from tests.bench.engines.ce import bench_ce
 from tests.bench.engines.elem import bench_elem
 from tests.bench.engines.gemm import bench_gemm
@@ -59,15 +59,17 @@ def main() -> None:
 
     if args.engine.strip().lower() == "all":
         engines = list(ENGINE_DISPATCH.keys())
+        sass_engines = set(ENGINE_TO_CSRC_DIRS.keys())
     else:
         engines = [e.strip().lower() for e in args.engine.split(",") if e.strip()]
         for e in engines:
             if e not in ENGINE_DISPATCH:
                 raise ValueError(f"Unknown engine {e!r}; valid: {list(ENGINE_DISPATCH)}")
+        sass_engines = set(engines)
 
     print(f"GPU: {torch.cuda.get_device_name(0)} (CC {torch.cuda.get_device_capability()}) | godfiles={god_dir}")
     torch_ok = audit_zero_torch_imports()
-    sass_ok = True if args.skip_sass else audit_csrc_sass(set(engines))
+    sass_ok = True if args.skip_sass else audit_csrc_sass(sass_engines)
 
     for eng in engines:
         try:

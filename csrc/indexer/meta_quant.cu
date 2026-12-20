@@ -1,9 +1,9 @@
-// SM121A (Blackwell GB10) Tensor Core Sparse Attention Indexer.
+ // SM121A (Blackwell GB10) Tensor Core Sparse Attention Indexer.
 #include "indexer/idx_common.cuh"
 
 extern "C" __global__ void mt_cu_seqlens_to_doc_ids(
-    const int32_t* __restrict__ cu_seqlens,  // [n_docs + 1]
-    int32_t* __restrict__ doc_ids,           // [T]
+    const int32_t* __restrict__ cu_seqlens, // [n_docs + 1]
+    int32_t* __restrict__ doc_ids, // [T]
     int T, int n_docs
 ) {
     int t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -21,13 +21,13 @@ extern "C" __global__ void mt_cu_seqlens_to_doc_ids(
     doc_ids[t] = lo;
 }
 
-// Build ragged same-document KPool spans on GPU (100% CUDA Graph safe!).
-// Unused trailing slots up to max_pools are marked (beg=-1, end=-2, doc=-1).
+ // Build ragged same-document KPool spans on GPU (100% CUDA Graph safe!).
+ // Unused trailing slots up to max_pools are marked (beg=-1, end=-2, doc=-1).
 extern "C" __global__ void mt_build_kpool_spans_kernel(
-    const int32_t* __restrict__ cu_seqlens,  // optional [n_docs + 1]
-    int32_t* __restrict__ pool_beg,          // [max_pools]
-    int32_t* __restrict__ pool_end,          // [max_pools]
-    int32_t* __restrict__ pool_doc,          // [max_pools]
+    const int32_t* __restrict__ cu_seqlens, // optional [n_docs + 1]
+    int32_t* __restrict__ pool_beg, // [max_pools]
+    int32_t* __restrict__ pool_end, // [max_pools]
+    int32_t* __restrict__ pool_doc, // [max_pools]
     int T, int pool_size, int n_docs, int max_pools
 ) {
     if (cu_seqlens == nullptr || n_docs <= 0) {
@@ -47,7 +47,7 @@ extern "C" __global__ void mt_build_kpool_spans_kernel(
         }
         return;
     }
-    // Single-thread deterministic ragged document span scan (n_docs is small; O(max_pools))
+     // Single-thread deterministic ragged document span scan (n_docs is small; O(max_pools))
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
     int out_b = 0;
     for (int d = 0; d < n_docs && out_b < max_pools; ++d) {
@@ -97,14 +97,14 @@ extern "C" __global__ void mt_f32_clamp_to_fp16_kernel(
     dst_fp16[i] = __float2half(v);
 }
 
-// ============================================================================
-// PART A: 1-PASS 256-BIT FLAT ROW-MAJOR QUANTIZERS (ZERO-COPY H & D PADDING!)
-// ============================================================================
-// Handles ANY H_in <= H_pad, ANY D_in <= D_pad in {64, 128, 256}, and GQA head slices!
+ // ============================================================================
+ // PART A: 1-PASS 256-BIT FLAT ROW-MAJOR QUANTIZERS (ZERO-COPY H & D PADDING!)
+ // ============================================================================
+ // Handles ANY H_in <= H_pad, ANY D_in <= D_pad in {64, 128, 256}, and GQA head slices!
 extern "C" __global__ void quant_bf16_flat_kernel(
-    const __nv_bfloat16* __restrict__ src,   // [N_tok, H_src_stride, D_in]
-    uint8_t* __restrict__ dst_data,          // [N_tok * H_pad, D_pad/2] if is_nvfp4 else [N_tok * H_pad, D_pad]
-    uint8_t* __restrict__ dst_scales,        // [N_tok * H_pad, D_pad/16] if is_nvfp4 else [N_tok * H_pad, D_pad/32]
+    const __nv_bfloat16* __restrict__ src, // [N_tok, H_src_stride, D_in]
+    uint8_t* __restrict__ dst_data, // [N_tok * H_pad, D_pad/2] if is_nvfp4 else [N_tok * H_pad, D_pad]
+    uint8_t* __restrict__ dst_scales, // [N_tok * H_pad, D_pad/16] if is_nvfp4 else [N_tok * H_pad, D_pad/32]
     int N_tok, int H_in, int H_pad, int H_src_stride, int H_src_off,
     int D_in, int D_pad, int is_nvfp4
 ) {
@@ -190,12 +190,12 @@ extern "C" __global__ void quant_bf16_flat_kernel(
     }
 }
 
-// 1-Pass Coalesced SMEM-Staged 4:8-Sparse NVFP4 Quantizer for Q_I (ANY H_in<=H_pad, ANY D_in<=D_pad in {128,256})
+ // 1-Pass Coalesced SMEM-Staged 4:8-Sparse NVFP4 Quantizer for Q_I (ANY H_in<=H_pad, ANY D_in<=D_pad in {128,256})
 extern "C" __global__ __launch_bounds__(256, 2) void quant_prune_48_flat_kernel(
-    const __nv_bfloat16* __restrict__ src,   // [N_tok, H_src_stride, D_in]
-    uint8_t* __restrict__ dst_a,             // [N_tok * H_pad, D_pad/4]
-    uint8_t* __restrict__ dst_sfa,           // [N_tok * H_pad, D_pad/32]
-    uint32_t* __restrict__ dst_meta,         // [N_tok * H_pad, D_pad/64]
+    const __nv_bfloat16* __restrict__ src, // [N_tok, H_src_stride, D_in]
+    uint8_t* __restrict__ dst_a, // [N_tok * H_pad, D_pad/4]
+    uint8_t* __restrict__ dst_sfa, // [N_tok * H_pad, D_pad/32]
+    uint32_t* __restrict__ dst_meta, // [N_tok * H_pad, D_pad/64]
     int N_tok, int H_in, int H_pad, int H_src_stride, int H_src_off,
     int D_in, int D_pad
 ) {
@@ -279,8 +279,14 @@ extern "C" __global__ __launch_bounds__(256, 2) void quant_prune_48_flat_kernel(
             int b = (e2 >= e3) ? 2 : 3, bl = 5 - b;
             float eb = (b == 2) ? e2 : e3, ebl = (bl == 2) ? e2 : e3;
             int p0, p1;
-            if (ea >= eb) { p0 = a; p1 = (eb >= eal) ? b : al; }
-            else          { p0 = b; p1 = (ea >= ebl) ? a : bl; }
+            if (ea >= eb) {
+                p0 = a;
+                p1 = (eb >= eal) ? b : al;
+            }
+            else {
+                p0 = b;
+                p1 = (ea >= ebl) ? a : bl;
+            }
             int i0 = (p0 < p1) ? p0 : p1, i1 = (p0 < p1) ? p1 : p0;
             meta_u32 |= (static_cast<uint32_t>((i1 << 2) | i0) << (4 * (hh * 4 + g)));
 
@@ -288,7 +294,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void quant_prune_48_flat_kernel(
             float k1 = (i0 == 0) ? xg[1] : ((i0 == 1) ? xg[3] : ((i0 == 2) ? xg[5] : xg[7]));
             float k2 = (i1 == 1) ? xg[2] : ((i1 == 2) ? xg[4] : xg[6]);
             float k3 = (i1 == 1) ? xg[3] : ((i1 == 2) ? xg[5] : xg[7]);
-            kept[4 * g + 0] = k0; kept[4 * g + 1] = k1; kept[4 * g + 2] = k2; kept[4 * g + 3] = k3;
+            kept[4 * g + 0] = k0;
+            kept[4 * g + 1] = k1;
+            kept[4 * g + 2] = k2;
+            kept[4 * g + 3] = k3;
             amax = fmaxf(amax, fmaxf(fmaxf(fabsf(k0), fabsf(k1)), fmaxf(fabsf(k2), fabsf(k3))));
         }
         float inv_sf = 0.0f;
@@ -310,11 +319,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void quant_prune_48_flat_kernel(
     dst_meta[bi] = meta_u32;
 }
 
-// 1-Pass 256-bit Flat Dense NVFP4 (Block-32 UE4M3) Quantizer for K_I paired with OMMA.SF.SP.168128!
+ // 1-Pass 256-bit Flat Dense NVFP4 (Block-32 UE4M3) Quantizer for K_I paired with OMMA.SF.SP.168128!
 extern "C" __global__ void quant_dense_blk32_flat_kernel(
-    const __nv_bfloat16* __restrict__ src,   // [N, H_k, D_in]
-    uint8_t* __restrict__ dst_b,             // [N, D_pad/2]
-    uint8_t* __restrict__ dst_sfb,           // [N, D_pad/32]
+    const __nv_bfloat16* __restrict__ src, // [N, H_k, D_in]
+    uint8_t* __restrict__ dst_b, // [N, D_pad/2]
+    uint8_t* __restrict__ dst_sfb, // [N, D_pad/32]
     int N, int H_k, int hk_idx, int D_in, int D_pad
 ) {
     int n_blk32 = D_pad >> 5;

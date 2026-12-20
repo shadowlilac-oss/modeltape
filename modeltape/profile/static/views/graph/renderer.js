@@ -27,8 +27,20 @@ function buildEdgesAndPills(lay, tc, edgeColor, bwdEdgeColor, auxEdgeColor) {
     let dPath = '';
     let pillX = null;
     let pillY = null;
-    const col = e.is_backward ? bwdEdgeColor : isAuxInput ? auxEdgeColor : edgeColor;
-    const opacity = e.is_backward ? 0.72 : isAuxInput ? 0.55 : 0.82;
+    const isQcache = e.edge_kind === 'qcache';
+    const isInplace = e.edge_kind === 'inplace';
+    const qcacheColor = tc.dark ? '#4db6ac' : '#00897b';
+    const inplaceColor = tc.dark ? '#81c995' : '#137333';
+    const col = isQcache
+      ? qcacheColor
+      : isInplace
+      ? inplaceColor
+      : e.is_backward
+      ? bwdEdgeColor
+      : isAuxInput
+      ? auxEdgeColor
+      : edgeColor;
+    const opacity = isQcache || isInplace ? 0.92 : e.is_backward ? 0.72 : isAuxInput ? 0.55 : 0.82;
 
     if (e.is_backward && verticalGap < 0) {
       const laneX = minLeftX - 24 - (leftLaneIdx % 6) * 14;
@@ -66,8 +78,23 @@ function buildEdgesAndPills(lay, tc, edgeColor, bwdEdgeColor, auxEdgeColor) {
       }
     }
 
-    const marker = e.is_backward ? 'arrow-bwd' : isAuxInput ? 'arrow-aux' : 'arrow-fwd';
-    edgesSvg += `<path d="${dPath}" fill="none" stroke="${col}" stroke-width="${strokeW.toFixed(1)}" stroke-opacity="${opacity}" marker-end="url(#${marker})" ${e.is_backward ? 'stroke-dasharray="5,3"' : ''}/>`;
+    const marker = isQcache
+      ? 'arrow-qcache'
+      : isInplace
+      ? 'arrow-inplace'
+      : e.is_backward
+      ? 'arrow-bwd'
+      : isAuxInput
+      ? 'arrow-aux'
+      : 'arrow-fwd';
+    const dashAttr = isQcache
+      ? 'stroke-dasharray="4,3"'
+      : isInplace
+      ? 'stroke-dasharray="2,3"'
+      : e.is_backward
+      ? 'stroke-dasharray="5,3"'
+      : '';
+    edgesSvg += `<path d="${dPath}" fill="none" stroke="${col}" stroke-width="${strokeW.toFixed(1)}" stroke-opacity="${opacity}" marker-end="url(#${marker})" ${dashAttr}/>`;
 
     if (e.label && pillX !== null && pillY !== null) {
       const txt = e.count > 1 ? `${e.label} ×${e.count}` : e.label;
@@ -130,13 +157,30 @@ function buildNodesSvg(lay, state, maxMs, tc) {
           <text x="${box.x + box.w - badgeW / 2 - 8}" y="${box.y + 22}" text-anchor="middle" font-size="9.5" font-weight="700" fill="${tc.text}" font-family="var(--font-mono)">${escHtml(badgeText)}</text>
         </g>`;
     } else if (box.type === 'op') {
-      const lbl = box.label.length > 26 ? box.label.slice(0, 25) + '…' : box.label;
+      const ftags = (box.data.fusions || []).map((f) => f.tag);
+      const pillTag = ftags.length > 1 ? `${ftags[0]} +${ftags.length - 1}` : ftags[0] || '';
+      const pillW = pillTag ? Math.min(118, pillTag.length * 5.8 + 10) : 0;
+      const maxLblChars = Math.max(12, Math.floor((box.w - pillW - 20) / 6.6));
+      const lbl = box.label.length > maxLblChars ? box.label.slice(0, maxLblChars - 1) + '…' : box.label;
+      const pillCol =
+        box.data.fusions?.[0]?.kind === 'horiz'
+          ? '#e37400'
+          : box.data.fusions?.[0]?.kind === 'qcache' || box.data.fusions?.[0]?.kind === 'elided'
+          ? '#00897b'
+          : box.data.fusions?.[0]?.kind === 'inplace'
+          ? '#137333'
+          : '#8430ce';
+      const pillSvg = pillTag
+        ? `<rect x="${box.x + box.w - pillW - 6}" y="${box.y + 6}" width="${pillW}" height="15" rx="4" fill="${pillCol}" fill-opacity="${tc.dark ? 0.28 : 0.14}" stroke="${pillCol}" stroke-width="0.7"/>
+           <text x="${box.x + box.w - pillW / 2 - 6}" y="${box.y + 16.5}" text-anchor="middle" font-size="8.8" font-weight="700" fill="${tc.dark ? '#e6e1e5' : pillCol}" font-family="var(--font-mono)">${escHtml(pillTag)}</text>`
+        : '';
       nodesSvg += `
         <g class="gv-node" data-box-id="${escHtml(box.id)}" data-kind="op" style="cursor:pointer">
           <rect x="${box.x}" y="${box.y}" width="${box.w}" height="${box.h}" rx="8" fill="${st.fill}" stroke="${strokeCol}" stroke-width="${strokeW}"/>
           <text x="${box.x + 10}" y="${box.y + 19}" font-size="11.5" font-weight="700" fill="${tc.text}" font-family="var(--font-plain)">${escHtml(lbl)}</text>
-          <text x="${box.x + 10}" y="${box.y + 36}" font-size="10" fill="${tc.textMuted}" font-family="var(--font-mono)">${escHtml(box.sub)}</text>
-          <text x="${box.x + box.w - 8}" y="${box.y + 36}" text-anchor="end" font-size="10" font-weight="600" fill="${tc.primary}" font-family="var(--font-mono)">${fmtMs(box.data.time_ms)}</text>
+          ${pillSvg}
+          <text x="${box.x + 10}" y="${box.y + box.h - 11}" font-size="10" fill="${tc.textMuted}" font-family="var(--font-mono)">${escHtml(box.sub)}</text>
+          <text x="${box.x + box.w - 8}" y="${box.y + box.h - 11}" text-anchor="end" font-size="10" font-weight="600" fill="${tc.primary}" font-family="var(--font-mono)">${fmtMs(box.data.time_ms)}</text>
         </g>`;
     } else {
       nodesSvg += `
@@ -168,6 +212,12 @@ export function renderGraphSvg(svg, lay, state, maxMs, tc) {
       </marker>
       <marker id="arrow-bwd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
         <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="${bwdEdgeColor}"/>
+      </marker>
+      <marker id="arrow-qcache" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="${tc.dark ? '#4db6ac' : '#00897b'}"/>
+      </marker>
+      <marker id="arrow-inplace" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="${tc.dark ? '#81c995' : '#137333'}"/>
       </marker>
     </defs>
     <g id="gv-viewport">

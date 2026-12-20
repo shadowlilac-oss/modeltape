@@ -1,22 +1,22 @@
-// SM121A (Blackwell GB10) On-GPU Ragged Chunk Metadata Builder & 2-Level Parallel Segment Prefix Scan.
-// Covers mt_build_chunk_meta_kernel, gdn_seg_M_dk{64,128,256}, ssd_seg_gtot_kernel, linear_seg_combine_kernel.
+ // SM121A (Blackwell GB10) On-GPU Ragged Chunk Metadata Builder & 2-Level Parallel Segment Prefix Scan.
+ // Covers mt_build_chunk_meta_kernel, gdn_seg_M_dk{64,128,256}, ssd_seg_gtot_kernel, linear_seg_combine_kernel.
 
 #include "linear_attn/common/la_types.cuh"
 #include "linear_attn/common/la_chunk_io.cuh"
 #include "linear_attn/common/la_qk_gate_io.cuh"
 
-// ============================================================================
-// ON-GPU CUDA-GRAPH-SAFE CHUNK & SEGMENT METADATA BUILDER (RAGGED cu_seqlens)
-// ============================================================================
+ // ============================================================================
+ // ON-GPU CUDA-GRAPH-SAFE CHUNK & SEGMENT METADATA BUILDER (RAGGED cu_seqlens)
+ // ============================================================================
 extern "C" __global__ void mt_build_chunk_meta_kernel(
-    const void* __restrict__ cu_in,           // [n_docs + 1] (i32 or i64)
-    int64_t* __restrict__ cu_i64_out,         // [n_docs + 1]
-    int32_t* __restrict__ doc_chunk_off_out,  // [n_docs + 1]
-    int64_t* __restrict__ chunk_starts_out,   // [max_chunks]
-    int32_t* __restrict__ chunk_lens_out,     // [max_chunks]
-    int64_t* __restrict__ seg_cu_out,         // optional [max_segs + 1]
-    int32_t* __restrict__ seg_chunk_off_out,  // optional [max_segs]
-    int32_t* __restrict__ doc_seg_off_out,    // optional [n_docs + 1]
+    const void* __restrict__ cu_in, // [n_docs + 1] (i32 or i64)
+    int64_t* __restrict__ cu_i64_out, // [n_docs + 1]
+    int32_t* __restrict__ doc_chunk_off_out, // [n_docs + 1]
+    int64_t* __restrict__ chunk_starts_out, // [max_chunks]
+    int32_t* __restrict__ chunk_lens_out, // [max_chunks]
+    int64_t* __restrict__ seg_cu_out, // optional [max_segs + 1]
+    int32_t* __restrict__ seg_chunk_off_out, // optional [max_segs]
+    int32_t* __restrict__ doc_seg_off_out, // optional [n_docs + 1]
     int n_docs, int max_chunks, int cu_is_i64,
     int max_segs, int p_target, int min_ch_per_seg
 ) {
@@ -80,9 +80,9 @@ extern "C" __global__ void mt_build_chunk_meta_kernel(
     }
 }
 
-// ============================================================================
-// 2-LEVEL PARALLEL SEGMENT PREFIX SCAN (GDN TRANSITION M, SSD GTOT, COMBINE)
-// ============================================================================
+ // ============================================================================
+ // 2-LEVEL PARALLEL SEGMENT PREFIX SCAN (GDN TRANSITION M, SSD GTOT, COMBINE)
+ // ============================================================================
 template <int DK_MAX>
 __device__ __forceinline__ void gdn_seg_M_impl(
     const __nv_bfloat16* __restrict__ k,
@@ -116,9 +116,12 @@ __device__ __forceinline__ void gdn_seg_M_impl(
     int t4 = lane & 3;
 
     size_t off = 0;
-    __nv_bfloat16* s_KW = reinterpret_cast<__nv_bfloat16*>(smem_raw + off); off += 64 * DK_MAX * 2;
-    __nv_bfloat16* s_Z  = reinterpret_cast<__nv_bfloat16*>(smem_raw + off); off += 64 * BV * 2;
-    __nv_bfloat16* s_M  = reinterpret_cast<__nv_bfloat16*>(smem_raw + off); off += DK_MAX * BV * 2;
+    __nv_bfloat16* s_KW = reinterpret_cast<__nv_bfloat16*>(smem_raw + off);
+    off += 64 * DK_MAX * 2;
+    __nv_bfloat16* s_Z  = reinterpret_cast<__nv_bfloat16*>(smem_raw + off);
+    off += 64 * BV * 2;
+    __nv_bfloat16* s_M  = reinterpret_cast<__nv_bfloat16*>(smem_raw + off);
+    off += DK_MAX * BV * 2;
     float*         s_G  = reinterpret_cast<float*>(smem_raw + off);
 
     constexpr int M_PER_W = DK_MAX / 64;
@@ -185,8 +188,10 @@ __device__ __forceinline__ void gdn_seg_M_impl(
         for (int mi = 0; mi < M_PER_W; ++mi)
             #pragma unroll
             for (int ni = 0; ni < N_BLKS; ++ni) {
-                frag_M[mi][ni][0] *= decay_last; frag_M[mi][ni][1] *= decay_last;
-                frag_M[mi][ni][2] *= decay_last; frag_M[mi][ni][3] *= decay_last;
+                frag_M[mi][ni][0] *= decay_last;
+                frag_M[mi][ni][1] *= decay_last;
+                frag_M[mi][ni][2] *= decay_last;
+                frag_M[mi][ni][3] *= decay_last;
             }
         __syncthreads();
 
@@ -208,8 +213,10 @@ __device__ __forceinline__ void gdn_seg_M_impl(
             }
             #pragma unroll
             for (int ni = 0; ni < N_BLKS; ++ni) {
-                frag_M[mi][ni][0] -= kz[ni][0]; frag_M[mi][ni][1] -= kz[ni][1];
-                frag_M[mi][ni][2] -= kz[ni][2]; frag_M[mi][ni][3] -= kz[ni][3];
+                frag_M[mi][ni][0] -= kz[ni][0];
+                frag_M[mi][ni][1] -= kz[ni][1];
+                frag_M[mi][ni][2] -= kz[ni][2];
+                frag_M[mi][ni][3] -= kz[ni][3];
             }
         }
         __syncthreads();
@@ -332,7 +339,9 @@ extern "C" __global__ void linear_seg_combine_kernel(
                 s_S_new[r * BV + lane] = acc;
             }
             __syncthreads();
-            float* tmp = s_S; s_S = s_S_new; s_S_new = tmp;
+            float* tmp = s_S;
+            s_S = s_S_new;
+            s_S_new = tmp;
         }
     }
 
@@ -348,7 +357,9 @@ extern "C" __global__ void NAME( \
     const float* A_log, const float* dt_bias, const float* kr_in, \
     const int64_t* seg_s, const int64_t* seg_e, float* M_out, \
     int H_k, int H_v, int D_k, int gk, int iof \
-) { gdn_seg_M_impl<DK>(k,w_d,w_s,g_in,A_log,dt_bias,kr_in,seg_s,seg_e,M_out,H_k,H_v,D_k,gk,iof); }
+) { \
+    gdn_seg_M_impl<DK>(k,w_d,w_s,g_in,A_log,dt_bias,kr_in,seg_s,seg_e,M_out,H_k,H_v,D_k,gk,iof); \
+}
 
 DEF_GDN_SEG_M(gdn_seg_M_dk64,   64)
 DEF_GDN_SEG_M(gdn_seg_M_dk128, 128)

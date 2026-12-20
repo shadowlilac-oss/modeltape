@@ -37,6 +37,8 @@ def prepare_embed(ctx: ExecContext, node: Node) -> None:
         ctx.alloc_scratch(node.id, "slot_of_t", (max(1, T),), "i32")
         ctx.alloc_scratch(node.id, "n_uniq", (1,), "i32")
         ctx.alloc_scratch(node.id, "dw_uniq_f32", (max(1, T), D), "f32")
+        if bool(node.attrs.get("_sparse_zero_dw", False)) or "_embed_accum_in_idx" in node.attrs:
+            ctx.get_csrc_fn(_EMBED_SLICE_SRC, "mt_embed_bwd_zero_prev_rows_bf16")
     else:
         ctx.alloc_scratch(node.id, "dw_f32", (V, D), "f32")
 
@@ -81,7 +83,17 @@ def launch_embed(
         n_uniq = ctx.get_scratch(node.id, "n_uniq")
         dw_uniq = ctx.get_scratch(node.id, "dw_uniq_f32")
 
-        drv.memset_async(dw_out.ptr, 0, dw_out.nbytes, stream)
+        is_accum = "_embed_accum_in_idx" in node.attrs
+        if not is_accum:
+            if bool(node.attrs.get("_sparse_zero_dw", False)):
+                fn_zprev = ctx.get_csrc_fn(_EMBED_SLICE_SRC, "mt_embed_bwd_zero_prev_rows_bf16")
+                drv.launch(
+                    fn_zprev, (max(1, T), 1, 1), (256, 1, 1),
+                    [c_ptr(dw_out.ptr), c_ptr(u2v.ptr), c_ptr(n_uniq.ptr), c_i64(T), c_i32(D), c_i32(V)],
+                    stream,
+                )
+            else:
+                drv.memset_async(dw_out.ptr, 0, dw_out.nbytes, stream)
         drv.memset_async(v2u.ptr, 0xFF, v2u.nbytes, stream)
         drv.memset_async(n_uniq.ptr, 0, n_uniq.nbytes, stream)
         if T == 0:
@@ -109,7 +121,10 @@ def launch_embed(
         )
         drv.launch(
             fn_commit, (T, 1, 1), (256, 1, 1),
-            [c_ptr(u2v.ptr), c_ptr(n_uniq.ptr), c_ptr(dw_uniq.ptr), c_ptr(dw_out.ptr), c_i64(T), c_i32(D)],
+            [
+                c_ptr(u2v.ptr), c_ptr(n_uniq.ptr), c_ptr(dw_uniq.ptr), c_ptr(dw_out.ptr),
+                c_i64(T), c_i32(D), c_i32(1 if is_accum else 0),
+            ],
             stream,
         )
         return

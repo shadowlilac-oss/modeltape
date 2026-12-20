@@ -59,6 +59,8 @@ export function precLabel(p) {
     bf16: 'BF16',
     f16: 'FP16',
     f32: 'FP32',
+    vector: 'VEC',
+    mixed: 'MIXED',
     'zero-copy': 'ALIAS',
   };
   return map[String(p || 'bf16').toLowerCase()] || String(p || '').toUpperCase();

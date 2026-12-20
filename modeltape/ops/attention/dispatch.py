@@ -24,8 +24,9 @@ from .attn.dense_mxfp8_bf16 import (
     launch_mxfp8_fwd,
 )
 from .attn.dense_nvfp4 import launch_nvfp4_bwd, launch_nvfp4_fwd
+from .attn.gather import launch_gather_bwd, launch_gather_fwd, use_warp_gather, zero_gather_bwd_accum
+from .attn.prepare_attn import get_attn_workspace
 from .indexer.dsa_kl import launch_bwd_sparse_index_kl, launch_sparse_index_kl
-from .attn.gather import launch_gather_bwd, launch_gather_fwd
 from .indexer.indexer import launch_sparse_index
 
 
@@ -41,6 +42,8 @@ def launch_attn_fwd(
 
     T, H_q, D_k = q.shape
     _, H_k, D_v = v.shape
+    if H_k <= 0 or H_q % H_k != 0:
+        raise ValueError(f"GQA requires H_q ({H_q}) divisible by H_k ({H_k})")
     causal = 1 if bool(node.attrs.get("causal", True)) else 0
     window_size = int(node.attrs.get("window", node.attrs.get("window_size", 0)) or 0)
     scale = float(node.attrs.get("scale", 1.0 / math.sqrt(D_k)))
@@ -56,7 +59,7 @@ def launch_attn_fwd(
         drv.launch(
             fn_doc, (cdiv(T, 256), 1, 1), (256, 1, 1),
             [c_ptr(cu.ptr), c_ptr(ds_buf.ptr), c_ptr(de_buf.ptr), c_i32(T), c_i32(n_docs)],
-            stream,
+            stream, pdl=True,
         )
         doc_start_ptr, doc_end_ptr = ds_buf.ptr, de_buf.ptr
 
@@ -67,7 +70,7 @@ def launch_attn_fwd(
 
     if has_indices:
         launch_gather_fwd(
-            ctx, mode, q, k, v, indices, sink, outs, lse, out_id,
+            ctx, node.id, mode, q, k, v, indices, sink, outs, lse, out_id,
             want_pt, p_t_ptr, doc_start_ptr, doc_end_ptr,
             T, H_q, H_k, D_k, D_v, causal, window_size, scale, softcap, stream,
         )
@@ -109,6 +112,8 @@ def launch_attn_bwd(
 
     T, H_q, D_k = q.shape
     _, H_k, D_v = v.shape
+    if H_k <= 0 or H_q % H_k != 0:
+        raise ValueError(f"GQA requires H_q ({H_q}) divisible by H_k ({H_k})")
     causal = 1 if bool(node.attrs.get("causal", True)) else 0
     window_size = int(node.attrs.get("window", node.attrs.get("window_size", 0)) or 0)
     scale = float(node.attrs.get("scale", 1.0 / math.sqrt(D_k)))
@@ -122,22 +127,31 @@ def launch_attn_bwd(
 
     has_indices = indices is not None
     mode = resolve_attn_mode(node, T, D_k, D_v, has_indices)
-    fuse_delta = (not has_indices) and (mode in ("nvfp4", "nvfp4_qat", "nvfp4_sp"))
+    can_bf16_tma = (
+        (not has_indices) and mode == "bf16"
+        and (D_k & 7) == 0 and (D_v & 7) == 0 and D_k > 0 and D_v > 0 and T > 0
+        and ((q.ptr | k.ptr | v.ptr | dys[0].ptr | fwd_outs[0].ptr) & 15) == 0
+    )
+    can_bf16_gs_tc = has_indices and (mode == "bf16") and (not use_warp_gather(mode, H_q, H_k, D_k, D_v))
+    fuse_delta = (mode in ("nvfp4", "nvfp4_qat", "nvfp4_sp", "mxfp8")) or can_bf16_tma or can_bf16_gs_tc
 
-    delta = ctx.get_scratch(node.id, "delta")
+    delta = None if fuse_delta else get_attn_workspace(ctx, stream, "delta", (T, H_q), "f32")
     dsink_f32 = None
     dsink_out = None
     if sink is not None:
         kw_names = list(node.attrs.get("_kw_tensors", ()))
         dsink_out = grad_map.get(len(pos) + kw_names.index("sink"))
         if dsink_out is not None:
-            dsink_f32 = ctx.get_scratch(node.id, "dsink_f32")
-            drv.memset_async(dsink_f32.ptr, 0, dsink_f32.nbytes, stream)
+            dsink_f32 = get_attn_workspace(ctx, stream, "dsink_f32", sink.shape, "f32", zero=True)
+
+    if has_indices:
+        zero_gather_bwd_accum(ctx, mode, k, v, dk_out, dv_out, H_q, H_k, D_k, D_v, stream)
 
     if not fuse_delta:
+        assert delta is not None
         fn_delta = ctx.get_csrc_fn(CU_ATTN_META, "mt_attn_delta_dsink_kernel")
         drv.launch(
-            fn_delta, (cdiv(T * H_q, 8), 1, 1), (256, 1, 1),
+            fn_delta, (cdiv(T, 64), H_q, 1), (256, 1, 1),
             [
                 c_ptr(dys[0].ptr), c_ptr(fwd_outs[0].ptr), c_ptr(lse.ptr),
                 c_ptr(sink.ptr if sink is not None else 0),
@@ -145,35 +159,43 @@ def launch_attn_bwd(
                 c_ptr(dsink_f32.ptr if dsink_f32 is not None else 0),
                 c_i32(T), c_i32(H_q), c_i32(D_v),
             ],
-            stream,
+            stream, pdl=True,
         )
-        if dsink_f32 is not None and dsink_out is not None:
-            ctx.cast_f32_to_bf16(dsink_f32, dsink_out, stream)
 
     if has_indices:
         launch_gather_bwd(
-            ctx, node, mode, q, k, v, dys[0], indices, lse, delta,
+            ctx, node, mode, q, k, v, dys[0], indices,
+            fwd_outs[0], sink, lse, dsink_f32, delta,
             dq_out, dk_out, dv_out, fwd_oid, doc_start_ptr, doc_end_ptr,
             T, H_q, H_k, D_k, D_v, causal, window_size, scale, softcap, stream,
         )
     elif mode in ("nvfp4", "nvfp4_qat", "nvfp4_sp"):
         launch_nvfp4_bwd(
-            ctx, node, mode, k, v, dys[0], fwd_outs[0], sink, lse, delta,
-            dsink_f32, dsink_out, dq_out, dk_out, dv_out, fwd_oid,
+            ctx, node, mode, q, k, v, dys[0], fwd_outs[0], sink, lse,
+            dsink_f32, dq_out, dk_out, dv_out, fwd_oid,
             doc_start_ptr, doc_end_ptr, T, H_q, H_k, D_k, D_v,
             causal, window_size, scale, softcap, stream,
         )
     elif mode == "mxfp8":
         launch_mxfp8_bwd(
-            ctx, node, q, k, v, dys[0], lse, delta,
-            dq_out, dk_out, dv_out, fwd_oid, doc_start_ptr, doc_end_ptr,
-            T, H_q, H_k, D_k, D_v, causal, window_size, scale, softcap, stream,
+            ctx, node, q, k, v, dys[0], fwd_outs[0], sink, lse,
+            dsink_f32, dq_out, dk_out, dv_out, fwd_oid,
+            doc_start_ptr, doc_end_ptr, T, H_q, H_k, D_k, D_v,
+            causal, window_size, scale, softcap, stream,
         )
     else:
         launch_bf16_bwd(
-            ctx, q, k, v, dys[0], lse, delta, dq_out, dk_out, dv_out,
-            doc_start_ptr, doc_end_ptr, T, H_q, H_k, D_k, D_v,
-            causal, window_size, scale, softcap, stream,
+            ctx, q, k, v, dys[0], fwd_outs[0], sink, lse, dsink_f32, delta,
+            dq_out, dk_out, dv_out, doc_start_ptr, doc_end_ptr,
+            T, H_q, H_k, D_k, D_v, causal, window_size, scale, softcap, stream,
+        )
+
+    if dsink_f32 is not None and dsink_out is not None:
+        fn_ds = ctx.get_csrc_fn(CU_ATTN_META, "mt_attn_cast_dsink_f32_to_bf16_and_zero")
+        drv.launch(
+            fn_ds, (cdiv(H_q, 128), 1, 1), (128, 1, 1),
+            [c_ptr(dsink_f32.ptr), c_ptr(dsink_out.ptr), c_i32(H_q)],
+            stream, pdl=True,
         )
 
 

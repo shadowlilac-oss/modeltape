@@ -20,11 +20,24 @@ def _rel_err(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def test_zero_spills_csrc() -> None:
-    for rel in ("core/elem_unary.cu", "core/elem_extra.cu", "core/embed_slice.cu", "elementwise/layernorm.cu"):
+    rels = (
+        "core/basic_ops.cu",
+        "core/elem_binary.cu",
+        "core/elem_unary.cu",
+        "core/cmp_where.cu",
+        "core/dropout.cu",
+        "core/reduce_minmax.cu",
+        "core/embed_slice.cu",
+        "elementwise/norms/layernorm.cu",
+    )
+    for rel in rels:
         cubin = compile_csrc_file(rel, arch="sm_121a", strict_spills=True)
         for st in cubin.kernels:
             assert st.spill_stores == 0 and st.spill_loads == 0, f"SPILL in {rel}:{st.name}: {st}"
-    print("[PASS] 0B register spills across elem_unary.cu, elem_extra.cu, embed_slice.cu, layernorm.cu")
+    print(
+        "[PASS] 0B register spills across basic_ops.cu, elem_binary.cu, elem_unary.cu, "
+        "cmp_where.cu, dropout.cu, reduce_minmax.cu, embed_slice.cu, layernorm.cu"
+    )
 
 
 def _cos(a: np.ndarray, b: np.ndarray) -> float:

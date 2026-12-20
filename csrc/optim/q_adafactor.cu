@@ -140,7 +140,7 @@ __device__ __forceinline__ void mt_q_adafactor_eco_step_impl(
     float bc1, float bc2, float eco_alpha,
     float tensor_scale, float inv_tensor_scale,
     int mom_mode, int use_sr, int use_hyst, int use_nesterov, int use_cautious,
-    uint32_t rng_seed
+    uint32_t coord_seed, uint32_t step_t
 ) {
     int64_t total = static_cast<int64_t>(M) * N;
     int64_t blk = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -255,7 +255,7 @@ __device__ __forceinline__ void mt_q_adafactor_eco_step_impl(
     eco_update_master_and_mom_blk16<MASTER_MODE>(
         w_bf16, m_data, m_scale, q_data, q_scale, blk, base, full, cnt,
         wd_factor, lr, eco_alpha, eco_gain, tensor_scale, inv_tensor_scale,
-        mom_mode, use_sr, use_hyst, rng_seed, rng_seed ^ 0x55aa55aau, step_u, m
+        mom_mode, use_sr, use_hyst, coord_seed, coord_seed ^ 0x55aa55aau, step_t, step_u, m
     );
 }
 
@@ -268,12 +268,12 @@ extern "C" __global__ void mt_q_adafactor_eco_step_##SUFFIX( \
     int M, int N, int G, int rb, int cb, \
     float lr, float beta1, float eps, float wd, float bc1, float bc2, float eco_alpha, \
     float tensor_scale, float inv_tensor_scale, \
-    int mom_mode, int use_sr, int use_hyst, int use_nesterov, int use_cautious, uint32_t rng_seed \
+    int mom_mode, int use_sr, int use_hyst, int use_nesterov, int use_cautious, uint32_t coord_seed, uint32_t step_t \
 ) { \
     mt_q_adafactor_eco_step_impl<MODE_CONST>( \
         w_bf16, grad_bf16, v_row, v_col, v_row_mean, m_data, m_scale, q_data, q_scale, \
         M, N, G, rb, cb, lr, beta1, eps, wd, bc1, bc2, eco_alpha, \
-        tensor_scale, inv_tensor_scale, mom_mode, use_sr, use_hyst, use_nesterov, use_cautious, rng_seed \
+        tensor_scale, inv_tensor_scale, mom_mode, use_sr, use_hyst, use_nesterov, use_cautious, coord_seed, step_t \
     ); \
 }
 

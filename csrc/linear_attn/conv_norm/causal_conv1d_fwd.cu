@@ -1,5 +1,5 @@
-// SM121A (Blackwell GB10) Ragged CausalConv1d + SiLU Forward (K=4 sliding-ring & arbitrary K).
-// Uses 256-bit streaming LDG.256 / STG.256, O(1) incremental doc cursor, and predicated odd-C tails.
+ // SM121A (Blackwell GB10) Ragged CausalConv1d + SiLU Forward (K=4 sliding-ring & arbitrary K).
+ // Uses 256-bit streaming LDG.256 / STG.256, O(1) incremental doc cursor, and predicated odd-C tails.
 
 #include <cuda_bf16.h>
 #include <stdint.h>
@@ -8,17 +8,17 @@
 #include "common/ptx/ptx_quant.cuh"
 #include "linear_attn/conv_norm/conv_doc.cuh"
 
-// ============================================================================
-// 1A. ULTRA-FAST 256-BIT SLIDING-REGISTER-RING K=4 CAUSAL CONV1D + SILU FWD
-// ============================================================================
-// Grid: (n_t_chunks, cdiv(cdiv(C, 16), blockDim.x), 1)
+ // ============================================================================
+ // 1A. ULTRA-FAST 256-BIT SLIDING-REGISTER-RING K=4 CAUSAL CONV1D + SILU FWD
+ // ============================================================================
+ // Grid: (n_t_chunks, cdiv(cdiv(C, 16), blockDim.x), 1)
 extern "C" __global__ void mt_causal_conv1d_fwd_k4(
-    const __nv_bfloat16* __restrict__ x,        // [T, C]
-    const __nv_bfloat16* __restrict__ w,        // [C, 4] (w_is_kc=0) or [4, C] (w_is_kc=1)
-    const __nv_bfloat16* __restrict__ b,        // optional [C]
-    const void* __restrict__ cu_seqlens,        // optional [n_docs + 1] (i32 or i64)
-    const int32_t* __restrict__ doc_ids,        // optional [T]
-    __nv_bfloat16* __restrict__ y,              // [T, C]
+    const __nv_bfloat16* __restrict__ x, // [T, C]
+    const __nv_bfloat16* __restrict__ w, // [C, 4] (w_is_kc=0) or [4, C] (w_is_kc=1)
+    const __nv_bfloat16* __restrict__ b, // optional [C]
+    const void* __restrict__ cu_seqlens, // optional [n_docs + 1] (i32 or i64)
+    const int32_t* __restrict__ doc_ids, // optional [T]
+    __nv_bfloat16* __restrict__ y, // [T, C]
     int T, int C, int apply_silu, int n_docs, int cu_is_i64, int w_is_kc, int T_chunk
 ) {
     int c0 = (blockIdx.y * blockDim.x + threadIdx.x) * 16;
@@ -27,7 +27,7 @@ extern "C" __global__ void mt_causal_conv1d_fwd_k4(
     int t_end = min(T, t_start + T_chunk);
     if (t_start >= t_end) return;
 
-    // Initialize O(1) incremental doc cursor at max(0, t_start - 3)
+     // Initialize O(1) incremental doc cursor at max(0, t_start - 3)
     int cur_doc = 0;
     int cur_doc_end = T;
     if (doc_ids == nullptr && cu_seqlens != nullptr && n_docs > 0) {
@@ -63,7 +63,7 @@ extern "C" __global__ void mt_causal_conv1d_fwd_k4(
             w2 = ld_global_256_ef(w + (int64_t)2 * C + c0);
             w3 = ld_global_256_ef(w + (int64_t)3 * C + c0);
         } else {
-            // [C, 4]: 4 consecutive channels = 16 BF16 = one 256-bit load; tap 3 is lag 0, tap 0 is lag 3!
+             // [C, 4]: 4 consecutive channels = 16 BF16 = one 256-bit load; tap 3 is lag 0, tap 0 is lag 3!
             u32x8 g0 = ld_global_256_ef(w + (int64_t)(c0 + 0) * 4);
             u32x8 g1 = ld_global_256_ef(w + (int64_t)(c0 + 4) * 4);
             u32x8 g2 = ld_global_256_ef(w + (int64_t)(c0 + 8) * 4);
@@ -85,7 +85,7 @@ extern "C" __global__ void mt_causal_conv1d_fwd_k4(
             unpack_pair(g3.x4, g3.x5, g3.x6, g3.x7, w0.x7, w1.x7, w2.x7, w3.x7);
         }
 
-        // Preload x[t_start-3], x[t_start-2], x[t_start-1] in chronological order for cursor!
+         // Preload x[t_start-3], x[t_start-2], x[t_start-1] in chronological order for cursor!
         u32x8 x0 = {0, 0, 0, 0, 0, 0, 0, 0};
         u32x8 x1 = {0, 0, 0, 0, 0, 0, 0, 0};
         u32x8 x2 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -99,8 +99,12 @@ extern "C" __global__ void mt_causal_conv1d_fwd_k4(
         int32_t id3 = LA_INV_DOC;
 
         for (int t = t_start; t < t_end; ++t) {
-            x3 = x2; x2 = x1; x1 = x0;
-            id3 = id2; id2 = id1; id1 = id0;
+            x3 = x2;
+            x2 = x1;
+            x1 = x0;
+            id3 = id2;
+            id2 = id1;
+            id1 = id0;
             id0 = doc_at(t);
             x0 = ld_global_256_ef(x + (int64_t)t * C + c0);
             bool m1 = (id1 == id0), m2 = (id2 == id0), m3 = (id3 == id0);
@@ -119,7 +123,7 @@ extern "C" __global__ void mt_causal_conv1d_fwd_k4(
         return;
     }
 
-    // Predicated tail / unaligned C path (same kernel, zero fallback dispatch!)
+     // Predicated tail / unaligned C path (same kernel, zero fallback dispatch!)
     int n_ch = min(16, C - c0);
     for (int i = 0; i < n_ch; ++i) {
         int c = c0 + i;
@@ -147,13 +151,21 @@ extern "C" __global__ void mt_causal_conv1d_fwd_k4(
             }
             return 0;
         };
-        int32_t id2 = ldoc(t_start - 3); float xx2 = (id2 != LA_INV_DOC) ? __bfloat162float(x[(int64_t)(t_start - 3) * C + c]) : 0.0f;
-        int32_t id1 = ldoc(t_start - 2); float xx1 = (id1 != LA_INV_DOC) ? __bfloat162float(x[(int64_t)(t_start - 2) * C + c]) : 0.0f;
-        int32_t id0 = ldoc(t_start - 1); float xx0 = (id0 != LA_INV_DOC) ? __bfloat162float(x[(int64_t)(t_start - 1) * C + c]) : 0.0f;
-        int32_t id3 = LA_INV_DOC;        float xx3 = 0.0f;
+        int32_t id2 = ldoc(t_start - 3);
+        float xx2 = (id2 != LA_INV_DOC) ? __bfloat162float(x[(int64_t)(t_start - 3) * C + c]) : 0.0f;
+        int32_t id1 = ldoc(t_start - 2);
+        float xx1 = (id1 != LA_INV_DOC) ? __bfloat162float(x[(int64_t)(t_start - 2) * C + c]) : 0.0f;
+        int32_t id0 = ldoc(t_start - 1);
+        float xx0 = (id0 != LA_INV_DOC) ? __bfloat162float(x[(int64_t)(t_start - 1) * C + c]) : 0.0f;
+        int32_t id3 = LA_INV_DOC;
+        float xx3 = 0.0f;
         for (int t = t_start; t < t_end; ++t) {
-            xx3 = xx2; xx2 = xx1; xx1 = xx0;
-            id3 = id2; id2 = id1; id1 = id0;
+            xx3 = xx2;
+            xx2 = xx1;
+            xx1 = xx0;
+            id3 = id2;
+            id2 = id1;
+            id1 = id0;
             id0 = ldoc(t);
             xx0 = __bfloat162float(x[(int64_t)t * C + c]);
             float acc = __fmaf_rn(xx0, ww0, bv_s);
@@ -166,16 +178,16 @@ extern "C" __global__ void mt_causal_conv1d_fwd_k4(
     }
 }
 
-// ============================================================================
-// 1B. GENERAL 256-BIT RAGGED CAUSAL CONV1D + SILU FWD (ARBITRARY K >= 1, C)
-// ============================================================================
+ // ============================================================================
+ // 1B. GENERAL 256-BIT RAGGED CAUSAL CONV1D + SILU FWD (ARBITRARY K >= 1, C)
+ // ============================================================================
 extern "C" __global__ void mt_causal_conv1d_fwd(
-    const __nv_bfloat16* __restrict__ x,        // [T, C]
-    const __nv_bfloat16* __restrict__ w,        // [C, K] (w_is_kc=0) or [K, C] (w_is_kc=1)
-    const __nv_bfloat16* __restrict__ b,        // optional [C]
-    const void* __restrict__ cu_seqlens,        // optional [n_docs + 1]
-    const int32_t* __restrict__ doc_ids,        // optional [T]
-    __nv_bfloat16* __restrict__ y,              // [T, C]
+    const __nv_bfloat16* __restrict__ x, // [T, C]
+    const __nv_bfloat16* __restrict__ w, // [C, K] (w_is_kc=0) or [K, C] (w_is_kc=1)
+    const __nv_bfloat16* __restrict__ b, // optional [C]
+    const void* __restrict__ cu_seqlens, // optional [n_docs + 1]
+    const int32_t* __restrict__ doc_ids, // optional [T]
+    __nv_bfloat16* __restrict__ y, // [T, C]
     int T, int C, int K, int apply_silu, int n_docs, int cu_is_i64, int w_is_kc
 ) {
     int t = blockIdx.x;
@@ -234,7 +246,7 @@ extern "C" __global__ void mt_causal_conv1d_fwd(
         st_global_256_ef(y + (int64_t)t * C + c0, ptx_pack_bf16x16(acc));
     }
 
-    // Predicated tail for unaligned / non-multiple-of-16 C
+     // Predicated tail for unaligned / non-multiple-of-16 C
     for (int c = n_vec16 * 16 + tid; c < C; c += bdim) {
         float acc = (b != nullptr) ? __bfloat162float(b[c]) : 0.0f;
         for (int j = 0; j < K; ++j) {
